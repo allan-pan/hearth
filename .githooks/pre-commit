@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+git diff --cached --check
+
+max_bytes=$((5 * 1024 * 1024))
+while IFS= read -r -d '' file; do
+  size=$(git cat-file -s ":$file" 2>/dev/null || echo 0)
+  if [ "$size" -gt "$max_bytes" ]; then
+    echo "pre-commit: staged file '$file' is $((size / 1024 / 1024)) MiB (limit 5 MiB)." >&2
+    echo "Use 'git commit --no-verify' if this file is intentional." >&2
+    exit 1
+  fi
+done < <(git diff --cached --name-only -z --diff-filter=AM)
+
+fmt_failed=0
+while IFS= read -r -d '' file; do
+  if ! diff=$(git show ":$file" | rustfmt --edition 2024 --check) || [ -n "$diff" ]; then
+    echo "pre-commit: '$file' is not formatted (run 'cargo fmt --all')." >&2
+    fmt_failed=1
+  fi
+done < <(git diff --cached --name-only -z --diff-filter=AM -- '*.rs')
+
+if [ "$fmt_failed" -ne 0 ]; then
+  exit 1
+fi

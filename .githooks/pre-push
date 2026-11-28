@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+rust_paths=(
+  '*.rs'
+  'Cargo.toml'
+  '*/Cargo.toml'
+  'Cargo.lock'
+  'rust-toolchain'
+  'rust-toolchain.toml'
+  '.cargo/*'
+)
+
+needs_rust_checks=0
+while read -r _local_ref local_sha _remote_ref remote_sha; do
+  if [[ "$local_sha" =~ ^0+$ ]]; then
+    continue
+  fi
+
+  if [[ "$remote_sha" =~ ^0+$ ]] || ! git cat-file -e "$remote_sha^{commit}" 2>/dev/null; then
+    changed=$(git log --format= --name-only "$local_sha" --not --remotes -- "${rust_paths[@]}")
+  else
+    changed=$(git diff --name-only "$remote_sha..$local_sha" -- "${rust_paths[@]}")
+  fi
+
+  if [ -n "$changed" ]; then
+    needs_rust_checks=1
+    break
+  fi
+done
+
+if [ "$needs_rust_checks" -eq 0 ]; then
+  exit 0
+fi
+
+echo "pre-push: cargo fmt --all --check"
+cargo fmt --all --check
+
+echo "pre-push: cargo clippy --workspace --all-targets --locked -- -D warnings"
+cargo clippy --workspace --all-targets --locked -- -D warnings
+
+echo "pre-push: cargo doc --workspace --no-deps --locked"
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+
+echo "pre-push: cargo test --workspace --locked"
+cargo test --workspace --locked
