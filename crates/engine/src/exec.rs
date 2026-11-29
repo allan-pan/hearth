@@ -16,6 +16,7 @@ mod limit;
 mod project;
 mod result;
 mod scan;
+mod sort;
 #[cfg(test)]
 mod tests;
 
@@ -25,6 +26,7 @@ pub use limit::LimitOp;
 pub use project::ProjectOp;
 pub use result::CollectSink;
 pub use scan::ScanSource;
+pub use sort::SortSink;
 
 const DEFAULT_BATCH_SIZE: usize = 8_192;
 
@@ -263,16 +265,20 @@ impl Source for PhysicalSource {
 pub enum PhysicalSink {
     Collect(CollectSink),
     Aggregate(AggregateSink),
+    #[cfg_attr(not(test), expect(dead_code, reason = "wired in physical planner"))]
+    Sort(SortSink),
 }
 
 pub enum SinkGlobal {
     Collect(Vec<RecordBatch>),
     Aggregate(aggregate::AggregateGlobal),
+    Sort(Vec<RecordBatch>),
 }
 
 pub enum SinkLocal {
     Collect(Vec<RecordBatch>),
     Aggregate(aggregate::AggregateLocal),
+    Sort(Vec<RecordBatch>),
 }
 
 impl Sink for PhysicalSink {
@@ -284,6 +290,7 @@ impl Sink for PhysicalSink {
         match self {
             PhysicalSink::Collect(sink) => SinkGlobal::Collect(sink.init_global()),
             PhysicalSink::Aggregate(sink) => SinkGlobal::Aggregate(sink.init_global()),
+            PhysicalSink::Sort(sink) => SinkGlobal::Sort(sink.init_global()),
         }
     }
 
@@ -295,6 +302,7 @@ impl Sink for PhysicalSink {
             (PhysicalSink::Aggregate(sink), SinkGlobal::Aggregate(g)) => {
                 SinkLocal::Aggregate(sink.init_local(g))
             }
+            (PhysicalSink::Sort(sink), SinkGlobal::Sort(g)) => SinkLocal::Sort(sink.init_local(g)),
             _ => unreachable!("sink and global state always match"),
         }
     }
@@ -312,6 +320,9 @@ impl Sink for PhysicalSink {
             (PhysicalSink::Aggregate(sink), SinkGlobal::Aggregate(g), SinkLocal::Aggregate(l)) => {
                 sink.sink(g, l, input)
             }
+            (PhysicalSink::Sort(sink), SinkGlobal::Sort(g), SinkLocal::Sort(l)) => {
+                sink.sink(g, l, input)
+            }
             _ => unreachable!("sink, global, and local state always match"),
         }
     }
@@ -324,6 +335,9 @@ impl Sink for PhysicalSink {
             (PhysicalSink::Aggregate(sink), SinkGlobal::Aggregate(g), SinkLocal::Aggregate(l)) => {
                 sink.combine(g, l)
             }
+            (PhysicalSink::Sort(sink), SinkGlobal::Sort(g), SinkLocal::Sort(l)) => {
+                sink.combine(g, l)
+            }
             _ => unreachable!("sink, global, and local state always match"),
         }
     }
@@ -334,6 +348,9 @@ impl Sink for PhysicalSink {
                 Ok(SlotValue::Batches(sink.finalize(g)?))
             }
             (PhysicalSink::Aggregate(sink), SinkGlobal::Aggregate(g)) => {
+                Ok(SlotValue::Batches(sink.finalize(g)?))
+            }
+            (PhysicalSink::Sort(sink), SinkGlobal::Sort(g)) => {
                 Ok(SlotValue::Batches(sink.finalize(g)?))
             }
             _ => unreachable!("sink and global state always match"),
@@ -392,6 +409,7 @@ impl fmt::Display for PhysicalSink {
         match self {
             Self::Collect(_) => write!(f, "CollectSink"),
             Self::Aggregate(sink) => write!(f, "{sink}"),
+            Self::Sort(sink) => write!(f, "{sink}"),
         }
     }
 }
