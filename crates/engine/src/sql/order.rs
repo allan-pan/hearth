@@ -1,6 +1,5 @@
 use crate::error::{EngineError, EngineResult};
-use crate::expr::Expr;
-use crate::logical::SortKey;
+use crate::expr::{Expr, SortKey};
 use crate::sql::{bind_expr, not_supported, reject_aggregates};
 use arrow::datatypes::Schema;
 use sqlparser::ast;

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use arrow::datatypes::{Field, Schema, SchemaRef};
 use storage::table::Snapshot;
 
-use crate::expr::{AggExpr, Expr};
+use crate::expr::{AggExpr, Expr, SortKey};
 
 #[derive(Debug, Clone)]
 pub enum LogicalPlan {
@@ -152,35 +152,12 @@ impl fmt::Display for LogicalPlan {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct SortKey {
-    pub expr: Expr,
-    pub ascending: bool,
-    pub nulls_first: bool,
-}
-
-impl fmt::Display for SortKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{} {} {}",
-            self.expr,
-            if self.ascending { "ASC" } else { "DESC" },
-            if self.nulls_first {
-                "NULLS FIRST"
-            } else {
-                "NULLS LAST"
-            }
-        )
-    }
-}
 #[cfg(test)]
 mod tests {
     use arrow::datatypes::DataType;
 
     use super::*;
-    use crate::expr::{AggExpr, AggFunc, BinaryOp, ScalarValue};
-    use crate::logical::SortKey;
+    use crate::expr::{AggExpr, AggFunc, BinaryOp, ScalarValue, SortKey};
 
     fn people() -> LogicalPlan {
         let schema = Arc::new(Schema::new(vec![

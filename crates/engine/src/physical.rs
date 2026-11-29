@@ -22,7 +22,11 @@ pub fn plan(logical: &LogicalPlan, runtime: Arc<StorageRuntime>) -> EngineResult
     let mut builder = PipelineBuilder::new(runtime);
     let partial = builder.build(logical)?;
     let schema = partial.schema;
-    builder.seal(partial.source, partial.operators, PhysicalSink::Collect(CollectSink));
+    builder.seal(
+        partial.source,
+        partial.operators,
+        PhysicalSink::Collect(CollectSink),
+    );
     Ok(PhysicalPlan {
         schema,
         pipelines: builder.pipelines,

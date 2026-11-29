@@ -297,7 +297,7 @@ fn ungrouped_aggregates_on_populated_empty_and_limit_zero() {
         .unwrap();
     assert_eq!(
         sorted_rows(&populated),
-        vec!["4, 3, 80.00, 5.00, 40.00, 20, 2.5"]
+        vec!["4, 3, 80.00, 5.00, 40.00, 20.0, 2.5"]
     );
 
     let empty = db

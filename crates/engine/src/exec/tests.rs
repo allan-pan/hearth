@@ -161,11 +161,7 @@ impl Sink for RecordingSink {
             Ok(SinkResult::NeedMoreInput)
         }
     }
-    fn combine(
-        &self,
-        global: &mut RecordingGlobal,
-        local: Vec<RecordBatch>,
-    ) -> EngineResult<()> {
+    fn combine(&self, global: &mut RecordingGlobal, local: Vec<RecordBatch>) -> EngineResult<()> {
         assert!(!global.finalized, "combine must run before finalize");
         global.batches.extend(local);
         global.combined = true;
