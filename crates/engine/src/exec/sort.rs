@@ -70,7 +70,7 @@ impl Sink for SortSink {
 
     fn finalize(&self, mut global: Self::Global) -> EngineResult<Self::Output> {
         if global.is_empty() {
-            return Ok(vec![]);
+            return Ok(Vec::new());
         }
         let batch = if global.len() == 1 {
             global.pop().unwrap()
@@ -279,7 +279,7 @@ impl TopNState {
 
     fn into_sorted_batches(self, skip: usize) -> EngineResult<Vec<RecordBatch>> {
         if self.heap.len() <= skip {
-            return Ok(vec![]);
+            return Ok(Vec::new());
         }
         let sorted = self.heap.into_sorted_vec();
         Ok(vec![materialize_batches(&self.batches, &sorted[skip..])?])
@@ -410,7 +410,7 @@ mod tests {
     #[test]
     fn sort_rejects_empty_keys() {
         let schema = single_col_schema("id", DataType::Int64);
-        let err = SortSink::new(vec![], schema).err().unwrap();
+        let err = SortSink::new(Vec::new(), schema).err().unwrap();
         assert!(matches!(err, EngineError::Execution(_)));
     }
 
@@ -419,7 +419,7 @@ mod tests {
         let schema = single_col_schema("id", DataType::Int64);
         let sink = SortSink::new(vec![key(col(0, "id"), true, false)], schema.clone()).unwrap();
 
-        assert!(run_sink(&sink, vec![]).is_empty());
+        assert!(run_sink(&sink, Vec::new()).is_empty());
 
         let empty_batch = RecordBatch::new_empty(schema);
         assert!(run_sink(&sink, vec![empty_batch.clone(), empty_batch]).is_empty());
@@ -708,7 +708,9 @@ mod tests {
     fn top_n_rejects_invalid_constructor_args() {
         let schema = single_col_schema("id", DataType::Int64);
         assert!(matches!(
-            TopNSink::new(vec![], 0, 5, schema.clone()).err().unwrap(),
+            TopNSink::new(Vec::new(), 0, 5, schema.clone())
+                .err()
+                .unwrap(),
             EngineError::Execution(_)
         ));
         assert!(matches!(
@@ -767,7 +769,7 @@ mod tests {
         // empty input and 0-row batches -> empty
         let sink =
             TopNSink::new(vec![key(col(0, "id"), true, false)], 0, 5, schema.clone()).unwrap();
-        assert!(run_sink(&sink, vec![]).is_empty());
+        assert!(run_sink(&sink, Vec::new()).is_empty());
         assert!(run_sink(&sink, vec![RecordBatch::new_empty(schema.clone())]).is_empty());
 
         // large k on tiny input -> returns all rows without huge preallocation

@@ -168,7 +168,7 @@ mod tests {
             table: "people".into(),
             snapshot: Snapshot {
                 version: 0,
-                files: vec![],
+                files: Vec::new(),
                 schema,
             },
         }
@@ -283,7 +283,7 @@ mod tests {
     fn aggregate_without_keys_shows_an_empty_group_by() {
         let plan = LogicalPlan::Aggregate {
             input: Box::new(people()),
-            group_by: vec![],
+            group_by: Vec::new(),
             aggregates: vec![sum_of_id()],
         };
         assert_eq!(

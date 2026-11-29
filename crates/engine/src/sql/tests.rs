@@ -20,7 +20,7 @@ mod select;
 fn table(fields: Vec<Field>) -> Snapshot {
     Snapshot {
         version: 0,
-        files: vec![],
+        files: Vec::new(),
         schema: Arc::new(Schema::new(fields)),
     }
 }

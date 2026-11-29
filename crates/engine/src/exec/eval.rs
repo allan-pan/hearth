@@ -609,7 +609,7 @@ mod tests {
         // Empty list: x IN () -> false, x NOT IN () -> true
         let empty_in = Expr::InList {
             expr: Box::new(col(0, "x")),
-            list: vec![],
+            list: Vec::new(),
             negated: false,
         };
         assert_eq!(

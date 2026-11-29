@@ -43,7 +43,7 @@ mod tests {
         let mut catalog = MemoryCatalog::new();
         let snapshot = Snapshot {
             version: 7,
-            files: vec![],
+            files: Vec::new(),
             schema: Arc::new(Schema::empty()),
         };
 

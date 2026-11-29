@@ -176,7 +176,7 @@ impl Sink for RecordingSink {
 
 #[test]
 fn empty_source_still_calls_combine_and_finalize() {
-    let (source, pulls) = CountingSource::new(vec![]);
+    let (source, pulls) = CountingSource::new(Vec::new());
     let sink = RecordingSink { stop_after: None };
     let out = drive::<_, TestOp, _>(&source, &[], &sink, &[]).unwrap();
 
@@ -314,7 +314,7 @@ fn physical_operator_pipeline_filters_projects_and_limits_early() {
 fn run_empty_pipeline_returns_empty_batches() {
     let pipeline = Pipeline {
         source: PhysicalSource::Empty,
-        operators: vec![],
+        operators: Vec::new(),
         sink: PhysicalSink::Collect(CollectSink),
     };
     let SlotValue::Batches(batches) = run(&pipeline, &[]).unwrap();

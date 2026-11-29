@@ -313,7 +313,7 @@ mod tests {
             Field::new("total", DataType::Int64, true),
         ]));
         let sink = AggregateSink::new(
-            vec![],
+            Vec::new(),
             vec![
                 AggExpr::CountAll,
                 AggExpr::Call {
@@ -331,12 +331,12 @@ mod tests {
             pipelines: vec![
                 Pipeline {
                     source: PhysicalSource::Empty,
-                    operators: vec![],
+                    operators: Vec::new(),
                     sink: PhysicalSink::Aggregate(sink),
                 },
                 Pipeline {
                     source: PhysicalSource::Slot(SlotSource::new(SlotId(0))),
-                    operators: vec![],
+                    operators: Vec::new(),
                     sink: PhysicalSink::Collect(CollectSink),
                 },
             ],
@@ -357,7 +357,7 @@ mod tests {
             Field::new("total", DataType::Int64, true),
         ]));
         let sink = AggregateSink::new(
-            vec![],
+            Vec::new(),
             vec![
                 AggExpr::CountAll,
                 AggExpr::Call {
@@ -413,12 +413,12 @@ mod tests {
             pipelines: vec![
                 Pipeline {
                     source: PhysicalSource::Empty,
-                    operators: vec![],
+                    operators: Vec::new(),
                     sink: PhysicalSink::Aggregate(sink),
                 },
                 Pipeline {
                     source: PhysicalSource::Slot(SlotSource::new(SlotId(0))),
-                    operators: vec![],
+                    operators: Vec::new(),
                     sink: PhysicalSink::Collect(CollectSink),
                 },
             ],
@@ -435,8 +435,8 @@ mod tests {
             DataType::Utf8View,
             true,
         )]));
-        let sink =
-            AggregateSink::new(vec![col(0, "dept")], vec![], input_schema(), out_schema).unwrap();
+        let sink = AggregateSink::new(vec![col(0, "dept")], Vec::new(), input_schema(), out_schema)
+            .unwrap();
 
         let mut global = sink.init_global();
         let mut local1 = sink.init_local(&global);
@@ -474,17 +474,27 @@ mod tests {
 
     #[test]
     fn aggregate_rejects_empty_group_by_and_empty_aggregates() {
-        let err = AggregateSink::new(vec![], vec![], input_schema(), Arc::new(Schema::empty()))
-            .err()
-            .expect("empty aggregate must fail");
+        let err = AggregateSink::new(
+            Vec::new(),
+            Vec::new(),
+            input_schema(),
+            Arc::new(Schema::empty()),
+        )
+        .err()
+        .expect("empty aggregate must fail");
         assert!(matches!(err, EngineError::Execution(_)));
     }
 
     #[test]
     fn slot_source_slices_aggregate_output_into_configured_batch_size() {
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
-        let sink =
-            AggregateSink::new(vec![col(0, "id")], vec![], schema.clone(), schema.clone()).unwrap();
+        let sink = AggregateSink::new(
+            vec![col(0, "id")],
+            Vec::new(),
+            schema.clone(),
+            schema.clone(),
+        )
+        .unwrap();
 
         let mut global = sink.init_global();
         let mut local = sink.init_local(&global);
