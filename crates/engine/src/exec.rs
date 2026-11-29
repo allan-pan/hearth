@@ -230,9 +230,7 @@ pub enum PhysicalSource {
 pub enum PhysicalSink {
     Collect(CollectSink),
     Aggregate(AggregateSink),
-    #[cfg_attr(not(test), expect(dead_code, reason = "wired in physical planner"))]
     Sort(SortSink),
-    #[cfg_attr(not(test), expect(dead_code, reason = "wired in physical planner"))]
     TopN(TopNSink),
 }
 

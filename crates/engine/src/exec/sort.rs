@@ -18,7 +18,6 @@ pub struct SortSink {
 }
 
 impl SortSink {
-    #[cfg_attr(not(test), expect(dead_code, reason = "wired in physical planner"))]
     pub fn new(keys: Vec<SortKey>, schema: SchemaRef) -> EngineResult<Self> {
         if keys.is_empty() {
             return Err(EngineError::Execution(
@@ -118,7 +117,6 @@ pub struct TopNState {
 }
 
 impl TopNSink {
-    #[cfg_attr(not(test), expect(dead_code, reason = "wired in physical planner"))]
     pub fn new(
         keys: Vec<SortKey>,
         skip: usize,
