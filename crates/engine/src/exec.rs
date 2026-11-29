@@ -3,7 +3,6 @@
 use std::fmt;
 
 use arrow::record_batch::RecordBatch;
-use storage::stream::BatchStream;
 
 use crate::QueryResult;
 use crate::error::{EngineError, EngineResult};
@@ -201,65 +200,31 @@ pub trait Sink {
     fn finalize(&self, global: Self::Global) -> EngineResult<Self::Output>;
 }
 
-pub enum PhysicalSource {
-    Scan(ScanSource),
-    Empty,
-    Slot(SlotSource),
-}
+struct EmptySource;
 
-pub enum SourceGlobal {
-    Scan,
-    Empty,
-    Slot(Vec<RecordBatch>),
-}
+impl Source for EmptySource {
+    type Global = ();
+    type Local = ();
 
-pub enum SourceLocal {
-    Scan(BatchStream),
-    Empty,
-    Slot(SlotSourceLocal),
-}
+    fn init_global(&self, _slots: &[SlotValue]) -> Self::Global {}
 
-impl Source for PhysicalSource {
-    type Global = SourceGlobal;
-    type Local = SourceLocal;
-
-    fn init_global(&self, slots: &[SlotValue]) -> Self::Global {
-        match self {
-            PhysicalSource::Scan(_) => SourceGlobal::Scan,
-            PhysicalSource::Empty => SourceGlobal::Empty,
-            PhysicalSource::Slot(source) => SourceGlobal::Slot(source.init_global(slots)),
-        }
-    }
-
-    fn init_local(&self, global: &Self::Global) -> EngineResult<Self::Local> {
-        match (self, global) {
-            (PhysicalSource::Scan(scan), SourceGlobal::Scan) => {
-                Ok(SourceLocal::Scan(scan.init_local(&())?))
-            }
-            (PhysicalSource::Empty, SourceGlobal::Empty) => Ok(SourceLocal::Empty),
-            (PhysicalSource::Slot(source), SourceGlobal::Slot(batches)) => {
-                Ok(SourceLocal::Slot(source.init_local(batches)?))
-            }
-            _ => unreachable!("source and global state always match"),
-        }
+    fn init_local(&self, _global: &Self::Global) -> EngineResult<Self::Local> {
+        Ok(())
     }
 
     fn next(
         &self,
-        global: &Self::Global,
-        local: &mut Self::Local,
+        _global: &Self::Global,
+        _local: &mut Self::Local,
     ) -> EngineResult<Option<RecordBatch>> {
-        match (self, global, local) {
-            (PhysicalSource::Scan(scan), SourceGlobal::Scan, SourceLocal::Scan(local)) => {
-                scan.next(&(), local)
-            }
-            (PhysicalSource::Empty, SourceGlobal::Empty, SourceLocal::Empty) => Ok(None),
-            (PhysicalSource::Slot(source), SourceGlobal::Slot(batches), SourceLocal::Slot(l)) => {
-                source.next(batches, l)
-            }
-            _ => unreachable!("source, global, and local state always match"),
-        }
+        Ok(None)
     }
+}
+
+pub enum PhysicalSource {
+    Scan(ScanSource),
+    Empty,
+    Slot(SlotSource),
 }
 
 pub enum PhysicalSink {
@@ -267,95 +232,6 @@ pub enum PhysicalSink {
     Aggregate(AggregateSink),
     #[cfg_attr(not(test), expect(dead_code, reason = "wired in physical planner"))]
     Sort(SortSink),
-}
-
-pub enum SinkGlobal {
-    Collect(Vec<RecordBatch>),
-    Aggregate(aggregate::AggregateGlobal),
-    Sort(Vec<RecordBatch>),
-}
-
-pub enum SinkLocal {
-    Collect(Vec<RecordBatch>),
-    Aggregate(aggregate::AggregateLocal),
-    Sort(Vec<RecordBatch>),
-}
-
-impl Sink for PhysicalSink {
-    type Global = SinkGlobal;
-    type Local = SinkLocal;
-    type Output = SlotValue;
-
-    fn init_global(&self) -> Self::Global {
-        match self {
-            PhysicalSink::Collect(sink) => SinkGlobal::Collect(sink.init_global()),
-            PhysicalSink::Aggregate(sink) => SinkGlobal::Aggregate(sink.init_global()),
-            PhysicalSink::Sort(sink) => SinkGlobal::Sort(sink.init_global()),
-        }
-    }
-
-    fn init_local(&self, global: &Self::Global) -> Self::Local {
-        match (self, global) {
-            (PhysicalSink::Collect(sink), SinkGlobal::Collect(g)) => {
-                SinkLocal::Collect(sink.init_local(g))
-            }
-            (PhysicalSink::Aggregate(sink), SinkGlobal::Aggregate(g)) => {
-                SinkLocal::Aggregate(sink.init_local(g))
-            }
-            (PhysicalSink::Sort(sink), SinkGlobal::Sort(g)) => SinkLocal::Sort(sink.init_local(g)),
-            _ => unreachable!("sink and global state always match"),
-        }
-    }
-
-    fn sink(
-        &self,
-        global: &Self::Global,
-        local: &mut Self::Local,
-        input: RecordBatch,
-    ) -> EngineResult<SinkResult> {
-        match (self, global, local) {
-            (PhysicalSink::Collect(sink), SinkGlobal::Collect(g), SinkLocal::Collect(l)) => {
-                sink.sink(g, l, input)
-            }
-            (PhysicalSink::Aggregate(sink), SinkGlobal::Aggregate(g), SinkLocal::Aggregate(l)) => {
-                sink.sink(g, l, input)
-            }
-            (PhysicalSink::Sort(sink), SinkGlobal::Sort(g), SinkLocal::Sort(l)) => {
-                sink.sink(g, l, input)
-            }
-            _ => unreachable!("sink, global, and local state always match"),
-        }
-    }
-
-    fn combine(&self, global: &mut Self::Global, local: Self::Local) -> EngineResult<()> {
-        match (self, global, local) {
-            (PhysicalSink::Collect(sink), SinkGlobal::Collect(g), SinkLocal::Collect(l)) => {
-                sink.combine(g, l)
-            }
-            (PhysicalSink::Aggregate(sink), SinkGlobal::Aggregate(g), SinkLocal::Aggregate(l)) => {
-                sink.combine(g, l)
-            }
-            (PhysicalSink::Sort(sink), SinkGlobal::Sort(g), SinkLocal::Sort(l)) => {
-                sink.combine(g, l)
-            }
-            _ => unreachable!("sink, global, and local state always match"),
-        }
-    }
-
-    fn finalize(&self, global: Self::Global) -> EngineResult<Self::Output> {
-        match (self, global) {
-            (PhysicalSink::Collect(sink), SinkGlobal::Collect(g)) => {
-                Ok(SlotValue::Batches(sink.finalize(g)?))
-            }
-            (PhysicalSink::Aggregate(sink), SinkGlobal::Aggregate(g)) => {
-                Ok(SlotValue::Batches(sink.finalize(g)?))
-            }
-            (PhysicalSink::Sort(sink), SinkGlobal::Sort(g)) => {
-                Ok(SlotValue::Batches(sink.finalize(g)?))
-            }
-            _ => unreachable!("sink and global state always match"),
-        }
-    }
 }
 
 pub struct Pipeline {
@@ -447,7 +323,38 @@ pub fn execute(plan: PhysicalPlan) -> EngineResult<QueryResult> {
 }
 
 fn run(pipeline: &Pipeline, slots: &[SlotValue]) -> EngineResult<SlotValue> {
-    drive(&pipeline.source, &pipeline.operators, &pipeline.sink, slots)
+    match &pipeline.source {
+        PhysicalSource::Scan(source) => run_sink(source, pipeline, slots),
+        PhysicalSource::Empty => run_sink(&EmptySource, pipeline, slots),
+        PhysicalSource::Slot(source) => run_sink(source, pipeline, slots),
+    }
+}
+
+fn run_sink<S: Source>(
+    source: &S,
+    pipeline: &Pipeline,
+    slots: &[SlotValue],
+) -> EngineResult<SlotValue> {
+    match &pipeline.sink {
+        PhysicalSink::Collect(sink) => Ok(SlotValue::Batches(drive(
+            source,
+            &pipeline.operators,
+            sink,
+            slots,
+        )?)),
+        PhysicalSink::Aggregate(sink) => Ok(SlotValue::Batches(drive(
+            source,
+            &pipeline.operators,
+            sink,
+            slots,
+        )?)),
+        PhysicalSink::Sort(sink) => Ok(SlotValue::Batches(drive(
+            source,
+            &pipeline.operators,
+            sink,
+            slots,
+        )?)),
+    }
 }
 
 pub fn drive<S: Source, O: Operator, K: Sink>(

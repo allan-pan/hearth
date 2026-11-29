@@ -383,13 +383,11 @@ fn run_scan_pipeline_filters_projects_and_collects() {
 #[test]
 fn pipeline_handoff_via_slot_source_and_batch_slicing() {
     let (source1, _) = CountingSource::new(vec![int_batch(&[1, 2, 3, 4]), int_batch(&[5, 6, 7])]);
-    let slot0 =
-        drive::<_, TestOp, _>(&source1, &[], &PhysicalSink::Collect(CollectSink), &[]).unwrap();
-    let slots = vec![slot0];
+    let batches0 = drive::<_, TestOp, _>(&source1, &[], &CollectSink, &[]).unwrap();
+    let slots = vec![SlotValue::Batches(batches0)];
 
     let source2 = SlotSource::new(SlotId(0)).with_batch_size(3);
-    let SlotValue::Batches(batches) =
-        drive::<_, TestOp, _>(&source2, &[], &PhysicalSink::Collect(CollectSink), &slots).unwrap();
+    let batches = drive::<_, TestOp, _>(&source2, &[], &CollectSink, &slots).unwrap();
 
     let chunk_sizes: Vec<usize> = batches.iter().map(RecordBatch::num_rows).collect();
     assert_eq!(chunk_sizes, vec![3, 1, 3]);
