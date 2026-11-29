@@ -25,7 +25,7 @@ pub use limit::LimitOp;
 pub use project::ProjectOp;
 pub use result::CollectSink;
 pub use scan::ScanSource;
-pub use sort::SortSink;
+pub use sort::{SortSink, TopNSink};
 
 const DEFAULT_BATCH_SIZE: usize = 8_192;
 
@@ -232,6 +232,8 @@ pub enum PhysicalSink {
     Aggregate(AggregateSink),
     #[cfg_attr(not(test), expect(dead_code, reason = "wired in physical planner"))]
     Sort(SortSink),
+    #[cfg_attr(not(test), expect(dead_code, reason = "wired in physical planner"))]
+    TopN(TopNSink),
 }
 
 pub struct Pipeline {
@@ -286,6 +288,7 @@ impl fmt::Display for PhysicalSink {
             Self::Collect(_) => write!(f, "CollectSink"),
             Self::Aggregate(sink) => write!(f, "{sink}"),
             Self::Sort(sink) => write!(f, "{sink}"),
+            Self::TopN(sink) => write!(f, "{sink}"),
         }
     }
 }
@@ -349,6 +352,12 @@ fn run_sink<S: Source>(
             slots,
         )?)),
         PhysicalSink::Sort(sink) => Ok(SlotValue::Batches(drive(
+            source,
+            &pipeline.operators,
+            sink,
+            slots,
+        )?)),
+        PhysicalSink::TopN(sink) => Ok(SlotValue::Batches(drive(
             source,
             &pipeline.operators,
             sink,

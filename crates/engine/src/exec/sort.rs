@@ -1,13 +1,14 @@
+use std::collections::BinaryHeap;
 use std::fmt;
 
 use arrow::array::{ArrayRef, UInt32Array};
-use arrow::compute::{SortOptions, concat_batches, take_record_batch};
+use arrow::compute::{SortOptions, concat_batches, interleave_record_batch, take_record_batch};
 use arrow::datatypes::{Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
-use arrow::row::{RowConverter, SortField};
+use arrow::row::{OwnedRow, RowConverter, Rows, SortField};
 
 use crate::error::{EngineError, EngineResult};
-use crate::exec::{Sink, SinkResult, eval};
+use crate::exec::{DEFAULT_BATCH_SIZE, Sink, SinkResult, eval};
 use crate::expr::SortKey;
 
 pub struct SortSink {
@@ -90,14 +91,248 @@ impl Sink for SortSink {
 impl fmt::Display for SortSink {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "SortSink: ")?;
-        for (i, key) in self.keys.iter().enumerate() {
-            if i > 0 {
-                write!(f, ", ")?;
+        fmt_keys(f, &self.keys)
+    }
+}
+
+pub struct TopNSink {
+    keys: Vec<SortKey>,
+    converter: RowConverter,
+    skip: usize,
+    fetch: usize,
+    limit: usize,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct TopNEntry {
+    key: OwnedRow,
+    batch_idx: usize,
+    row_idx: usize,
+}
+
+#[derive(Default)]
+pub struct TopNState {
+    batches: Vec<RecordBatch>,
+    buffered_rows: usize,
+    heap: BinaryHeap<TopNEntry>,
+}
+
+impl TopNSink {
+    #[cfg_attr(not(test), expect(dead_code, reason = "wired in physical planner"))]
+    pub fn new(
+        keys: Vec<SortKey>,
+        skip: usize,
+        fetch: usize,
+        schema: SchemaRef,
+    ) -> EngineResult<Self> {
+        if keys.is_empty() || fetch == 0 {
+            return Err(EngineError::Execution(
+                "top-n requires at least one sort key and a non-zero fetch count".to_string(),
+            ));
+        }
+        let limit = skip.checked_add(fetch).ok_or_else(|| {
+            EngineError::Execution("top-n skip + fetch overflows usize".to_string())
+        })?;
+        let converter = build_sort_converter(&keys, &schema)?;
+        Ok(Self {
+            keys,
+            converter,
+            skip,
+            fetch,
+            limit,
+        })
+    }
+}
+
+impl Sink for TopNSink {
+    type Global = TopNState;
+    type Local = TopNState;
+    type Output = Vec<RecordBatch>;
+
+    fn init_global(&self) -> TopNState {
+        TopNState::default()
+    }
+
+    fn init_local(&self, _global: &Self::Global) -> TopNState {
+        TopNState::default()
+    }
+
+    fn sink(
+        &self,
+        _global: &Self::Global,
+        local: &mut Self::Local,
+        input: RecordBatch,
+    ) -> EngineResult<SinkResult> {
+        if input.num_rows() == 0 {
+            return Ok(SinkResult::NeedMoreInput);
+        }
+        let key_arrays = eval_sort_keys(&self.keys, &input)?;
+        let rows = self.converter.convert_columns(&key_arrays)?;
+        local.push_batch(input, &rows, self.limit)?;
+        Ok(SinkResult::NeedMoreInput)
+    }
+
+    fn combine(&self, global: &mut Self::Global, local: Self::Local) -> EngineResult<()> {
+        global.merge(local, self.limit)
+    }
+
+    fn finalize(&self, global: Self::Global) -> EngineResult<Self::Output> {
+        global.into_sorted_batches(self.skip)
+    }
+}
+
+fn compaction_threshold(k: usize) -> usize {
+    k.saturating_mul(4).max(DEFAULT_BATCH_SIZE * 2)
+}
+
+impl fmt::Display for TopNSink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "TopNSink: skip {}, fetch {}, by [",
+            self.skip, self.fetch
+        )?;
+        fmt_keys(f, &self.keys)?;
+        write!(f, "]")
+    }
+}
+
+impl TopNState {
+    fn push_entry(&mut self, entry: TopNEntry, limit: usize) {
+        if self.heap.len() < limit {
+            self.heap.push(entry);
+        } else if let Some(mut top) = self.heap.peek_mut()
+            && entry.key < top.key
+        {
+            *top = entry;
+        }
+    }
+
+    fn push_batch(&mut self, input: RecordBatch, rows: &Rows, limit: usize) -> EngineResult<()> {
+        let batch_idx = self.batches.len();
+        let mut kept_any = false;
+
+        for (row_idx, row) in rows.iter().enumerate() {
+            if self.heap.len() < limit {
+                self.heap.push(TopNEntry {
+                    key: row.owned(),
+                    batch_idx,
+                    row_idx,
+                });
+                kept_any = true;
+            } else if let Some(mut top) = self.heap.peek_mut()
+                && row.as_ref() < top.key.as_ref()
+            {
+                *top = TopNEntry {
+                    key: row.owned(),
+                    batch_idx,
+                    row_idx,
+                };
+                kept_any = true;
             }
-            write!(f, "{key}")?;
+        }
+
+        if kept_any {
+            self.buffered_rows += input.num_rows();
+            self.batches.push(input);
+            self.compact(limit)?;
         }
         Ok(())
     }
+
+    fn merge(&mut self, other: Self, limit: usize) -> EngineResult<()> {
+        if other.heap.is_empty() {
+            return Ok(());
+        }
+        if self.heap.is_empty() {
+            *self = other;
+            return Ok(());
+        }
+
+        let winners: Vec<TopNEntry> = if self.heap.len() < limit {
+            other.heap.into_vec()
+        } else {
+            let worst = &self.heap.peek().expect("non-empty heap").key;
+            other
+                .heap
+                .into_vec()
+                .into_iter()
+                .filter(|entry| entry.key < *worst)
+                .collect()
+        };
+        if winners.is_empty() {
+            return Ok(());
+        }
+
+        let batch = materialize_batches(&other.batches, &winners)?;
+        let batch_idx = self.batches.len();
+        self.buffered_rows += batch.num_rows();
+        self.batches.push(batch);
+
+        for (row_idx, mut entry) in winners.into_iter().enumerate() {
+            entry.batch_idx = batch_idx;
+            entry.row_idx = row_idx;
+            self.push_entry(entry, limit);
+        }
+        self.compact(limit)
+    }
+
+    fn into_sorted_batches(self, skip: usize) -> EngineResult<Vec<RecordBatch>> {
+        if self.heap.len() <= skip {
+            return Ok(vec![]);
+        }
+        let sorted = self.heap.into_sorted_vec();
+        Ok(vec![materialize_batches(&self.batches, &sorted[skip..])?])
+    }
+
+    fn compact(&mut self, limit: usize) -> EngineResult<()> {
+        if self.buffered_rows <= compaction_threshold(limit) {
+            return Ok(());
+        }
+        if self.heap.is_empty() {
+            self.batches.clear();
+            self.buffered_rows = 0;
+            return Ok(());
+        }
+        let mut entries = std::mem::take(&mut self.heap).into_vec();
+        let compacted = match materialize_batches(&self.batches, &entries) {
+            Ok(batch) => batch,
+            Err(err) => {
+                self.heap = BinaryHeap::from(entries);
+                return Err(err);
+            }
+        };
+        self.buffered_rows = compacted.num_rows();
+        self.batches = vec![compacted];
+        for (row_idx, entry) in entries.iter_mut().enumerate() {
+            entry.batch_idx = 0;
+            entry.row_idx = row_idx;
+        }
+        self.heap = BinaryHeap::from(entries);
+        Ok(())
+    }
+}
+
+fn materialize_batches(
+    batches: &[RecordBatch],
+    entries: &[TopNEntry],
+) -> EngineResult<RecordBatch> {
+    let batch_refs: Vec<&RecordBatch> = batches.iter().collect();
+    let indices: Vec<(usize, usize)> = entries
+        .iter()
+        .map(|entry| (entry.batch_idx, entry.row_idx))
+        .collect();
+    Ok(interleave_record_batch(&batch_refs, &indices)?)
+}
+
+fn fmt_keys(f: &mut fmt::Formatter<'_>, keys: &[SortKey]) -> fmt::Result {
+    for (i, key) in keys.iter().enumerate() {
+        if i > 0 {
+            write!(f, ", ")?;
+        }
+        write!(f, "{key}")?;
+    }
+    Ok(())
 }
 
 fn build_sort_converter(keys: &[SortKey], schema: &Schema) -> EngineResult<RowConverter> {
@@ -152,7 +387,10 @@ mod tests {
         }
     }
 
-    fn run_sort(sink: &SortSink, batches: Vec<RecordBatch>) -> Vec<RecordBatch> {
+    fn run_sink<S: Sink<Output = Vec<RecordBatch>>>(
+        sink: &S,
+        batches: Vec<RecordBatch>,
+    ) -> Vec<RecordBatch> {
         let mut global = sink.init_global();
         let mut local = sink.init_local(&global);
         for batch in batches {
@@ -181,10 +419,10 @@ mod tests {
         let schema = single_col_schema("id", DataType::Int64);
         let sink = SortSink::new(vec![key(col(0, "id"), true, false)], schema.clone()).unwrap();
 
-        assert!(run_sort(&sink, vec![]).is_empty());
+        assert!(run_sink(&sink, vec![]).is_empty());
 
         let empty_batch = RecordBatch::new_empty(schema);
-        assert!(run_sort(&sink, vec![empty_batch.clone(), empty_batch]).is_empty());
+        assert!(run_sink(&sink, vec![empty_batch.clone(), empty_batch]).is_empty());
     }
 
     #[test]
@@ -197,7 +435,7 @@ mod tests {
             vec![Arc::new(Int64Array::from(vec![30, 10, 20]))],
         )
         .unwrap();
-        let out = run_sort(&sink, vec![b1.clone()]);
+        let out = run_sink(&sink, vec![b1.clone()]);
         assert_eq!(out.len(), 1);
         assert_eq!(
             out[0].column(0).as_primitive::<Int64Type>().values(),
@@ -206,7 +444,7 @@ mod tests {
 
         let b2 = RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![5, 25, 15]))])
             .unwrap();
-        let out = run_sort(&sink, vec![b1, b2]);
+        let out = run_sink(&sink, vec![b1, b2]);
         assert_eq!(out.len(), 1);
         assert_eq!(
             out[0].column(0).as_primitive::<Int64Type>().values(),
@@ -230,7 +468,7 @@ mod tests {
         .unwrap();
 
         let asc = SortSink::new(vec![key(col(0, "v"), true, false)], schema.clone()).unwrap();
-        let out = run_sort(&asc, vec![batch.clone()]);
+        let out = run_sink(&asc, vec![batch.clone()]);
         let col_asc: Vec<Option<i64>> = out[0]
             .column(0)
             .as_primitive::<Int64Type>()
@@ -239,7 +477,7 @@ mod tests {
         assert_eq!(col_asc, vec![Some(1), Some(2), Some(3), None, None]);
 
         let desc = SortSink::new(vec![key(col(0, "v"), false, true)], schema).unwrap();
-        let out = run_sort(&desc, vec![batch]);
+        let out = run_sink(&desc, vec![batch]);
         let col_desc: Vec<Option<i64>> = out[0]
             .column(0)
             .as_primitive::<Int64Type>()
@@ -252,7 +490,7 @@ mod tests {
         let schema = single_col_schema("v", array.data_type().clone());
         let sink = SortSink::new(vec![key(col(0, "v"), true, false)], schema.clone()).unwrap();
         let batch = RecordBatch::try_new(schema, vec![array]).unwrap();
-        run_sort(&sink, vec![batch])[0].column(0).clone()
+        run_sink(&sink, vec![batch])[0].column(0).clone()
     }
 
     #[test]
@@ -350,7 +588,7 @@ mod tests {
             schema,
         )
         .unwrap();
-        let out = run_sort(&sink, vec![batch]);
+        let out = run_sink(&sink, vec![batch]);
         let depts: Vec<&str> = out[0]
             .column(0)
             .as_string_view()
@@ -384,7 +622,7 @@ mod tests {
             right: Box::new(col(1, "b")),
         };
         let sink = SortSink::new(vec![key(sum_expr, true, false)], schema.clone()).unwrap();
-        let out = run_sort(&sink, vec![batch.clone()]);
+        let out = run_sink(&sink, vec![batch.clone()]);
         assert_eq!(
             out[0].column(0).as_primitive::<Int64Type>().values(),
             &[5, 10, 1]
@@ -397,7 +635,7 @@ mod tests {
             right: Box::new(Expr::Literal(ScalarValue::Int64(1))),
         };
         let sink = SortSink::new(vec![key(scalar_expr, true, false)], schema).unwrap();
-        let out = run_sort(&sink, vec![batch]);
+        let out = run_sink(&sink, vec![batch]);
         assert_eq!(out[0].num_rows(), 3);
         let mut a_vals: Vec<i64> = out[0]
             .column(0)
@@ -464,5 +702,289 @@ mod tests {
             crate::exec::PhysicalSink::Sort(sink).to_string(),
             "SortSink: #0 id ASC NULLS LAST, #1 name DESC NULLS FIRST"
         );
+    }
+
+    #[test]
+    fn top_n_rejects_invalid_constructor_args() {
+        let schema = single_col_schema("id", DataType::Int64);
+        assert!(matches!(
+            TopNSink::new(vec![], 0, 5, schema.clone()).err().unwrap(),
+            EngineError::Execution(_)
+        ));
+        assert!(matches!(
+            TopNSink::new(vec![key(col(0, "id"), true, false)], 0, 0, schema.clone())
+                .err()
+                .unwrap(),
+            EngineError::Execution(_)
+        ));
+        assert!(matches!(
+            TopNSink::new(vec![key(col(0, "id"), true, false)], usize::MAX, 1, schema)
+                .err()
+                .unwrap(),
+            EngineError::Execution(_)
+        ));
+    }
+
+    #[test]
+    fn top_n_skip_zero_skip_nonzero_and_empty_cases() {
+        let schema = single_col_schema("id", DataType::Int64);
+        let b1 = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from(vec![50, 10, 40]))],
+        )
+        .unwrap();
+        let b2 = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from(vec![20, 60, 30]))],
+        )
+        .unwrap();
+
+        // skip = 0, fetch = 3
+        let sink =
+            TopNSink::new(vec![key(col(0, "id"), true, false)], 0, 3, schema.clone()).unwrap();
+        let out = run_sink(&sink, vec![b1.clone(), b2.clone()]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].column(0).as_primitive::<Int64Type>().values(),
+            &[10, 20, 30]
+        );
+
+        // skip = 2, fetch = 3
+        let sink =
+            TopNSink::new(vec![key(col(0, "id"), true, false)], 2, 3, schema.clone()).unwrap();
+        let out = run_sink(&sink, vec![b1.clone(), b2.clone()]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].column(0).as_primitive::<Int64Type>().values(),
+            &[30, 40, 50]
+        );
+
+        // skip >= total_rows -> empty
+        let sink =
+            TopNSink::new(vec![key(col(0, "id"), true, false)], 6, 5, schema.clone()).unwrap();
+        assert!(run_sink(&sink, vec![b1.clone(), b2.clone()]).is_empty());
+
+        // empty input and 0-row batches -> empty
+        let sink =
+            TopNSink::new(vec![key(col(0, "id"), true, false)], 0, 5, schema.clone()).unwrap();
+        assert!(run_sink(&sink, vec![]).is_empty());
+        assert!(run_sink(&sink, vec![RecordBatch::new_empty(schema.clone())]).is_empty());
+
+        // large k on tiny input -> returns all rows without huge preallocation
+        let sink =
+            TopNSink::new(vec![key(col(0, "id"), true, false)], 0, 1_000_000, schema).unwrap();
+        let out = run_sink(&sink, vec![b1]);
+        assert_eq!(
+            out[0].column(0).as_primitive::<Int64Type>().values(),
+            &[10, 40, 50]
+        );
+    }
+
+    #[test]
+    fn top_n_drops_losing_batches_without_retaining_them() {
+        let schema = single_col_schema("id", DataType::Int64);
+        let sink =
+            TopNSink::new(vec![key(col(0, "id"), true, false)], 0, 2, schema.clone()).unwrap();
+        let global = sink.init_global();
+        let mut local = sink.init_local(&global);
+
+        let winners = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from(vec![1, 2, 3]))],
+        )
+        .unwrap();
+        let losers = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int64Array::from(vec![100, 200, 300]))],
+        )
+        .unwrap();
+
+        sink.sink(&global, &mut local, winners).unwrap();
+        assert_eq!(local.batches.len(), 1);
+        sink.sink(&global, &mut local, losers).unwrap();
+        assert_eq!(local.batches.len(), 1);
+        assert_eq!(local.buffered_rows, 3);
+    }
+
+    #[test]
+    fn top_n_compacts_reverse_sorted_batches() {
+        let schema = single_col_schema("id", DataType::Int64);
+        let k = 4;
+        let sink =
+            TopNSink::new(vec![key(col(0, "id"), true, false)], 0, k, schema.clone()).unwrap();
+        let mut global = sink.init_global();
+        let mut local = sink.init_local(&global);
+
+        // Push 20 reverse-sorted batches of 1,000 rows each (20,000 > DEFAULT_BATCH_SIZE * 2).
+        // Every batch beats the previous top-4, forcing compaction.
+        let batch_rows = 1_000i64;
+        let num_batches = 20i64;
+        for b in (0..num_batches).rev() {
+            let start = b * batch_rows;
+            let vals: Vec<i64> = (start..start + batch_rows).rev().collect();
+            let batch =
+                RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vals))])
+                    .unwrap();
+            sink.sink(&global, &mut local, batch).unwrap();
+            assert!(local.buffered_rows <= compaction_threshold(k));
+        }
+        assert!(local.batches.len() < num_batches as usize);
+
+        sink.combine(&mut global, local).unwrap();
+        let out = sink.finalize(global).unwrap();
+        assert_eq!(
+            out[0].column(0).as_primitive::<Int64Type>().values(),
+            &[0, 1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn top_n_combines_multiple_locals_with_batch_remapping() {
+        let schema = single_col_schema("id", DataType::Int64);
+        let sink =
+            TopNSink::new(vec![key(col(0, "id"), true, false)], 1, 3, schema.clone()).unwrap();
+
+        let mut global = sink.init_global();
+
+        let mut l1 = sink.init_local(&global);
+        sink.sink(
+            &global,
+            &mut l1,
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(Int64Array::from(vec![20, 5]))],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        sink.sink(
+            &global,
+            &mut l1,
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(Int64Array::from(vec![2, 30]))],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut l2 = sink.init_local(&global);
+        sink.sink(
+            &global,
+            &mut l2,
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(Int64Array::from(vec![15, 1]))],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        sink.sink(
+            &global,
+            &mut l2,
+            RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![4, 3]))]).unwrap(),
+        )
+        .unwrap();
+
+        // Empty local combine is a no-op
+        let empty_local = sink.init_local(&global);
+        sink.combine(&mut global, empty_local).unwrap();
+        assert!(global.heap.is_empty());
+
+        sink.combine(&mut global, l1).unwrap();
+        sink.combine(&mut global, l2).unwrap();
+        let out = sink.finalize(global).unwrap();
+        // Global top-4 are [1, 2, 3, 4]; skip 1 -> [2, 3, 4]
+        assert_eq!(
+            out[0].column(0).as_primitive::<Int64Type>().values(),
+            &[2, 3, 4]
+        );
+    }
+
+    #[test]
+    fn top_n_multi_key_and_null_ordering() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("dept", DataType::Utf8View, true),
+            Field::new("salary", DataType::Int64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringViewArray::from(vec![
+                    Some("b"),
+                    None,
+                    Some("a"),
+                    Some("a"),
+                    Some("b"),
+                ])),
+                Arc::new(Int64Array::from(vec![
+                    Some(100),
+                    Some(500),
+                    Some(50),
+                    None,
+                    Some(300),
+                ])),
+            ],
+        )
+        .unwrap();
+
+        // dept ASC NULLS LAST, salary DESC NULLS FIRST ->
+        // ("a", NULL), ("a", 50), ("b", 300), ("b", 100), (NULL, 500)
+        let sink = TopNSink::new(
+            vec![
+                key(col(0, "dept"), true, false),
+                key(col(1, "salary"), false, true),
+            ],
+            0,
+            3,
+            schema,
+        )
+        .unwrap();
+        let out = run_sink(&sink, vec![batch]);
+        let depts: Vec<Option<&str>> = out[0].column(0).as_string_view().iter().collect();
+        let salaries: Vec<Option<i64>> = out[0]
+            .column(1)
+            .as_primitive::<Int64Type>()
+            .iter()
+            .collect();
+        assert_eq!(depts, vec![Some("a"), Some("a"), Some("b")]);
+        assert_eq!(salaries, vec![None, Some(50), Some(300)]);
+    }
+
+    #[test]
+    fn top_n_slot_source_slices_output_and_display() {
+        use crate::exec::{PhysicalSink, SlotId, SlotSource, SlotValue, Source};
+
+        let schema = single_col_schema("id", DataType::Int64);
+        let sink =
+            TopNSink::new(vec![key(col(0, "id"), true, false)], 0, 5, schema.clone()).unwrap();
+        assert_eq!(
+            sink.to_string(),
+            "TopNSink: skip 0, fetch 5, by [#0 id ASC NULLS LAST]"
+        );
+
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int64Array::from(vec![7, 3, 5, 1, 6, 2, 4]))],
+        )
+        .unwrap();
+        let out = run_sink(&sink, vec![batch]);
+        assert_eq!(
+            PhysicalSink::TopN(sink).to_string(),
+            "TopNSink: skip 0, fetch 5, by [#0 id ASC NULLS LAST]"
+        );
+
+        let slots = vec![SlotValue::Batches(out)];
+        let source = SlotSource::new(SlotId(0)).with_batch_size(2);
+        let global = source.init_global(&slots);
+        let mut local = source.init_local(&global).unwrap();
+        let mut sizes = Vec::new();
+        let mut vals = Vec::new();
+        while let Some(chunk) = source.next(&global, &mut local).unwrap() {
+            sizes.push(chunk.num_rows());
+            vals.extend_from_slice(chunk.column(0).as_primitive::<Int64Type>().values());
+        }
+        assert_eq!(sizes, vec![2, 2, 1]);
+        assert_eq!(vals, vec![1, 2, 3, 4, 5]);
     }
 }
