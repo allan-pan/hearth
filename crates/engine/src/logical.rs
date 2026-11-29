@@ -12,6 +12,7 @@ pub enum LogicalPlan {
     Scan {
         table: String,
         snapshot: Snapshot,
+        projection: Option<Vec<usize>>,
     },
     Project {
         input: Box<LogicalPlan>,
@@ -40,7 +41,22 @@ pub enum LogicalPlan {
 impl LogicalPlan {
     pub fn schema(&self) -> SchemaRef {
         match self {
-            LogicalPlan::Scan { snapshot, .. } => snapshot.schema.clone(),
+            LogicalPlan::Scan {
+                snapshot,
+                projection,
+                ..
+            } => {
+                if let Some(indices) = projection {
+                    Arc::new(
+                        snapshot
+                            .schema
+                            .project(indices)
+                            .expect("Failed to project schema"),
+                    )
+                } else {
+                    snapshot.schema.clone()
+                }
+            }
             LogicalPlan::Filter { input, .. } => input.schema(),
             LogicalPlan::Project { input, exprs } => project_schema(&input.schema(), exprs),
             LogicalPlan::Aggregate {
@@ -56,19 +72,27 @@ impl LogicalPlan {
     fn fmt_indented(&self, f: &mut fmt::Formatter<'_>, depth: usize) -> fmt::Result {
         write!(f, "{:indent$}", "", indent = depth * 2)?;
         match self {
-            LogicalPlan::Scan { table, .. } => writeln!(f, "Scan: {table}"),
+            LogicalPlan::Scan {
+                table,
+                snapshot,
+                projection,
+            } => match projection {
+                Some(indices) => {
+                    write!(f, "Scan: {table} [")?;
+                    fmt_joined(f, indices, |f, &col| {
+                        write!(f, "{}", snapshot.schema.field(col).name())
+                    })?;
+                    writeln!(f, "]")
+                }
+                None => writeln!(f, "Scan: {table}"),
+            },
             LogicalPlan::Filter { input, predicate } => {
                 writeln!(f, "Filter: {predicate}")?;
                 input.fmt_indented(f, depth + 1)
             }
             LogicalPlan::Project { input, exprs } => {
                 write!(f, "Project: ")?;
-                for (i, (expr, alias)) in exprs.iter().enumerate() {
-                    if i > 0 {
-                        write!(f, ", ")?;
-                    }
-                    expr.fmt_aliased(f, alias)?;
-                }
+                fmt_joined(f, exprs, |f, (expr, alias)| expr.fmt_aliased(f, alias))?;
                 writeln!(f)?;
                 input.fmt_indented(f, depth + 1)
             }
@@ -78,30 +102,15 @@ impl LogicalPlan {
                 aggregates,
             } => {
                 write!(f, "Aggregate: group by [")?;
-                for (i, expr) in group_by.iter().enumerate() {
-                    if i > 0 {
-                        write!(f, ", ")?;
-                    }
-                    write!(f, "{expr}")?;
-                }
+                fmt_joined(f, group_by, |f, expr| write!(f, "{expr}"))?;
                 write!(f, "], aggregates [")?;
-                for (i, agg) in aggregates.iter().enumerate() {
-                    if i > 0 {
-                        write!(f, ", ")?;
-                    }
-                    write!(f, "{agg}")?;
-                }
+                fmt_joined(f, aggregates, |f, agg| write!(f, "{agg}"))?;
                 writeln!(f, "]")?;
                 input.fmt_indented(f, depth + 1)
             }
             LogicalPlan::Sort { input, keys } => {
                 write!(f, "Sort: ")?;
-                for (i, key) in keys.iter().enumerate() {
-                    if i > 0 {
-                        write!(f, ", ")?;
-                    }
-                    write!(f, "{key}")?;
-                }
+                fmt_joined(f, keys, |f, key| write!(f, "{key}"))?;
                 writeln!(f)?;
                 input.fmt_indented(f, depth + 1)
             }
@@ -152,6 +161,20 @@ impl fmt::Display for LogicalPlan {
     }
 }
 
+fn fmt_joined<T>(
+    f: &mut fmt::Formatter<'_>,
+    items: &[T],
+    mut fmt_item: impl FnMut(&mut fmt::Formatter<'_>, &T) -> fmt::Result,
+) -> fmt::Result {
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            write!(f, ", ")?;
+        }
+        fmt_item(f, item)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use arrow::datatypes::DataType;
@@ -171,6 +194,7 @@ mod tests {
                 files: Vec::new(),
                 schema,
             },
+            projection: None,
         }
     }
 
@@ -403,5 +427,24 @@ mod tests {
             limit(5, None).to_string(),
             "Limit: skip 5, fetch all\n  Scan: people\n"
         );
+    }
+
+    #[test]
+    fn projected_scan_narrows_schema_and_displays_column_names() {
+        let LogicalPlan::Scan {
+            table, snapshot, ..
+        } = people()
+        else {
+            unreachable!()
+        };
+        let plan = LogicalPlan::Scan {
+            table,
+            snapshot,
+            projection: Some(vec![1]),
+        };
+        let schema = plan.schema();
+        let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+        assert_eq!(names, ["name"]);
+        assert_eq!(plan.to_string(), "Scan: people [name]\n");
     }
 }

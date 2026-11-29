@@ -54,7 +54,11 @@ pub(super) fn bind_from(
     let snapshot = catalog
         .table(&table)
         .ok_or_else(|| EngineError::Bind(format!("table {table} does not exist")))?;
-    Ok(LogicalPlan::Scan { table, snapshot })
+    Ok(LogicalPlan::Scan {
+        table,
+        snapshot,
+        projection: None,
+    })
 }
 
 fn table_name(name: ObjectName) -> EngineResult<String> {

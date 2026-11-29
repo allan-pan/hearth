@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use arrow::datatypes::SchemaRef;
 use storage::runtime::StorageRuntime;
+use storage::scan::{Predicate, Projection};
 
 use crate::error::EngineResult;
 use crate::exec::{
@@ -82,12 +83,34 @@ impl PipelineBuilder {
 
     fn build(&mut self, logical: &LogicalPlan) -> EngineResult<PartialPipeline> {
         match logical {
-            LogicalPlan::Scan { table, snapshot } => {
-                let source =
-                    ScanSource::all_columns(table.as_str(), self.runtime.clone(), snapshot.clone());
+            LogicalPlan::Scan {
+                table,
+                snapshot,
+                projection,
+            } => {
+                let schema = logical.schema();
+                let source = match projection {
+                    Some(indices) => ScanSource {
+                        table: table.clone(),
+                        runtime: self.runtime.clone(),
+                        snapshot: snapshot.clone(),
+                        projection: Projection::new(
+                            indices
+                                .iter()
+                                .map(|&i| snapshot.schema.field(i).name().as_str()),
+                        ),
+                        predicate: Predicate::True,
+                        limit: None,
+                    },
+                    None => ScanSource::all_columns(
+                        table.as_str(),
+                        self.runtime.clone(),
+                        snapshot.clone(),
+                    ),
+                };
                 Ok(PartialPipeline::from_source(
                     PhysicalSource::Scan(source),
-                    snapshot.schema.clone(),
+                    schema,
                 ))
             }
             LogicalPlan::Filter { input, predicate } => {
@@ -378,5 +401,30 @@ mod tests {
         assert_eq!(physical.schema.fields().len(), 1);
         assert_eq!(physical.schema.field(0).name(), "pid");
         assert_eq!(physical.schema.field(0).data_type(), &DataType::Int64);
+    }
+
+    #[test]
+    fn projected_scan_narrows_scan_source_and_physical_schema() {
+        let runtime = Arc::new(StorageRuntime::new(1, 1).unwrap());
+        let snapshot = Snapshot {
+            version: 0,
+            files: Vec::new(),
+            schema: Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("name", DataType::Utf8View, true),
+            ])),
+        };
+        let logical = LogicalPlan::Scan {
+            table: "people".into(),
+            snapshot,
+            projection: Some(vec![1]),
+        };
+        let physical = plan(&logical, runtime).unwrap();
+        assert_eq!(physical.schema.fields().len(), 1);
+        assert_eq!(physical.schema.field(0).name(), "name");
+        let PhysicalSource::Scan(scan) = &physical.pipelines[0].source else {
+            panic!("expected Scan source");
+        };
+        assert_eq!(scan.projection.columns, vec!["name"]);
     }
 }
