@@ -69,6 +69,38 @@ impl LogicalPlan {
         }
     }
 
+    pub fn map_children(self, mut f: impl FnMut(LogicalPlan) -> LogicalPlan) -> LogicalPlan {
+        match self {
+            LogicalPlan::Scan { .. } => self,
+            LogicalPlan::Project { input, exprs } => LogicalPlan::Project {
+                input: Box::new(f(*input)),
+                exprs,
+            },
+            LogicalPlan::Filter { input, predicate } => LogicalPlan::Filter {
+                input: Box::new(f(*input)),
+                predicate,
+            },
+            LogicalPlan::Aggregate {
+                input,
+                group_by,
+                aggregates,
+            } => LogicalPlan::Aggregate {
+                input: Box::new(f(*input)),
+                group_by,
+                aggregates,
+            },
+            LogicalPlan::Sort { input, keys } => LogicalPlan::Sort {
+                input: Box::new(f(*input)),
+                keys,
+            },
+            LogicalPlan::Limit { input, skip, fetch } => LogicalPlan::Limit {
+                input: Box::new(f(*input)),
+                skip,
+                fetch,
+            },
+        }
+    }
+
     fn fmt_indented(&self, f: &mut fmt::Formatter<'_>, depth: usize) -> fmt::Result {
         write!(f, "{:indent$}", "", indent = depth * 2)?;
         match self {

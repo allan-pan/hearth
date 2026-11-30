@@ -125,7 +125,7 @@ fn fold_expr(expr: Expr, schema: &Schema, preserve_nullability: bool) -> Expr {
 }
 
 fn simplify(expr: Expr, schema: &Schema, preserve_nullability: bool) -> Expr {
-    let can_absorb = |x: &Expr| is_infallible(x) && (!preserve_nullability || !x.nullable(schema));
+    let can_absorb = |x: &Expr| x.is_infallible() && (!preserve_nullability || !x.nullable(schema));
     match expr {
         Expr::Binary {
             left,
@@ -169,7 +169,7 @@ fn simplify(expr: Expr, schema: &Schema, preserve_nullability: bool) -> Expr {
             Expr::Not(double_inner) => *double_inner,
             other => Expr::Not(Box::new(other)),
         },
-        Expr::IsNull { expr, negated } if !expr.nullable(schema) && is_infallible(&expr) => {
+        Expr::IsNull { expr, negated } if !expr.nullable(schema) && expr.is_infallible() => {
             Expr::Literal(ScalarValue::Boolean(negated))
         }
         other => other,
@@ -188,60 +188,25 @@ fn can_fold_now(expr: &Expr) -> bool {
     }
 }
 
-fn is_infallible(expr: &Expr) -> bool {
-    match expr {
-        Expr::Column { .. } | Expr::Literal(_) => true,
-        Expr::Cast { .. } | Expr::Aggregate(_) => false,
-        Expr::Binary { left, op, right } => match op {
-            BinaryOp::Add | BinaryOp::Subtract | BinaryOp::Multiply => false,
-            BinaryOp::Eq
-            | BinaryOp::NotEq
-            | BinaryOp::Lt
-            | BinaryOp::LtEq
-            | BinaryOp::Gt
-            | BinaryOp::GtEq
-            | BinaryOp::And
-            | BinaryOp::Or => is_infallible(left) && is_infallible(right),
-        },
-        Expr::Not(inner) | Expr::IsNull { expr: inner, .. } => is_infallible(inner),
-        Expr::InList { expr, list, .. } => is_infallible(expr) && list.iter().all(is_infallible),
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
-    use arrow::datatypes::{DataType, Field, Schema};
-    use storage::table::Snapshot;
+    use arrow::datatypes::{DataType, Field};
 
     use super::*;
     use crate::expr::AggFunc;
     use crate::optimizer::Optimizer;
+    use crate::optimizer::test_util::{bin, col, scan};
 
     fn scan_orders() -> LogicalPlan {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("qty", DataType::Int32, false),
-            Field::new("discount", DataType::Decimal128(15, 2), false),
-            Field::new("note", DataType::Utf8View, true),
-            Field::new("flag", DataType::Boolean, true),
-        ]));
-        LogicalPlan::Scan {
-            table: "orders".into(),
-            snapshot: Snapshot {
-                version: 0,
-                files: Vec::new(),
-                schema,
-            },
-            projection: None,
-        }
-    }
-
-    fn col(index: usize, name: &str) -> Expr {
-        Expr::Column {
-            index,
-            name: name.into(),
-        }
+        scan(
+            "orders",
+            vec![
+                Field::new("qty", DataType::Int32, false),
+                Field::new("discount", DataType::Decimal128(15, 2), false),
+                Field::new("note", DataType::Utf8View, true),
+                Field::new("flag", DataType::Boolean, true),
+            ],
+        )
     }
 
     fn dec(value: i128, precision: u8, scale: i8) -> Expr {
@@ -250,14 +215,6 @@ mod tests {
             precision,
             scale,
         })
-    }
-
-    fn bin(left: Expr, op: BinaryOp, right: Expr) -> Expr {
-        Expr::Binary {
-            left: Box::new(left),
-            op,
-            right: Box::new(right),
-        }
     }
 
     fn optimize(plan: LogicalPlan) -> LogicalPlan {

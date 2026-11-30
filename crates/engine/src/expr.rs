@@ -101,6 +101,28 @@ impl Expr {
         }
     }
 
+    pub fn is_infallible(&self) -> bool {
+        match self {
+            Expr::Column { .. } | Expr::Literal(_) => true,
+            Expr::Cast { .. } | Expr::Aggregate(_) => false,
+            Expr::Binary { left, op, right } => match op {
+                BinaryOp::Add | BinaryOp::Subtract | BinaryOp::Multiply => false,
+                BinaryOp::Eq
+                | BinaryOp::NotEq
+                | BinaryOp::Lt
+                | BinaryOp::LtEq
+                | BinaryOp::Gt
+                | BinaryOp::GtEq
+                | BinaryOp::And
+                | BinaryOp::Or => left.is_infallible() && right.is_infallible(),
+            },
+            Expr::Not(inner) | Expr::IsNull { expr: inner, .. } => inner.is_infallible(),
+            Expr::InList { expr, list, .. } => {
+                expr.is_infallible() && list.iter().all(Expr::is_infallible)
+            }
+        }
+    }
+
     pub fn map_children(self, mut f: impl FnMut(Expr) -> Expr) -> Expr {
         let Ok(mapped) = self.try_map_children::<std::convert::Infallible>(|child| Ok(f(child)));
         mapped

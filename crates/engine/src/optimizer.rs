@@ -9,6 +9,7 @@ use crate::expr::Expr;
 use crate::logical::LogicalPlan;
 
 mod constant_folding;
+mod predicate_pushdown;
 
 pub trait Rule {
     fn name(&self) -> &'static str;
@@ -22,7 +23,11 @@ pub struct Optimizer {
 impl Default for Optimizer {
     fn default() -> Self {
         Self {
-            rules: vec![Box::new(constant_folding::ConstantFolding)],
+            rules: vec![
+                Box::new(constant_folding::ConstantFolding),
+                Box::new(predicate_pushdown::PredicatePushdown),
+                Box::new(constant_folding::ConstantFolding),
+            ],
         }
     }
 }
@@ -91,14 +96,50 @@ fn schema_preserved(before: &Schema, after: &LogicalPlan) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod test_util {
     use std::sync::Arc;
 
-    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::datatypes::{Field, Schema};
     use storage::table::Snapshot;
 
+    use crate::expr::{BinaryOp, Expr};
+    use crate::logical::LogicalPlan;
+
+    pub(crate) fn scan(table: &str, fields: Vec<Field>) -> LogicalPlan {
+        LogicalPlan::Scan {
+            table: table.into(),
+            snapshot: Snapshot {
+                version: 0,
+                files: Vec::new(),
+                schema: Arc::new(Schema::new(fields)),
+            },
+            projection: None,
+        }
+    }
+
+    pub(crate) fn col(index: usize, name: &str) -> Expr {
+        Expr::Column {
+            index,
+            name: name.into(),
+        }
+    }
+
+    pub(crate) fn bin(left: Expr, op: BinaryOp, right: Expr) -> Expr {
+        Expr::Binary {
+            left: Box::new(left),
+            op,
+            right: Box::new(right),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow::datatypes::{DataType, Field};
+
+    use super::test_util::{bin, col, scan};
     use super::*;
-    use crate::expr::{AggExpr, AggFunc, ScalarValue};
+    use crate::expr::{AggExpr, AggFunc, BinaryOp, ScalarValue};
 
     struct NoopRule;
 
@@ -166,19 +207,13 @@ mod tests {
     }
 
     fn scan_people() -> LogicalPlan {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Int64, false),
-            Field::new("name", DataType::Utf8View, true),
-        ]));
-        LogicalPlan::Scan {
-            table: "people".into(),
-            snapshot: Snapshot {
-                version: 0,
-                files: Vec::new(),
-                schema,
-            },
-            projection: None,
-        }
+        scan(
+            "people",
+            vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("name", DataType::Utf8View, true),
+            ],
+        )
     }
 
     #[test]
@@ -235,5 +270,36 @@ mod tests {
         let before = plan.to_string();
         let out = Optimizer::none().optimize(plan).unwrap();
         assert_eq!(out.to_string(), before);
+    }
+
+    #[test]
+    fn default_optimizer_folds_constants_exposed_by_predicate_pushdown() {
+        let project = LogicalPlan::Project {
+            input: Box::new(scan_people()),
+            exprs: vec![
+                (
+                    bin(
+                        Expr::Literal(ScalarValue::Int64(1)),
+                        BinaryOp::Add,
+                        Expr::Literal(ScalarValue::Int64(2)),
+                    ),
+                    "x".into(),
+                ),
+                (col(0, "id"), "id".into()),
+            ],
+        };
+        let plan = LogicalPlan::Filter {
+            input: Box::new(project),
+            predicate: bin(
+                col(0, "x"),
+                BinaryOp::Lt,
+                Expr::Literal(ScalarValue::Int64(10)),
+            ),
+        };
+        let out = Optimizer::default().optimize(plan).unwrap();
+        assert_eq!(
+            out.to_string(),
+            concat!("Project: 3 AS x, #0 id\n", "  Scan: people\n")
+        );
     }
 }
