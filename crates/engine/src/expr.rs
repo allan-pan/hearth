@@ -101,6 +101,11 @@ impl Expr {
         }
     }
 
+    pub fn map_children(self, mut f: impl FnMut(Expr) -> Expr) -> Expr {
+        let Ok(mapped) = self.try_map_children::<std::convert::Infallible>(|child| Ok(f(child)));
+        mapped
+    }
+
     pub fn try_map_children<E>(
         self,
         mut f: impl FnMut(Expr) -> Result<Expr, E>,

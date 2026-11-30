@@ -20,6 +20,7 @@ mod sort;
 mod tests;
 
 pub use aggregate::AggregateSink;
+pub use eval::evaluate_constant;
 pub use filter::FilterOp;
 pub use limit::LimitOp;
 pub use project::ProjectOp;

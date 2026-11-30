@@ -5,10 +5,6 @@ use arrow::datatypes::{DataType, Date32Type, Decimal128Type, DecimalType};
 use chrono::NaiveDate;
 
 #[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "not every literal type is bound yet")
-)]
 pub enum ScalarValue {
     Boolean(bool),
     Int32(i32),

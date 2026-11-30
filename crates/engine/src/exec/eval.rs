@@ -9,7 +9,7 @@ use arrow::{
         CastOptions,
         kernels::{boolean, cast, cmp, numeric},
     },
-    datatypes::DataType,
+    datatypes::{DataType, Date32Type, Decimal128Type, Float64Type, Int32Type, Int64Type, Schema},
     error::ArrowError,
     record_batch::RecordBatch,
 };
@@ -49,6 +49,39 @@ impl ColumnarValue {
             ScalarValue::Utf8(v) => Arc::new(StringViewArray::from(vec![v.as_str()])),
         };
         Ok(Self::from_array(array, true))
+    }
+
+    pub fn into_scalar(self) -> Option<ScalarValue> {
+        let Self::Scalar(array) = self else {
+            return None;
+        };
+        if array.is_null(0) {
+            return None;
+        }
+        match array.data_type() {
+            DataType::Boolean => Some(ScalarValue::Boolean(array.as_boolean().value(0))),
+            DataType::Int32 => Some(ScalarValue::Int32(
+                array.as_primitive::<Int32Type>().value(0),
+            )),
+            DataType::Int64 => Some(ScalarValue::Int64(
+                array.as_primitive::<Int64Type>().value(0),
+            )),
+            DataType::Float64 => Some(ScalarValue::Float64(
+                array.as_primitive::<Float64Type>().value(0),
+            )),
+            DataType::Decimal128(precision, scale) => Some(ScalarValue::Decimal128 {
+                value: array.as_primitive::<Decimal128Type>().value(0),
+                precision: *precision,
+                scale: *scale,
+            }),
+            DataType::Date32 => Some(ScalarValue::Date32(
+                array.as_primitive::<Date32Type>().value(0),
+            )),
+            DataType::Utf8View => Some(ScalarValue::Utf8(
+                array.as_string_view().value(0).to_owned(),
+            )),
+            _ => None,
+        }
     }
 
     pub fn data_type(&self) -> &DataType {
@@ -145,6 +178,28 @@ pub fn evaluate(expr: &Expr, batch: &RecordBatch) -> EngineResult<ColumnarValue>
     };
     debug_assert_eq!(value.data_type(), &expr.data_type(batch.schema_ref()));
     Ok(value)
+}
+
+pub fn evaluate_constant(expr: &Expr) -> Option<ScalarValue> {
+    if contains_column(expr) {
+        return None;
+    }
+    let batch = RecordBatch::new_empty(Arc::new(Schema::empty()));
+    evaluate(expr, &batch).ok()?.into_scalar()
+}
+
+fn contains_column(expr: &Expr) -> bool {
+    match expr {
+        Expr::Column { .. } => true,
+        Expr::Literal(_) | Expr::Aggregate(_) => false,
+        Expr::Binary { left, right, .. } => contains_column(left) || contains_column(right),
+        Expr::Not(inner) | Expr::IsNull { expr: inner, .. } | Expr::Cast { expr: inner, .. } => {
+            contains_column(inner)
+        }
+        Expr::InList { expr, list, .. } => {
+            contains_column(expr) || list.iter().any(contains_column)
+        }
+    }
 }
 
 fn eval_binary(
@@ -645,6 +700,20 @@ mod tests {
             assert!(is_scalar);
             assert_eq!(array.len(), 1);
             assert_eq!(array.data_type(), &variant.data_type());
+            assert_eq!(val.into_scalar(), Some(variant));
         }
+    }
+
+    #[test]
+    fn evaluate_constant_returns_none_for_column_expressions() {
+        assert_eq!(evaluate_constant(&col(0, "id")), None);
+        assert_eq!(
+            evaluate_constant(&bin(
+                col(0, "id"),
+                BinaryOp::Add,
+                lit(ScalarValue::Int64(1))
+            )),
+            None
+        );
     }
 }

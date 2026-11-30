@@ -8,14 +8,23 @@ use crate::error::EngineResult;
 use crate::expr::Expr;
 use crate::logical::LogicalPlan;
 
+mod constant_folding;
+
 pub trait Rule {
     fn name(&self) -> &'static str;
     fn apply(&self, plan: LogicalPlan) -> EngineResult<LogicalPlan>;
 }
 
-#[derive(Default)]
 pub struct Optimizer {
     rules: Vec<Box<dyn Rule>>,
+}
+
+impl Default for Optimizer {
+    fn default() -> Self {
+        Self {
+            rules: vec![Box::new(constant_folding::ConstantFolding)],
+        }
+    }
 }
 
 impl Optimizer {
