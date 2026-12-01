@@ -34,27 +34,17 @@ use crate::runtime::StorageRuntime;
 use crate::scan::{Predicate, Projection};
 use crate::table::Snapshot;
 
-/// Arrow batches from one scan, pulled by a synchronous caller.
+/// Synchronous stream of non-empty Arrow batches from a scan.
 ///
-/// Order: batches from one split arrive in row order, but splits are read concurrently, so
-/// batches from different splits (and files) interleave in no fixed order.
-///
-/// Batches are never empty. With a limit, the total number of rows yielded is exactly
-/// `min(limit, matching rows)`.
-///
-/// After an `Err` item the stream is finished: the scan is stopped and `next` returns `None`.
-///
-/// Dropping the stream stops the background readers. They notice at their next chunk or send.
+/// Batches interleave across splits/files in arbitrary order (row order holds within a split).
+/// Yields at most `limit` rows, terminates after the first `Err`, and cancels readers on drop.
 pub struct BatchStream {
     rx: mpsc::Receiver<StorageResult<RecordBatch>>,
     pruning_report: PruningReport,
-    /// Set on drop, on error and when the limit is reached. Readers check it before each chunk.
     cancelled: Arc<AtomicBool>,
-    /// Number of Vortex chunks read so far, so tests can check that a dropped stream stops.
     #[cfg(test)]
     chunks_read: Arc<AtomicUsize>,
     finished: bool,
-    /// Keeps the I/O and CPU pools alive while the scan runs.
     _runtime: Arc<StorageRuntime>,
 }
 
@@ -72,13 +62,9 @@ impl BatchStream {
 impl Iterator for BatchStream {
     type Item = StorageResult<RecordBatch>;
 
-    /// Blocks until the next batch is ready, or returns `None` when the scan is done.
-    ///
     /// # Panics
     ///
-    /// Must not be called from a thread that runs a Tokio runtime (including the storage pools,
-    /// or inside `block_on`): it uses `blocking_recv`, and Tokio panics when a thread inside a
-    /// runtime blocks. Call it from a plain thread such as an engine worker.
+    /// Panics if called from a Tokio runtime thread (uses `blocking_recv`).
     fn next(&mut self) -> Option<Self::Item> {
         if self.finished {
             return None;
@@ -94,25 +80,28 @@ impl Iterator for BatchStream {
 
 impl Drop for BatchStream {
     fn drop(&mut self) {
-        // The receiver is dropped right after this, which also fails any pending send.
         self.cancelled.store(true, Ordering::SeqCst);
     }
 }
 
-/// State shared by every split of one scan.
+const CHANNEL_CAPACITY_PER_THREAD: usize = 2;
+
+enum RowLimit {
+    Unlimited,
+    Limited(AtomicUsize),
+}
+
 struct Shared {
     session: VortexSession,
     cpu: tokio::runtime::Handle,
     schema: SchemaRef,
     projection: Expression,
-    /// `None` when the scan keeps every row.
     filter: Option<Expression>,
     tx: mpsc::Sender<StorageResult<RecordBatch>>,
     cancelled: Arc<AtomicBool>,
     #[cfg(test)]
     chunks_read: Arc<AtomicUsize>,
-    /// Rows still allowed by the limit. `usize::MAX` when there is no limit.
-    remaining: AtomicUsize,
+    remaining: RowLimit,
 }
 
 impl Shared {
@@ -120,14 +109,13 @@ impl Shared {
         self.cancelled.load(Ordering::SeqCst)
     }
 
-    /// Takes up to `want` rows from the limit and returns how many were granted. Stops the scan
-    /// once the limit is used up.
     fn reserve(&self, want: usize) -> usize {
-        let before = self
-            .remaining
-            .update(Ordering::SeqCst, Ordering::SeqCst, |left| {
-                left - want.min(left)
-            });
+        let RowLimit::Limited(remaining) = &self.remaining else {
+            return want;
+        };
+        let before = remaining.update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+            left - want.min(left)
+        });
         let granted = want.min(before);
         if granted == before {
             self.cancelled.store(true, Ordering::SeqCst);
@@ -141,13 +129,11 @@ impl Shared {
     }
 }
 
-/// One planned file. The first split to read it opens it, and the others reuse it.
 struct FileSource {
     path: PathBuf,
     opened: OnceCell<OpenedFile>,
 }
 
-/// An open file with the scan's expressions bound to its schema.
 struct OpenedFile {
     file: VortexFile,
     projection: BoundExpression,
@@ -172,13 +158,9 @@ impl FileSource {
     }
 }
 
-/// Plans the scan, then reads its splits in the background.
+/// Plans and starts a background scan; see [`BatchStream`].
 ///
-/// Planning errors (unknown column, bad predicate) are returned here as
-/// [`StorageError::Plan`] before any task starts. Errors while reading arrive as an `Err` item in
-/// the stream.
-///
-/// Batches from different splits arrive in no fixed order; see [`BatchStream`].
+/// Validation errors return [`StorageError::Plan`] immediately; read errors yield in the stream.
 pub fn scan(
     runtime: &Arc<StorageRuntime>,
     snapshot: &Snapshot,
@@ -216,7 +198,7 @@ pub fn scan(
         .collect();
 
     let threads = runtime.cpu_threads();
-    let (tx, rx) = mpsc::channel(2 * threads);
+    let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY_PER_THREAD * threads);
     let cancelled = Arc::new(AtomicBool::new(false));
     #[cfg(test)]
     let chunks_read = Arc::new(AtomicUsize::new(0));
@@ -231,11 +213,12 @@ pub fn scan(
         cancelled: cancelled.clone(),
         #[cfg(test)]
         chunks_read: chunks_read.clone(),
-        remaining: AtomicUsize::new(limit.unwrap_or(usize::MAX)),
+        remaining: match limit {
+            Some(n) => RowLimit::Limited(AtomicUsize::new(n)),
+            None => RowLimit::Unlimited,
+        },
     });
 
-    // The driver holds no `Arc<StorageRuntime>`: if the stream (and with it the last runtime
-    // reference) is dropped, the pools shut down and the driver is dropped with them.
     runtime.io().spawn(async move {
         futures::stream::iter(splits)
             .for_each_concurrent(threads, |(source, rows)| {
@@ -247,7 +230,6 @@ pub fn scan(
                 }
             })
             .await;
-        // `shared.tx` drops here, closing the channel once every split is done.
     });
 
     Ok(BatchStream {
@@ -261,8 +243,6 @@ pub fn scan(
     })
 }
 
-/// Reads one split chunk by chunk and sends its non-empty batches. Returns early, without
-/// error, when the scan is cancelled or the consumer is gone.
 async fn read_split(
     shared: &Arc<Shared>,
     source: &FileSource,
@@ -346,8 +326,6 @@ fn to_record_batch(
 }
 
 #[cfg(test)]
-// `&[0..n]` is a list of one file holding the range `0..n`, not a mistyped range.
-#[allow(clippy::single_range_in_vec_init)]
 mod tests {
     use super::*;
     use crate::scan::CmpOp;
@@ -360,13 +338,16 @@ mod tests {
         Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]))
     }
 
-    /// Writes one file per range, with an Int64 `id` column holding the range. File ids start at 1.
     fn id_table(ranges: &[Range<i64>]) -> TestTable {
         let files = ranges
             .iter()
             .map(|range| vec![Arc::new(Int64Array::from_iter_values(range.clone())) as ArrayRef])
             .collect();
         write_table(id_schema(), files)
+    }
+
+    fn single_id_table(range: Range<i64>) -> TestTable {
+        id_table(std::slice::from_ref(&range))
     }
 
     fn runtime(cpu: usize) -> Arc<StorageRuntime> {
@@ -383,7 +364,7 @@ mod tests {
 
     #[test]
     fn full_scan_returns_every_row() {
-        let table = id_table(&[0..300_000]);
+        let table = single_id_table(0..300_000);
         let rt = runtime(2);
         let batches = collect(scan(&rt, &table.snapshot, &ids(), &Predicate::True, None).unwrap());
 
@@ -399,7 +380,7 @@ mod tests {
 
     #[test]
     fn predicate_and_projection_apply() {
-        let table = id_table(&[0..300_000]);
+        let table = single_id_table(0..300_000);
         let rt = runtime(2);
         let predicate = Predicate::compare("id", CmpOp::Ge, 250_000i64);
         let batches = collect(scan(&rt, &table.snapshot, &ids(), &predicate, None).unwrap());
@@ -412,7 +393,7 @@ mod tests {
 
     #[test]
     fn limit_is_exact() {
-        let table = id_table(&[0..300_000]);
+        let table = single_id_table(0..300_000);
         let rt = runtime(2);
 
         let batches =
@@ -428,7 +409,6 @@ mod tests {
 
     #[test]
     fn limit_is_exact_across_concurrent_splits() {
-        // Many splits read at once; the shared counter must still cap the total exactly.
         let table = id_table(&[0..300_000, 300_000..600_000]);
         let rt = runtime(4);
         let predicate = Predicate::compare("id", CmpOp::Ge, 0i64);
@@ -439,7 +419,7 @@ mod tests {
 
     #[test]
     fn limit_zero_reads_nothing() {
-        let table = id_table(&[0..1_000]);
+        let table = single_id_table(0..1_000);
         let rt = runtime(1);
         let predicate = Predicate::compare("id", CmpOp::Ge, 0i64);
         let mut stream = scan(&rt, &table.snapshot, &ids(), &predicate, Some(0)).unwrap();
@@ -480,7 +460,7 @@ mod tests {
 
     #[test]
     fn read_error_is_reported_then_stream_ends() {
-        let mut table = id_table(&[0..10]);
+        let mut table = single_id_table(0..10);
         let file = &mut table.snapshot.files[0];
         file.path = file.path.with_file_name("does-not-exist.vortex");
         let rt = runtime(1);
@@ -491,10 +471,10 @@ mod tests {
 
     #[test]
     fn dropping_the_stream_stops_reading() {
-        // 6 files x 140,000 rows = 12 splits.
         let ranges: Vec<_> = (0..6).map(|i| i * 140_000..(i + 1) * 140_000).collect();
         let table = id_table(&ranges);
-        let rt = runtime(1);
+        let cpu_threads = 1;
+        let rt = runtime(cpu_threads);
 
         let full = scan(&rt, &table.snapshot, &ids(), &Predicate::True, None).unwrap();
         let full_chunks = full.chunks_read.clone();
@@ -510,12 +490,12 @@ mod tests {
         let after = chunks.load(Ordering::SeqCst);
         eprintln!("chunks: full scan {total}, at first batch {at_first}, after drop {after}");
 
-        // With 1 CPU thread one split is read at a time and the channel holds 2 batches. Every
-        // chunk here gives a non-empty batch, so the reader can be at most 1 (taken) + 2
-        // (buffered) + 1 (blocked in send) = 4 chunks ahead before it must wait for the
-        // consumer. Once the stream is dropped, that send fails and the cancelled flag stops it.
-        assert!(after <= 4, "read {after} chunks after drop");
-        assert!(total > 4, "full scan read only {total} chunks");
+        let consumed = 1;
+        let channel_capacity = CHANNEL_CAPACITY_PER_THREAD * cpu_threads;
+        let pending_send = cpu_threads;
+        let max_chunks = consumed + channel_capacity + pending_send;
+        assert!(after <= max_chunks, "read {after} chunks after drop");
+        assert!(total > max_chunks, "full scan read only {total} chunks");
     }
 
     #[test]
@@ -527,14 +507,12 @@ mod tests {
 
         let start = std::time::Instant::now();
         drop(stream);
-        // Shutting the pools down runs in the background, so the drop should not wait for reads.
         assert!(
             start.elapsed() < Duration::from_secs(1),
             "drop took {:?}",
             start.elapsed()
         );
 
-        // The caller's own handle keeps working after the scan is gone.
         let again = collect(scan(&rt, &table.snapshot, &ids(), &Predicate::True, Some(5)).unwrap());
         assert_eq!(again.iter().map(|b| b.num_rows()).sum::<usize>(), 5);
     }

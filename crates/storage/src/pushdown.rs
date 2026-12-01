@@ -24,7 +24,6 @@ pub(crate) fn predicate_expr(predicate: &Predicate) -> Expression {
             };
             compare(col(column.as_str()), lit(value.to_scalar()))
         }
-        // `IN (a, b, c)` is `col = a OR col = b OR col = c`. An empty list matches nothing.
         Predicate::In { column, values } => values
             .iter()
             .map(|v| eq(col(column.as_str()), lit(v.to_scalar())))

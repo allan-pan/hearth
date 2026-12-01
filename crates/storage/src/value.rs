@@ -72,10 +72,6 @@ impl fmt::Display for Literal {
 }
 
 impl Literal {
-    /// Converts to the type of `field`, following the rules of the major engines: a wider
-    /// integer narrows only if it fits, a string parses as an integer (surrounding whitespace
-    /// allowed) or is an error, and a decimal rescales only if no digit is lost. Anything else
-    /// is an error rather than a silent NULL.
     pub(crate) fn coerce_to(&self, field: &Field) -> StorageResult<Literal> {
         let column = field.name();
         let plan = |msg: String| StorageError::Plan(msg);
@@ -129,8 +125,6 @@ impl Literal {
         })
     }
 
-    /// Orders two literals of the same type. `None` for mixed types, and for decimals with
-    /// different scales, whose raw values are not comparable.
     pub(crate) fn compare(&self, other: &Literal) -> Option<Ordering> {
         match (self, other) {
             (Literal::Int64(x), Literal::Int64(y)) => Some(x.cmp(y)),
@@ -184,8 +178,6 @@ fn rescale(value: i128, from_scale: i8, to_scale: i8) -> Option<i128> {
     }
 }
 
-/// Min and max of the non-null values of `column`. `None` when every value is null or the
-/// type has no [`Literal`] variant.
 pub(crate) fn min_max(column: &dyn Array) -> Option<(Literal, Literal)> {
     fn both<T>(
         min: Option<T>,

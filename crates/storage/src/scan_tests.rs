@@ -17,7 +17,6 @@ use crate::table::Snapshot;
 use crate::test_util::{TestTable, int64_values, write_table};
 use crate::value::Literal;
 
-/// The `name` value for ids 0..10. `None` marks a NULL.
 const NAMES: [Option<&str>; 10] = [
     Some("apple"),
     None,
@@ -49,7 +48,6 @@ fn scan_batches(snap: &Snapshot, column: &str, predicate: &Predicate) -> stream:
     stream::scan(&rt, snap, &Projection::new([column]), predicate, None).unwrap()
 }
 
-/// Scans the Int64 `column` and returns the matching values in ascending order.
 fn run(snap: &Snapshot, column: &str, predicate: Predicate) -> Vec<i64> {
     let batches: Vec<RecordBatch> = scan_batches(snap, column, &predicate)
         .map(|b| b.unwrap())
@@ -109,7 +107,6 @@ fn string_equality_matches_only_equal_rows() {
 
 #[test]
 fn string_range_drops_null_rows() {
-    // Every non-NULL name is greater than "", so only the NULL rows (1, 4, 7) are dropped.
     let t = people();
     assert_eq!(
         run(&t.snapshot, "id", name(CmpOp::Gt, "")),
@@ -149,7 +146,6 @@ fn not_inverts_a_comparison() {
 
 #[test]
 fn not_drops_null_rows_too() {
-    // NOT(name = "apple") is NULL for the NULL rows, so they are dropped like any NULL test.
     let t = people();
     let p = Predicate::Not(Box::new(name(CmpOp::Eq, "apple")));
     assert_eq!(run(&t.snapshot, "id", p), vec![2, 3, 6, 8, 9]);
@@ -234,7 +230,6 @@ fn out_of_range_literal_is_plan_error() {
 
 #[test]
 fn pruning_skips_files_outside_the_predicate() {
-    // File 1 holds ids 0..10 and file 2 holds 100..110. `id > 50` can only match file 2.
     let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
     let ids = |range: std::ops::Range<i64>| {
         vec![Arc::new(Int64Array::from_iter_values(range)) as ArrayRef]

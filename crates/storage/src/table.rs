@@ -7,8 +7,7 @@ use arrow::datatypes::Schema;
 
 use crate::value::Literal;
 
-/// Summary of one column inside one file. `None` for min or max means "unknown",
-/// for example an all-null column. Unknown stats never let a scan skip the file.
+/// Per-file column stats. `None` min/max means unknown and never prunes the file.
 #[derive(Debug, Clone)]
 pub struct ColumnStats {
     pub name: String,
@@ -17,7 +16,6 @@ pub struct ColumnStats {
     pub null_count: u64,
 }
 
-/// One immutable Vortex file of a table, with the metadata planning needs without opening it.
 #[derive(Debug, Clone)]
 pub struct TableFile {
     pub id: u64,
@@ -27,12 +25,11 @@ pub struct TableFile {
     pub stats: Vec<ColumnStats>,
 }
 
-/// A table at one version: its schema and the files that make it up. Scans read a snapshot, so
-/// files added or removed later don't change what a running scan sees.
+/// Immutable table view at one version; concurrent writes don't affect scans reading it.
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     pub version: u64,
     pub files: Vec<TableFile>,
-    /// Every file in the snapshot has this schema. A snapshot with no files is valid.
+    /// Shared by all files; empty `files` is valid.
     pub schema: Arc<Schema>,
 }

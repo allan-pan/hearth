@@ -22,7 +22,6 @@ use crate::stream;
 use crate::table::Snapshot;
 use crate::test_util::{TestTable, write_table};
 
-// Row counts from expected.json.
 const ROW_COUNTS: [(&str, usize); 8] = [
     ("region", 5),
     ("nation", 25),
@@ -34,19 +33,16 @@ const ROW_COUNTS: [(&str, usize); 8] = [
     ("lineitem", 600_572),
 ];
 
-// Lineitem values from expected.json, computed by DuckDB at SF 0.1.
 const LINEITEM_ROWS: usize = 600_572;
 const SUM_QUANTITY_CENTS: i128 = 1_533_480_200;
 const SUM_EXTENDEDPRICE_CENTS: i128 = 2_161_592_928_024;
 const SUM_COMMENT_BYTES: i64 = 15_922_811;
 const ORDERKEY_1000_TO_50000: usize = 49_188;
-const PARTKEY_1000_TO_5000: usize = 119_939; // Not in expected.json; computed with DuckDB.
+const PARTKEY_1000_TO_5000: usize = 119_939;
 const SHIPMODE_AIR: usize = 85_689;
 
 const DECIMAL_15_2: DataType = DataType::Decimal128(15, 2);
 
-/// The schema of one TPC-H table, using the DuckDB types from the TPC-H spec. Strings are
-/// `Utf8View`, the type the engine works with.
 fn table_schema(name: &str) -> SchemaRef {
     use DataType::{Date32, Int32, Int64, Utf8View};
     let fields: Vec<Field> = match name {
@@ -138,8 +134,6 @@ fn data_dir() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("/tmp/hearth-tpch/data"))
 }
 
-/// Reads `{name}.csv` and writes it as one Vortex file in a temporary directory. The CSV reader
-/// gives `Utf8`, so string columns are cast to `Utf8View` before writing.
 fn load_table(name: &str) -> TestTable {
     let target = table_schema(name);
     let read_schema: SchemaRef = Arc::new(Schema::new(
@@ -181,7 +175,6 @@ fn load_table(name: &str) -> TestTable {
     write_table(target, vec![columns])
 }
 
-/// Runs a scan with the given projection and returns every batch.
 fn scan_all(snap: &Snapshot, columns: &[&str], predicate: Predicate) -> Vec<RecordBatch> {
     let rt = Arc::new(StorageRuntime::with_defaults().unwrap());
     stream::scan(
@@ -200,7 +193,6 @@ fn row_count(batches: &[RecordBatch]) -> usize {
     batches.iter().map(|b| b.num_rows()).sum()
 }
 
-/// Sums a decimal column as its unscaled integer. At scale 2 that is the total in cents.
 fn decimal_sum_cents(batches: &[RecordBatch], column: &str) -> i128 {
     batches
         .iter()
@@ -299,8 +291,6 @@ fn tpch_lineitem_matches_duckdb() {
     );
 }
 
-/// Times lineitem scans with one column or all columns, with and without a filter. Each case
-/// runs three times and prints the median. Nothing is asserted; read the output.
 #[test]
 #[ignore = "timing run; needs TPC-H CSVs. Run with --ignored --nocapture"]
 fn tpch_lineitem_timing() {

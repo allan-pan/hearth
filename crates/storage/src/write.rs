@@ -11,20 +11,15 @@ use crate::runtime::StorageRuntime;
 use crate::table::{ColumnStats, TableFile};
 use crate::value::min_max;
 
-/// Makes temporary file names unique among writers in this process.
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
-/// Writes `batch` to `dir/{id}.vortex` and returns its [`TableFile`] with stats.
+/// Atomically writes and syncs `batch` to `dir/{id}.vortex`, returning its [`TableFile`].
 ///
-/// The file appears at its final path only once it is complete and synced, so a crash never
-/// leaves a partial table file behind. An existing file is never replaced: if `dir/{id}.vortex`
-/// already exists, this returns an [`Io`](crate::error::StorageError::Io) error of kind
-/// `AlreadyExists`.
+/// Returns `AlreadyExists` rather than overwriting an existing file.
 ///
-/// Blocks until the file is written. Like [`BatchStream::next`](crate::stream::BatchStream),
-/// it must not be called from a thread that runs a Tokio runtime.
+/// # Panics
 ///
-/// The file is not part of any snapshot until a commit adds it.
+/// Panics if called from a Tokio runtime thread (uses `block_on`).
 pub fn write_tablefile(
     runtime: &StorageRuntime,
     dir: &Path,
@@ -35,8 +30,7 @@ pub fn write_tablefile(
     let stats = compute_stats(&batch);
     let row_count = batch.num_rows() as u64;
 
-    // Write under a unique hidden name, then hard-link it into place. Unlike a rename, the
-    // link fails instead of replacing a file that is already there.
+    // hard_link fails with AlreadyExists instead of overwriting like rename.
     let temp = dir.join(format!(
         ".{id}.vortex.{}-{}.tmp",
         std::process::id(),
@@ -44,9 +38,13 @@ pub fn write_tablefile(
     ));
     let written = write_vortex(runtime, &temp, batch)
         .and_then(|()| std::fs::hard_link(&temp, &path).map_err(Into::into));
-    // Best effort: a leftover temporary file is harmless, and the write's own error matters more.
-    let _ = std::fs::remove_file(&temp);
+    let cleaned = match std::fs::remove_file(&temp) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    };
     written?;
+    cleaned?;
 
     let size_bytes = std::fs::metadata(&path)?.len();
     Ok(TableFile {
@@ -58,7 +56,6 @@ pub fn write_tablefile(
     })
 }
 
-/// Writes `batch` as a new Vortex file at `path` and syncs it to disk.
 fn write_vortex(runtime: &StorageRuntime, path: &Path, batch: RecordBatch) -> StorageResult<()> {
     let session = runtime.session();
     runtime.io().block_on(async {
@@ -74,8 +71,6 @@ fn write_vortex(runtime: &StorageRuntime, path: &Path, batch: RecordBatch) -> St
     })
 }
 
-/// Min, max and null count for each column. Types without stats support get `None` for min
-/// and max, which means "unknown" and never lets a scan skip the file.
 fn compute_stats(batch: &RecordBatch) -> Vec<ColumnStats> {
     batch
         .schema()

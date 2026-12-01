@@ -32,7 +32,6 @@ impl Projection {
                 .all(|(col, field)| col == field.name())
     }
 
-    /// Errors when a column is not in `schema`.
     pub(crate) fn validate(&self, schema: &Schema) -> StorageResult<()> {
         self.columns
             .iter()
@@ -49,8 +48,7 @@ pub enum CmpOp {
     Ge,
 }
 
-/// A row filter. Comparisons follow SQL NULL rules: a comparison with a NULL value is not true,
-/// and neither is its negation, so `NOT` drops NULL rows too.
+/// Row filter using SQL NULL semantics: comparisons with NULL and their `NOT` are not true.
 #[derive(Debug, Clone)]
 pub enum Predicate {
     Compare {
@@ -72,7 +70,6 @@ pub enum Predicate {
 }
 
 impl Predicate {
-    /// `column op value`, for example `Predicate::compare("id", CmpOp::Gt, 5i64)`.
     pub fn compare(column: impl Into<String>, op: CmpOp, value: impl Into<Literal>) -> Self {
         Predicate::Compare {
             column: column.into(),
@@ -81,10 +78,9 @@ impl Predicate {
         }
     }
 
-    /// Returns a copy with every literal converted to its column's type.
+    /// Coerces literals to their column types.
     ///
-    /// Errors when a column is unknown, when a literal can't be converted without changing its
-    /// value (see [`Literal`]), and for `IS NULL` on a non-nullable column.
+    /// Errors on unknown columns, lossy conversions, or `IS NULL` on a non-nullable column.
     pub fn coerce(&self, schema: &Schema) -> StorageResult<Predicate> {
         let all = |parts: &[Predicate]| -> StorageResult<Vec<Predicate>> {
             parts.iter().map(|p| p.coerce(schema)).collect()

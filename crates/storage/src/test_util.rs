@@ -21,13 +21,11 @@ pub(crate) fn sample_batch() -> RecordBatch {
     RecordBatch::try_new(schema, vec![ids, names]).unwrap()
 }
 
-/// A snapshot whose files live in a temporary directory, removed when this is dropped.
 pub(crate) struct TestTable {
     pub snapshot: Snapshot,
     _dir: TempDir,
 }
 
-/// Writes one file per entry of `files`, each holding the given columns. File ids start at 1.
 pub(crate) fn write_table(schema: SchemaRef, files: Vec<Vec<ArrayRef>>) -> TestTable {
     let dir = tempfile::tempdir().unwrap();
     let rt = StorageRuntime::new(1, 1).unwrap();
@@ -49,7 +47,6 @@ pub(crate) fn write_table(schema: SchemaRef, files: Vec<Vec<ArrayRef>>) -> TestT
     }
 }
 
-/// The values of the first column, which must be `Int64`, across all batches.
 pub(crate) fn int64_values(batches: &[RecordBatch]) -> Vec<i64> {
     batches
         .iter()

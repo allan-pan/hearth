@@ -2,12 +2,12 @@ use std::fmt;
 
 #[derive(Debug)]
 pub enum StorageError {
-    /// The request does not fit the table: unknown column, bad literal, and so on.
+    /// Invalid request (unknown column, bad literal, etc.).
     Plan(String),
     Io(std::io::Error),
     Arrow(arrow::error::ArrowError),
     Vortex(vortex::error::VortexError),
-    /// A broken invariant inside storage, such as a failed worker task.
+    /// Internal storage invariant violation (e.g. failed worker task).
     Internal(String),
 }
 

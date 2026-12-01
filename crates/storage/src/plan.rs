@@ -20,31 +20,19 @@ const BLOCK_ROWS: u64 = 8_192;
 
 const SPLIT_ROWS: u64 = 16 * BLOCK_ROWS;
 
-/// One file to read and the row ranges to read from it.
 #[derive(Debug, Clone)]
 pub(crate) struct FileScan {
     pub path: PathBuf,
-    /// Each range is one split, handed to one worker. Starts fall on multiples of 8,192 rows,
-    /// and every split is 131,072 rows (16 blocks) except the last, which may be shorter.
     pub splits: Vec<Range<u64>>,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct ScanPlan {
-    /// Files that survived pruning, in snapshot order. Each has at least one split.
     pub files: Vec<FileScan>,
     pub pruning_report: PruningReport,
-    /// The request's predicate coerced to the snapshot's schema, or `None` when it keeps every
-    /// row.
     pub filter: Option<Predicate>,
 }
 
-/// Validates the request against the snapshot's schema, prunes files by their stats, and cuts
-/// the remaining files into splits.
-///
-/// The limit drops splits that can't be needed. Without a filter every planned row reaches the
-/// output, so planning stops once the limit is covered. With a filter no row is certain to
-/// match, so every unpruned split is kept unless the limit is 0.
 pub(crate) fn plan(
     snapshot: &Snapshot,
     projection: &Projection,
@@ -60,7 +48,6 @@ pub(crate) fn plan(
 
     let mut files = Vec::new();
     let mut files_skipped = 0;
-    // Planned rows that are certain to reach the output.
     let mut certain_rows: u64 = 0;
 
     'files: for file in &snapshot.files {
@@ -100,7 +87,6 @@ pub(crate) fn plan(
     })
 }
 
-/// False only when `stats` prove that no row of the file can match `predicate`.
 fn can_match(predicate: &Predicate, stats: &[ColumnStats]) -> bool {
     match predicate {
         Predicate::Compare { column, op, value } => {
@@ -114,7 +100,6 @@ fn can_match(predicate: &Predicate, stats: &[ColumnStats]) -> bool {
             .is_none_or(|s| s.null_count > 0),
         Predicate::And(parts) => parts.iter().all(|p| can_match(p, stats)),
         Predicate::Or(parts) => parts.iter().any(|p| can_match(p, stats)),
-        // Negation can't be pruned safely from min and max alone, so keep the file.
         Predicate::Not(_) => true,
         Predicate::True => true,
     }
@@ -125,7 +110,6 @@ fn bounds<'a>(stats: &'a [ColumnStats], column: &str) -> Option<(&'a Literal, &'
     Some((stat.min.as_ref()?, stat.max.as_ref()?))
 }
 
-/// Whether `x op value` can hold for some `x` in `min..=max`. True when the types don't compare.
 fn may_hold(op: CmpOp, min: &Literal, max: &Literal, value: &Literal) -> bool {
     let min_vs_value = min.compare(value);
     let max_vs_value = max.compare(value);
@@ -300,8 +284,6 @@ mod tests {
         assert_eq!(plan.pruning_report.files_total, 0);
     }
 
-    /// For each operator, the values that skip a file holding ids 1..=3 and the values that
-    /// keep it.
     #[test]
     fn each_operator_prunes_by_the_right_bound() {
         let cases = [

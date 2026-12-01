@@ -18,7 +18,7 @@ struct RoutingExecutor {
 }
 
 impl Executor for RoutingExecutor {
-    /// Vortex `spawn` futures are light and only schedule other work, so they stay on I/O.
+    /// Vortex `spawn` futures only schedule work, so they stay on I/O.
     fn spawn(&self, fut: BoxFuture<'static, ()>) -> AbortHandleRef {
         Box::new(self.io.spawn(fut).abort_handle())
     }
@@ -36,20 +36,16 @@ impl Executor for RoutingExecutor {
     }
 }
 
-/// Dropping a `StorageRuntime` is safe anywhere, including inside an async context: the pools
-/// are shut down in the background instead of being joined.
+/// Safe to drop inside an async context: pools shut down in the background.
 pub struct StorageRuntime {
-    /// `None` only while dropping.
     io: Option<Runtime>,
-    /// `None` only while dropping.
     cpu: Option<Runtime>,
-    /// Vortex handles hold a weak reference to this, so it must live as long as the runtimes.
     executor: Arc<dyn Executor>,
     cpu_threads: usize,
 }
 
 impl StorageRuntime {
-    /// Builds both pools. `io_threads` and `cpu_threads` must be >= 1.
+    /// Both thread counts must be >= 1.
     pub fn new(io_threads: usize, cpu_threads: usize) -> std::io::Result<Self> {
         if io_threads == 0 || cpu_threads == 0 {
             return Err(std::io::Error::new(
@@ -79,7 +75,7 @@ impl StorageRuntime {
         })
     }
 
-    /// 2 I/O threads and one CPU thread per core (1 if the core count is unknown).
+    /// 2 I/O threads and 1 CPU thread per core (fallback: 1).
     pub fn with_defaults() -> std::io::Result<Self> {
         let cores = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -87,9 +83,7 @@ impl StorageRuntime {
         Self::new(2, cores)
     }
 
-    /// A Vortex session whose tasks run on these pools.
-    ///
-    /// The session holds a weak handle: it stops working once this `StorageRuntime` is dropped.
+    /// Session bound weakly to these pools; stops working once this runtime is dropped.
     pub fn session(&self) -> VortexSession {
         VortexSession::default().with_handle(Handle::new(Arc::downgrade(&self.executor)))
     }
@@ -115,8 +109,7 @@ impl StorageRuntime {
 
 impl Drop for StorageRuntime {
     fn drop(&mut self) {
-        // A tokio Runtime panics if dropped inside an async context; shutdown_background does not.
-        // The executor field is dropped after this, so it outlives both runtimes.
+        // Tokio panics if a Runtime is dropped in an async context; shutdown_background does not.
         if let Some(io) = self.io.take() {
             io.shutdown_background();
         }
