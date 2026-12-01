@@ -115,7 +115,7 @@ mod tests {
                 "  Filter: #0 id > 1\n",
                 "    Scan: people\n",
                 "== Physical Plan ==\n",
-                "P1: Scan(people) → Filter: #0 id > 1 → Project: #1 name → CollectSink\n",
+                "P1: Scan(people, filter=[id > 1]) → Filter: #0 id > 1 → Project: #1 name → CollectSink\n",
             )
         );
     }

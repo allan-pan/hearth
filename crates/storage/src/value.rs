@@ -4,10 +4,13 @@
 //! Supporting a new type means adding a [`Literal`] variant and one arm to each function here.
 
 use std::cmp::Ordering;
+use std::fmt;
 
 use arrow::array::{Array, AsArray};
 use arrow::compute::{max, max_string_view, min, min_string_view};
-use arrow::datatypes::{DataType, Date32Type, Decimal128Type, Field, Int32Type, Int64Type};
+use arrow::datatypes::{
+    DataType, Date32Type, Decimal128Type, DecimalType, Field, Int32Type, Int64Type,
+};
 use vortex::dtype::{DecimalDType, Nullability};
 use vortex::extension::datetime::{Date, TimeUnit};
 use vortex::scalar::{DecimalValue, Scalar};
@@ -42,6 +45,29 @@ impl From<&str> for Literal {
 impl From<String> for Literal {
     fn from(s: String) -> Self {
         Literal::Utf8(s)
+    }
+}
+
+impl fmt::Display for Literal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Literal::Int32(v) => write!(f, "{v}"),
+            Literal::Int64(v) => write!(f, "{v}"),
+            Literal::Utf8(v) => write!(f, "'{}'", v.replace('\'', "''")),
+            Literal::Date32(days) => match Date32Type::to_naive_date_opt(*days) {
+                Some(date) => write!(f, "date '{}'", date.format("%Y-%m-%d")),
+                None => write!(f, "date({days} days)"),
+            },
+            Literal::Decimal128 {
+                value,
+                precision,
+                scale,
+            } => write!(
+                f,
+                "{}",
+                Decimal128Type::format_decimal(*value, *precision, *scale)
+            ),
+        }
     }
 }
 

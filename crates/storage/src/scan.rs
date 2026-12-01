@@ -1,5 +1,7 @@
 //! Scan requests: which columns to read ([`Projection`]) and which rows to keep ([`Predicate`]).
 
+use std::fmt;
+
 use arrow::datatypes::{Field, Schema};
 
 use crate::error::{StorageError, StorageResult};
@@ -15,6 +17,19 @@ impl Projection {
         Self {
             columns: columns.into_iter().map(Into::into).collect(),
         }
+    }
+
+    pub fn all(schema: &Schema) -> Self {
+        Self::new(schema.fields().iter().map(|f| f.name().as_str()))
+    }
+
+    pub fn is_all(&self, schema: &Schema) -> bool {
+        self.columns.len() == schema.fields().len()
+            && self
+                .columns
+                .iter()
+                .zip(schema.fields())
+                .all(|(col, field)| col == field.name())
     }
 
     /// Errors when a column is not in `schema`.
@@ -104,6 +119,81 @@ impl Predicate {
             Predicate::True => Predicate::True,
         })
     }
+}
+
+impl fmt::Display for CmpOp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            CmpOp::Eq => "=",
+            CmpOp::Lt => "<",
+            CmpOp::Le => "<=",
+            CmpOp::Gt => ">",
+            CmpOp::Ge => ">=",
+        })
+    }
+}
+
+impl fmt::Display for Predicate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Predicate::True => f.write_str("true"),
+            Predicate::Compare { column, op, value } => write!(f, "{column} {op} {value}"),
+            Predicate::In { column, values } => fmt_in(f, column, false, values),
+            Predicate::IsNull { column } => write!(f, "{column} IS NULL"),
+            Predicate::Not(inner) => match inner.as_ref() {
+                Predicate::Compare {
+                    column,
+                    op: CmpOp::Eq,
+                    value,
+                } => write!(f, "{column} <> {value}"),
+                Predicate::In { column, values } => fmt_in(f, column, true, values),
+                Predicate::IsNull { column } => write!(f, "{column} IS NOT NULL"),
+                other => write!(f, "NOT ({other})"),
+            },
+            Predicate::And(parts) if parts.is_empty() => f.write_str("true"),
+            Predicate::And(parts) => {
+                fmt_bool_chain(f, parts, " AND ", |p| matches!(p, Predicate::Or(_)))
+            }
+            Predicate::Or(parts) if parts.is_empty() => f.write_str("false"),
+            Predicate::Or(parts) => fmt_bool_chain(f, parts, " OR ", |_| false),
+        }
+    }
+}
+
+fn fmt_in(
+    f: &mut fmt::Formatter<'_>,
+    column: &str,
+    negated: bool,
+    values: &[Literal],
+) -> fmt::Result {
+    let not = if negated { " NOT" } else { "" };
+    write!(f, "{column}{not} IN (")?;
+    for (i, value) in values.iter().enumerate() {
+        if i > 0 {
+            f.write_str(", ")?;
+        }
+        write!(f, "{value}")?;
+    }
+    f.write_str(")")
+}
+
+fn fmt_bool_chain(
+    f: &mut fmt::Formatter<'_>,
+    parts: &[Predicate],
+    sep: &str,
+    needs_parens: impl Fn(&Predicate) -> bool,
+) -> fmt::Result {
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 {
+            f.write_str(sep)?;
+        }
+        if needs_parens(part) {
+            write!(f, "({part})")?;
+        } else {
+            write!(f, "{part}")?;
+        }
+    }
+    Ok(())
 }
 
 fn field<'a>(schema: &'a Schema, column: &str) -> StorageResult<&'a Field> {

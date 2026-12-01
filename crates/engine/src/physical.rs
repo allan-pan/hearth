@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use arrow::datatypes::SchemaRef;
 use storage::runtime::StorageRuntime;
-use storage::scan::{Predicate, Projection};
+use storage::scan::Projection;
 
 use crate::error::EngineResult;
 use crate::exec::{
@@ -13,6 +13,10 @@ use crate::exec::{
     Pipeline, ProjectOp, ScanSource, SlotId, SlotSource, SortSink, TopNSink,
 };
 use crate::logical::{LogicalPlan, aggregate_schema, project_schema};
+
+mod pushdown;
+
+use pushdown::pushdown_predicate;
 
 const TOP_N_MAX_K: usize = 1_000_000;
 
@@ -89,25 +93,20 @@ impl PipelineBuilder {
                 projection,
             } => {
                 let schema = logical.schema();
-                let source = match projection {
-                    Some(indices) => ScanSource {
-                        table: table.clone(),
-                        runtime: self.runtime.clone(),
-                        snapshot: snapshot.clone(),
-                        projection: Projection::new(
-                            indices
-                                .iter()
-                                .map(|&i| snapshot.schema.field(i).name().as_str()),
-                        ),
-                        predicate: Predicate::True,
-                        limit: None,
-                    },
-                    None => ScanSource::all_columns(
-                        table.as_str(),
-                        self.runtime.clone(),
-                        snapshot.clone(),
+                let projection = match projection {
+                    Some(indices) => Projection::new(
+                        indices
+                            .iter()
+                            .map(|&i| snapshot.schema.field(i).name().as_str()),
                     ),
+                    None => Projection::all(&snapshot.schema),
                 };
+                let source = ScanSource::new(
+                    table.as_str(),
+                    self.runtime.clone(),
+                    snapshot.clone(),
+                    projection,
+                );
                 Ok(PartialPipeline::from_source(
                     PhysicalSource::Scan(source),
                     schema,
@@ -115,6 +114,11 @@ impl PipelineBuilder {
             }
             LogicalPlan::Filter { input, predicate } => {
                 let mut partial = self.build(input)?;
+                if partial.operators.is_empty()
+                    && let PhysicalSource::Scan(scan) = &mut partial.source
+                {
+                    scan.predicate = pushdown_predicate(predicate, &partial.schema);
+                }
                 partial.operators.push(PhysicalOperator::Filter(FilterOp {
                     predicate: predicate.clone(),
                 }));
@@ -149,6 +153,16 @@ impl PipelineBuilder {
                 }
                 _ => {
                     let mut partial = self.build(input)?;
+                    if let Some(n) = *fetch
+                        && let Some(scan_limit) = skip.checked_add(n)
+                        && partial
+                            .operators
+                            .iter()
+                            .all(|op| matches!(op, PhysicalOperator::Project(_)))
+                        && let PhysicalSource::Scan(scan) = &mut partial.source
+                    {
+                        scan.limit = Some(scan_limit);
+                    }
                     partial.operators.push(PhysicalOperator::Limit(LimitOp {
                         skip: *skip,
                         fetch: *fetch,
@@ -235,7 +249,7 @@ mod tests {
                 .unwrap();
         assert_eq!(
             physical.to_string(),
-            "P1: Scan(people) → Filter: #0 id > 1 → Project: #1 name AS label, #0 id → Limit: skip 2, fetch 10 → CollectSink"
+            "P1: Scan(people, filter=[id > 1]) → Filter: #0 id > 1 → Project: #1 name AS label, #0 id → Limit: skip 2, fetch 10 → CollectSink"
         );
         assert_eq!(physical.schema.field(0).name(), "label");
         assert_eq!(physical.schema.field(1).name(), "id");
@@ -257,7 +271,7 @@ mod tests {
         assert_eq!(
             physical.to_string(),
             concat!(
-                "P1: Scan(people) → Filter: #0 id > 1 → UngroupedAggregateSink: aggregates [COUNT(*), SUM(#0 id)]\n",
+                "P1: Scan(people, filter=[id > 1]) → Filter: #0 id > 1 → UngroupedAggregateSink: aggregates [COUNT(*), SUM(#0 id)]\n",
                 "P2: SlotSource(P1) → Project: #0 COUNT(*), #1 SUM(#0 id) AS total → CollectSink"
             )
         );
@@ -426,5 +440,45 @@ mod tests {
             panic!("expected Scan source");
         };
         assert_eq!(scan.projection.columns, vec!["name"]);
+    }
+
+    #[test]
+    fn limit_pushdown_pushes_through_project_only_and_skips_filter_agg_sort_offset_overflow() {
+        let project_limit = plan_sql("SELECT name FROM people LIMIT 10 OFFSET 5").unwrap();
+        assert_eq!(
+            project_limit.to_string(),
+            "P1: Scan(people, limit=15) → Project: #1 name → Limit: skip 5, fetch 10 → CollectSink"
+        );
+
+        let offset_only = plan_sql("SELECT name FROM people OFFSET 5").unwrap();
+        assert_eq!(
+            offset_only.to_string(),
+            "P1: Scan(people) → Project: #1 name → Limit: skip 5, fetch all → CollectSink"
+        );
+
+        let over_filter = plan_sql("SELECT name FROM people WHERE id > 1 LIMIT 10").unwrap();
+        assert_eq!(
+            over_filter.to_string(),
+            "P1: Scan(people, filter=[id > 1]) → Filter: #0 id > 1 → Project: #1 name → Limit: skip 0, fetch 10 → CollectSink"
+        );
+
+        let over_agg = plan_sql("SELECT COUNT(*) FROM people LIMIT 1").unwrap();
+        assert_eq!(
+            over_agg.to_string(),
+            concat!(
+                "P1: Scan(people) → UngroupedAggregateSink: aggregates [COUNT(*)]\n",
+                "P2: SlotSource(P1) → Project: #0 COUNT(*) → Limit: skip 0, fetch 1 → CollectSink"
+            )
+        );
+
+        let overflow_sql = format!("SELECT name FROM people LIMIT 1 OFFSET {}", usize::MAX);
+        let overflow = plan_sql(&overflow_sql).unwrap();
+        assert_eq!(
+            overflow.to_string(),
+            format!(
+                "P1: Scan(people) → Project: #1 name → Limit: skip {}, fetch 1 → CollectSink",
+                usize::MAX
+            )
+        );
     }
 }

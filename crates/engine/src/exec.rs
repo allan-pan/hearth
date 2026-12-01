@@ -244,7 +244,7 @@ pub struct Pipeline {
 impl fmt::Display for PhysicalSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Scan(scan) => write!(f, "Scan({})", scan.table),
+            Self::Scan(scan) => write!(f, "{scan}"),
             Self::Empty => write!(f, "Empty"),
             Self::Slot(source) => write!(f, "SlotSource(P{})", source.slot.0 + 1),
         }

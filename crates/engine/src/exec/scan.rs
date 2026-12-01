@@ -1,3 +1,4 @@
+use std::fmt;
 use std::sync::Arc;
 
 use arrow::record_batch::RecordBatch;
@@ -19,13 +20,12 @@ pub struct ScanSource {
 }
 
 impl ScanSource {
-    pub fn all_columns(
+    pub fn new(
         table: impl Into<String>,
         runtime: Arc<StorageRuntime>,
         snapshot: Snapshot,
+        projection: Projection,
     ) -> Self {
-        let projection =
-            Projection::new(snapshot.schema.fields().iter().map(|f| f.name().as_str()));
         Self {
             table: table.into(),
             runtime,
@@ -34,6 +34,16 @@ impl ScanSource {
             predicate: Predicate::True,
             limit: None,
         }
+    }
+
+    #[cfg(test)]
+    pub fn all_columns(
+        table: impl Into<String>,
+        runtime: Arc<StorageRuntime>,
+        snapshot: Snapshot,
+    ) -> Self {
+        let projection = Projection::all(&snapshot.schema);
+        Self::new(table, runtime, snapshot, projection)
     }
 }
 
@@ -59,6 +69,22 @@ impl Source for ScanSource {
         local: &mut Self::Local,
     ) -> EngineResult<Option<RecordBatch>> {
         Ok(local.next().transpose()?)
+    }
+}
+
+impl fmt::Display for ScanSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Scan({}", self.table)?;
+        if !self.projection.is_all(&self.snapshot.schema) {
+            write!(f, ", cols=[{}]", self.projection.columns.join(", "))?;
+        }
+        if !matches!(self.predicate, Predicate::True) {
+            write!(f, ", filter=[{}]", self.predicate)?;
+        }
+        if let Some(limit) = self.limit {
+            write!(f, ", limit={limit}")?;
+        }
+        write!(f, ")")
     }
 }
 
