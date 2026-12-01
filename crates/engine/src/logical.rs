@@ -69,6 +69,17 @@ impl LogicalPlan {
         }
     }
 
+    pub fn input(&self) -> Option<&LogicalPlan> {
+        match self {
+            LogicalPlan::Scan { .. } => None,
+            LogicalPlan::Project { input, .. }
+            | LogicalPlan::Filter { input, .. }
+            | LogicalPlan::Aggregate { input, .. }
+            | LogicalPlan::Sort { input, .. }
+            | LogicalPlan::Limit { input, .. } => Some(input),
+        }
+    }
+
     pub fn map_children(self, mut f: impl FnMut(LogicalPlan) -> LogicalPlan) -> LogicalPlan {
         match self {
             LogicalPlan::Scan { .. } => self,
@@ -97,6 +108,82 @@ impl LogicalPlan {
                 input: Box::new(f(*input)),
                 skip,
                 fetch,
+            },
+        }
+    }
+
+    pub fn visit_exprs(&self, mut f: impl FnMut(&Expr)) {
+        match self {
+            LogicalPlan::Scan { .. } | LogicalPlan::Limit { .. } => {}
+            LogicalPlan::Filter { predicate, .. } => f(predicate),
+            LogicalPlan::Project { exprs, .. } => {
+                for (expr, _) in exprs {
+                    f(expr);
+                }
+            }
+            LogicalPlan::Aggregate {
+                group_by,
+                aggregates,
+                ..
+            } => {
+                for expr in group_by {
+                    f(expr);
+                }
+                for agg in aggregates {
+                    if let AggExpr::Call { expr, .. } = agg {
+                        f(expr);
+                    }
+                }
+            }
+            LogicalPlan::Sort { keys, .. } => {
+                for key in keys {
+                    f(&key.expr);
+                }
+            }
+        }
+    }
+
+    pub fn map_exprs(self, mut f: impl FnMut(Expr) -> Expr) -> LogicalPlan {
+        match self {
+            LogicalPlan::Scan { .. } | LogicalPlan::Limit { .. } => self,
+            LogicalPlan::Filter { input, predicate } => LogicalPlan::Filter {
+                input,
+                predicate: f(predicate),
+            },
+            LogicalPlan::Project { input, exprs } => LogicalPlan::Project {
+                input,
+                exprs: exprs
+                    .into_iter()
+                    .map(|(expr, alias)| (f(expr), alias))
+                    .collect(),
+            },
+            LogicalPlan::Aggregate {
+                input,
+                group_by,
+                aggregates,
+            } => LogicalPlan::Aggregate {
+                input,
+                group_by: group_by.into_iter().map(&mut f).collect(),
+                aggregates: aggregates
+                    .into_iter()
+                    .map(|agg| match agg {
+                        AggExpr::CountAll => AggExpr::CountAll,
+                        AggExpr::Call { func, expr } => AggExpr::Call {
+                            func,
+                            expr: f(expr),
+                        },
+                    })
+                    .collect(),
+            },
+            LogicalPlan::Sort { input, keys } => LogicalPlan::Sort {
+                input,
+                keys: keys
+                    .into_iter()
+                    .map(|key| SortKey {
+                        expr: f(key.expr),
+                        ..key
+                    })
+                    .collect(),
             },
         }
     }

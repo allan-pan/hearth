@@ -1,0 +1,451 @@
+//! Projection pruning: narrow `Scan` columns to what the query actually references.
+
+use std::collections::BTreeSet;
+
+use arrow::datatypes::{DataType, Schema};
+
+use crate::error::EngineResult;
+use crate::expr::Expr;
+use crate::logical::LogicalPlan;
+use crate::optimizer::Rule;
+
+pub struct ProjectionPruning;
+
+impl Rule for ProjectionPruning {
+    fn name(&self) -> &'static str {
+        "projection_pruning"
+    }
+
+    fn apply(&self, plan: LogicalPlan) -> EngineResult<LogicalPlan> {
+        Ok(prune(plan, None).0)
+    }
+}
+
+enum OutputChange {
+    None,
+    Reindexed(Vec<usize>),
+    Renamed,
+}
+
+fn prune(plan: LogicalPlan, required: Option<BTreeSet<usize>>) -> (LogicalPlan, OutputChange) {
+    if let LogicalPlan::Scan { .. } = &plan {
+        return prune_scan(plan, required);
+    }
+
+    let resets_schema = matches!(
+        plan,
+        LogicalPlan::Project { .. } | LogicalPlan::Aggregate { .. }
+    );
+    let mut child_required = if resets_schema {
+        Some(BTreeSet::new())
+    } else {
+        required
+    };
+    if let Some(ref mut cols) = child_required {
+        plan.visit_exprs(|expr| expr.collect_columns(cols));
+    }
+
+    let mut child_change = OutputChange::None;
+    let plan = plan.map_children(|child| {
+        let (pruned, change) = prune(child, child_required.take());
+        child_change = change;
+        pruned
+    });
+
+    let plan = match &child_change {
+        OutputChange::None => plan,
+        OutputChange::Reindexed(kept) => plan.map_exprs(|expr| remap_expr(expr, kept)),
+        OutputChange::Renamed => {
+            let input_schema = plan
+                .input()
+                .expect("non-scan logical plan has an input")
+                .schema();
+            plan.map_exprs(|expr| refresh_names(expr, &input_schema))
+        }
+    };
+
+    let out_change = match (&plan, child_change) {
+        (LogicalPlan::Project { .. }, _) => OutputChange::None,
+        (LogicalPlan::Aggregate { .. }, OutputChange::None) => OutputChange::None,
+        (LogicalPlan::Aggregate { .. }, _) => OutputChange::Renamed,
+        (_, change) => change,
+    };
+    (plan, out_change)
+}
+
+fn prune_scan(plan: LogicalPlan, required: Option<BTreeSet<usize>>) -> (LogicalPlan, OutputChange) {
+    let LogicalPlan::Scan {
+        table,
+        snapshot,
+        projection,
+    } = plan
+    else {
+        unreachable!("prune_scan called on non-Scan plan");
+    };
+    let Some(mut required) = required else {
+        return (
+            LogicalPlan::Scan {
+                table,
+                snapshot,
+                projection,
+            },
+            OutputChange::None,
+        );
+    };
+
+    let num_cols = projection
+        .as_deref()
+        .map_or(snapshot.schema.fields().len(), <[usize]>::len);
+    if required.is_empty() && num_cols > 0 {
+        required.insert(fallback_position(
+            &snapshot.schema,
+            projection.as_deref(),
+            num_cols,
+        ));
+    }
+    if required.len() == num_cols {
+        return (
+            LogicalPlan::Scan {
+                table,
+                snapshot,
+                projection,
+            },
+            OutputChange::None,
+        );
+    }
+
+    let kept: Vec<usize> = required.into_iter().collect();
+    let new_cols: Vec<usize> = kept
+        .iter()
+        .map(|&pos| projection.as_deref().map_or(pos, |cols| cols[pos]))
+        .collect();
+    (
+        LogicalPlan::Scan {
+            table,
+            snapshot,
+            projection: Some(new_cols),
+        },
+        OutputChange::Reindexed(kept),
+    )
+}
+
+fn remap_expr(expr: Expr, kept: &[usize]) -> Expr {
+    match expr {
+        Expr::Column { index, name } => Expr::Column {
+            index: kept
+                .binary_search(&index)
+                .expect("referenced column must be kept"),
+            name,
+        },
+        other => other.map_children(|child| remap_expr(child, kept)),
+    }
+}
+
+fn refresh_names(expr: Expr, input_schema: &Schema) -> Expr {
+    match expr {
+        Expr::Column { index, .. } => Expr::Column {
+            index,
+            name: input_schema.field(index).name().clone(),
+        },
+        other => other.map_children(|child| refresh_names(child, input_schema)),
+    }
+}
+
+fn fallback_position(schema: &Schema, projection: Option<&[usize]>, num_cols: usize) -> usize {
+    (0..num_cols)
+        .filter_map(|pos| {
+            let col = projection.map_or(pos, |cols| cols[pos]);
+            fallback_width(schema.field(col).data_type()).map(|width| (width, pos))
+        })
+        .min_by_key(|&(width, pos)| (width, pos))
+        .map_or(0, |(_, pos)| pos)
+}
+
+fn fallback_width(dt: &DataType) -> Option<usize> {
+    match dt {
+        DataType::Boolean => Some(0),
+        other => other.primitive_width(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow::datatypes::{DataType, Field};
+
+    use super::*;
+    use crate::expr::{AggExpr, AggFunc, BinaryOp, ScalarValue, SortKey};
+    use crate::optimizer::Optimizer;
+    use crate::optimizer::test_util::{bin, col, scan};
+
+    fn scan_items() -> LogicalPlan {
+        scan(
+            "items",
+            vec![
+                Field::new("note", DataType::Utf8View, true),
+                Field::new("id", DataType::Int64, false),
+                Field::new("qty", DataType::Int32, false),
+                Field::new("active", DataType::Boolean, false),
+            ],
+        )
+    }
+
+    fn optimize(plan: LogicalPlan) -> LogicalPlan {
+        Optimizer::with_rules(vec![Box::new(ProjectionPruning)])
+            .optimize(plan)
+            .unwrap()
+    }
+
+    #[test]
+    fn select_star_and_unprojected_roots_keep_projection_none() {
+        let select_star = LogicalPlan::Project {
+            input: Box::new(scan_items()),
+            exprs: vec![
+                (col(0, "note"), "note".into()),
+                (col(1, "id"), "id".into()),
+                (col(2, "qty"), "qty".into()),
+                (col(3, "active"), "active".into()),
+            ],
+        };
+        assert_eq!(
+            optimize(select_star).to_string(),
+            concat!(
+                "Project: #0 note, #1 id, #2 qty, #3 active\n",
+                "  Scan: items\n",
+            )
+        );
+
+        let filter_root = LogicalPlan::Filter {
+            input: Box::new(scan_items()),
+            predicate: bin(
+                col(2, "qty"),
+                BinaryOp::Gt,
+                Expr::Literal(ScalarValue::Int32(1)),
+            ),
+        };
+        assert_eq!(
+            optimize(filter_root).to_string(),
+            concat!("Filter: #2 qty > 1\n", "  Scan: items\n",)
+        );
+
+        let limit_root = LogicalPlan::Limit {
+            input: Box::new(scan_items()),
+            skip: 0,
+            fetch: Some(5),
+        };
+        assert_eq!(
+            optimize(limit_root).to_string(),
+            concat!("Limit: skip 0, fetch 5\n", "  Scan: items\n",)
+        );
+    }
+
+    #[test]
+    fn prunes_unused_columns_and_remaps_filter_and_project() {
+        let plan = LogicalPlan::Project {
+            input: Box::new(LogicalPlan::Filter {
+                input: Box::new(scan_items()),
+                predicate: bin(
+                    col(2, "qty"),
+                    BinaryOp::Gt,
+                    Expr::Literal(ScalarValue::Int32(1)),
+                ),
+            }),
+            exprs: vec![(col(1, "id"), "id".into())],
+        };
+        let pruned = optimize(plan);
+        let expected = concat!(
+            "Project: #0 id\n",
+            "  Filter: #1 qty > 1\n",
+            "    Scan: items [id, qty]\n",
+        );
+        assert_eq!(pruned.to_string(), expected);
+        assert_eq!(optimize(pruned).to_string(), expected);
+    }
+
+    #[test]
+    fn narrows_pre_projected_scan() {
+        let LogicalPlan::Scan {
+            table, snapshot, ..
+        } = scan_items()
+        else {
+            unreachable!()
+        };
+        let pre_projected = LogicalPlan::Scan {
+            table,
+            snapshot,
+            projection: Some(vec![1, 2, 3]),
+        };
+        let plan = LogicalPlan::Project {
+            input: Box::new(pre_projected),
+            exprs: vec![(col(1, "qty"), "qty".into())],
+        };
+        assert_eq!(
+            optimize(plan).to_string(),
+            concat!("Project: #0 qty\n", "  Scan: items [qty]\n",)
+        );
+    }
+
+    #[test]
+    fn count_star_keeps_narrowest_fixed_width_fallback_column() {
+        let plan = LogicalPlan::Project {
+            input: Box::new(LogicalPlan::Aggregate {
+                input: Box::new(scan_items()),
+                group_by: Vec::new(),
+                aggregates: vec![AggExpr::CountAll],
+            }),
+            exprs: vec![(col(0, "COUNT(*)"), "cnt".into())],
+        };
+        assert_eq!(
+            optimize(plan).to_string(),
+            concat!(
+                "Project: #0 COUNT(*) AS cnt\n",
+                "  Aggregate: group by [], aggregates [COUNT(*)]\n",
+                "    Scan: items [active]\n",
+            )
+        );
+    }
+
+    #[test]
+    fn count_star_falls_back_to_first_column_when_all_variable_width() {
+        let texts = scan(
+            "texts",
+            vec![
+                Field::new("a", DataType::Utf8View, true),
+                Field::new("b", DataType::Utf8View, true),
+            ],
+        );
+        let plan = LogicalPlan::Project {
+            input: Box::new(LogicalPlan::Aggregate {
+                input: Box::new(texts),
+                group_by: Vec::new(),
+                aggregates: vec![AggExpr::CountAll],
+            }),
+            exprs: vec![(col(0, "COUNT(*)"), "cnt".into())],
+        };
+        assert_eq!(
+            optimize(plan).to_string(),
+            concat!(
+                "Project: #0 COUNT(*) AS cnt\n",
+                "  Aggregate: group by [], aggregates [COUNT(*)]\n",
+                "    Scan: texts [a]\n",
+            )
+        );
+    }
+
+    #[test]
+    fn group_by_aggregate_and_order_by_prunes_and_refreshes_project_names() {
+        let agg = LogicalPlan::Aggregate {
+            input: Box::new(scan_items()),
+            group_by: vec![col(3, "active")],
+            aggregates: vec![AggExpr::Call {
+                func: AggFunc::Sum,
+                expr: col(2, "qty"),
+            }],
+        };
+        let having = LogicalPlan::Filter {
+            input: Box::new(agg),
+            predicate: bin(
+                col(1, "SUM(#2 qty)"),
+                BinaryOp::Gt,
+                Expr::Literal(ScalarValue::Int64(0)),
+            ),
+        };
+        let project = LogicalPlan::Project {
+            input: Box::new(having),
+            exprs: vec![
+                (col(0, "active"), "active".into()),
+                (col(1, "SUM(#2 qty)"), "total_qty".into()),
+            ],
+        };
+        let plan = LogicalPlan::Sort {
+            input: Box::new(project),
+            keys: vec![SortKey {
+                expr: col(1, "total_qty"),
+                ascending: false,
+                nulls_first: false,
+            }],
+        };
+        assert_eq!(
+            optimize(plan).to_string(),
+            concat!(
+                "Sort: #1 total_qty DESC NULLS LAST\n",
+                "  Project: #0 active, #1 SUM(#0 qty) AS total_qty\n",
+                "    Filter: #1 SUM(#0 qty) > 0\n",
+                "      Aggregate: group by [#1 active], aggregates [SUM(#0 qty)]\n",
+                "        Scan: items [qty, active]\n",
+            )
+        );
+    }
+
+    #[test]
+    fn tpch_q6_prunes_16_column_lineitem_to_4_columns() {
+        let lineitem = scan(
+            "lineitem",
+            vec![
+                Field::new("l_orderkey", DataType::Int64, false),
+                Field::new("l_partkey", DataType::Int64, false),
+                Field::new("l_suppkey", DataType::Int64, false),
+                Field::new("l_linenumber", DataType::Int32, false),
+                Field::new("l_quantity", DataType::Decimal128(15, 2), false),
+                Field::new("l_extendedprice", DataType::Decimal128(15, 2), false),
+                Field::new("l_discount", DataType::Decimal128(15, 2), false),
+                Field::new("l_tax", DataType::Decimal128(15, 2), false),
+                Field::new("l_returnflag", DataType::Utf8View, false),
+                Field::new("l_linestatus", DataType::Utf8View, false),
+                Field::new("l_shipdate", DataType::Date32, false),
+                Field::new("l_commitdate", DataType::Date32, false),
+                Field::new("l_receiptdate", DataType::Date32, false),
+                Field::new("l_shipinstruct", DataType::Utf8View, false),
+                Field::new("l_shipmode", DataType::Utf8View, false),
+                Field::new("l_comment", DataType::Utf8View, false),
+            ],
+        );
+        let filter = LogicalPlan::Filter {
+            input: Box::new(lineitem),
+            predicate: bin(
+                bin(
+                    col(10, "l_shipdate"),
+                    BinaryOp::GtEq,
+                    Expr::Literal(ScalarValue::Date32(8766)),
+                ),
+                BinaryOp::And,
+                bin(
+                    col(4, "l_quantity"),
+                    BinaryOp::Lt,
+                    Expr::Literal(ScalarValue::Decimal128 {
+                        value: 2400,
+                        precision: 15,
+                        scale: 2,
+                    }),
+                ),
+            ),
+        };
+        let agg = LogicalPlan::Aggregate {
+            input: Box::new(filter),
+            group_by: Vec::new(),
+            aggregates: vec![AggExpr::Call {
+                func: AggFunc::Sum,
+                expr: bin(
+                    col(5, "l_extendedprice"),
+                    BinaryOp::Multiply,
+                    col(6, "l_discount"),
+                ),
+            }],
+        };
+        let plan = LogicalPlan::Project {
+            input: Box::new(agg),
+            exprs: vec![(
+                col(0, "SUM(#5 l_extendedprice * #6 l_discount)"),
+                "revenue".into(),
+            )],
+        };
+        assert_eq!(
+            optimize(plan).to_string(),
+            concat!(
+                "Project: #0 SUM(#1 l_extendedprice * #2 l_discount) AS revenue\n",
+                "  Aggregate: group by [], aggregates [SUM(#1 l_extendedprice * #2 l_discount)]\n",
+                "    Filter: #3 l_shipdate >= date '1994-01-01' AND #0 l_quantity < 24.00\n",
+                "      Scan: lineitem [l_quantity, l_extendedprice, l_discount, l_shipdate]\n",
+            )
+        );
+    }
+}

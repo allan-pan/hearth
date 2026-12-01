@@ -10,6 +10,7 @@ use crate::logical::LogicalPlan;
 
 mod constant_folding;
 mod predicate_pushdown;
+mod projection_pruning;
 
 pub trait Rule {
     fn name(&self) -> &'static str;
@@ -27,6 +28,7 @@ impl Default for Optimizer {
                 Box::new(constant_folding::ConstantFolding),
                 Box::new(predicate_pushdown::PredicatePushdown),
                 Box::new(constant_folding::ConstantFolding),
+                Box::new(projection_pruning::ProjectionPruning),
             ],
         }
     }
@@ -299,7 +301,7 @@ mod tests {
         let out = Optimizer::default().optimize(plan).unwrap();
         assert_eq!(
             out.to_string(),
-            concat!("Project: 3 AS x, #0 id\n", "  Scan: people\n")
+            concat!("Project: 3 AS x, #0 id\n", "  Scan: people [id]\n")
         );
     }
 }

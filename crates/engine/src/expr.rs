@@ -1,4 +1,5 @@
 //! Bound, typed expressions and constants.
+use std::collections::BTreeSet;
 use std::fmt;
 
 use arrow::datatypes::{DataType, Schema};
@@ -159,6 +160,35 @@ impl Expr {
                 to,
             },
         })
+    }
+
+    pub fn for_each_child(&self, mut f: impl FnMut(&Expr)) {
+        match self {
+            Expr::Column { .. } | Expr::Literal(_) | Expr::Aggregate(_) => {}
+            Expr::Binary { left, right, .. } => {
+                f(left);
+                f(right);
+            }
+            Expr::Not(inner)
+            | Expr::IsNull { expr: inner, .. }
+            | Expr::Cast { expr: inner, .. } => {
+                f(inner);
+            }
+            Expr::InList { expr, list, .. } => {
+                f(expr);
+                for item in list {
+                    f(item);
+                }
+            }
+        }
+    }
+
+    pub fn collect_columns(&self, out: &mut BTreeSet<usize>) {
+        if let Expr::Column { index, .. } = self {
+            out.insert(*index);
+        } else {
+            self.for_each_child(|child| child.collect_columns(out));
+        }
     }
 
     pub fn fmt_aliased(&self, f: &mut fmt::Formatter<'_>, alias: &str) -> fmt::Result {
