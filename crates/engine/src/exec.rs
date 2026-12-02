@@ -12,6 +12,8 @@ mod aggregate;
 mod eval;
 mod filter;
 mod limit;
+#[cfg_attr(not(test), expect(dead_code, reason = "not implemented yet"))]
+mod pool;
 mod project;
 mod result;
 mod scan;
