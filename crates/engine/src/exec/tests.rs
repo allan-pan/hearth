@@ -49,9 +49,11 @@ impl Source for CountingSource {
     type Global = ();
     type Local = usize;
 
-    fn init_global(&self, _slots: &[SlotValue]) {}
-    fn init_local(&self, _global: &()) -> EngineResult<usize> {
-        Ok(0)
+    fn init_global(&self, _slots: &[SlotValue]) -> EngineResult<()> {
+        Ok(())
+    }
+    fn init_local(&self, _global: &()) -> usize {
+        0
     }
     fn next(&self, _global: &(), index: &mut usize) -> EngineResult<Option<RecordBatch>> {
         self.pulls.fetch_add(1, Ordering::SeqCst);

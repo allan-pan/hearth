@@ -69,16 +69,16 @@ impl Source for SlotSource {
     type Global = Vec<RecordBatch>;
     type Local = SlotSourceLocal;
 
-    fn init_global(&self, slots: &[SlotValue]) -> Self::Global {
+    fn init_global(&self, slots: &[SlotValue]) -> EngineResult<Self::Global> {
         let SlotValue::Batches(batches) = &slots[self.slot.0];
-        batches.clone()
+        Ok(batches.clone())
     }
 
-    fn init_local(&self, _global: &Self::Global) -> EngineResult<Self::Local> {
-        Ok(SlotSourceLocal {
+    fn init_local(&self, _global: &Self::Global) -> Self::Local {
+        SlotSourceLocal {
             batch_idx: 0,
             row_offset: 0,
-        })
+        }
     }
 
     fn next(
@@ -159,21 +159,23 @@ pub enum SinkResult {
     Finished,
 }
 
-pub trait Source {
-    type Global;
+pub trait Source: Sync {
+    type Global: Sync;
     type Local;
 
-    fn init_global(&self, slots: &[SlotValue]) -> Self::Global;
-    fn init_local(&self, global: &Self::Global) -> EngineResult<Self::Local>;
+    fn init_global(&self, slots: &[SlotValue]) -> EngineResult<Self::Global>;
+    fn init_local(&self, global: &Self::Global) -> Self::Local;
     fn next(
         &self,
         global: &Self::Global,
         local: &mut Self::Local,
     ) -> EngineResult<Option<RecordBatch>>;
+    #[cfg_attr(not(test), expect(dead_code, reason = "called by drive_parallel"))]
+    fn cancel(&self, _global: &Self::Global) {}
 }
 
-pub trait Operator {
-    type Global;
+pub trait Operator: Sync {
+    type Global: Sync;
     type Local;
 
     fn init_global(&self) -> Self::Global;
@@ -186,9 +188,9 @@ pub trait Operator {
     ) -> EngineResult<OperatorResult>;
 }
 
-pub trait Sink {
-    type Global;
-    type Local;
+pub trait Sink: Sync {
+    type Global: Sync;
+    type Local: Send;
     type Output;
 
     fn init_global(&self) -> Self::Global;
@@ -209,11 +211,11 @@ impl Source for EmptySource {
     type Global = ();
     type Local = ();
 
-    fn init_global(&self, _slots: &[SlotValue]) -> Self::Global {}
-
-    fn init_local(&self, _global: &Self::Global) -> EngineResult<Self::Local> {
+    fn init_global(&self, _slots: &[SlotValue]) -> EngineResult<Self::Global> {
         Ok(())
     }
+
+    fn init_local(&self, _global: &Self::Global) -> Self::Local {}
 
     fn next(
         &self,
@@ -373,8 +375,8 @@ pub fn drive<S: Source, O: Operator, K: Sink>(
     sink: &K,
     slots: &[SlotValue],
 ) -> EngineResult<K::Output> {
-    let source_global = source.init_global(slots);
-    let mut source_local = source.init_local(&source_global)?;
+    let source_global = source.init_global(slots)?;
+    let mut source_local = source.init_local(&source_global);
 
     let op_globals: Vec<O::Global> = operators.iter().map(Operator::init_global).collect();
     let mut op_locals: Vec<O::Local> = operators

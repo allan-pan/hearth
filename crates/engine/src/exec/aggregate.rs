@@ -509,8 +509,8 @@ mod tests {
 
         let slots = vec![SlotValue::Batches(output)];
         let source = SlotSource::new(SlotId(0)).with_batch_size(3);
-        let source_global = source.init_global(&slots);
-        let mut source_local = source.init_local(&source_global).unwrap();
+        let source_global = source.init_global(&slots).unwrap();
+        let mut source_local = source.init_local(&source_global);
 
         let mut chunk_sizes = Vec::new();
         let mut collected = Vec::new();

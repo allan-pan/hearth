@@ -13,14 +13,15 @@
 
 use std::ops::Range;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use arrow::array::{Array, StructArray};
 use arrow::datatypes::{Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use futures::StreamExt;
 use tokio::sync::{OnceCell, mpsc};
+use tokio::task::AbortHandle;
 use vortex::array::VortexSessionExecute;
 use vortex::arrow::ArrowSessionExt;
 use vortex::expr::{BoundExpression, Expression};
@@ -39,18 +40,46 @@ use crate::table::Snapshot;
 /// Batches interleave across splits/files in arbitrary order (row order holds within a split).
 /// Yields at most `limit` rows, terminates after the first `Err`, and cancels readers on drop.
 pub struct BatchStream {
-    rx: mpsc::Receiver<StorageResult<RecordBatch>>,
+    rx: Mutex<mpsc::Receiver<StorageResult<RecordBatch>>>,
     pruning_report: PruningReport,
     cancelled: Arc<AtomicBool>,
+    closed: AtomicBool,
+    driver_abort: AbortHandle,
     #[cfg(test)]
     chunks_read: Arc<AtomicUsize>,
-    finished: bool,
     _runtime: Arc<StorageRuntime>,
 }
 
 impl BatchStream {
     pub fn pruning_report(&self) -> &PruningReport {
         &self.pruning_report
+    }
+
+    /// # Panics
+    ///
+    /// Panics if called from a Tokio runtime thread (uses `blocking_recv`).
+    pub fn next_batch(&self) -> Option<StorageResult<RecordBatch>> {
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut rx = self.rx.lock().unwrap();
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        let item = rx.blocking_recv()?;
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        if item.is_err() {
+            self.cancel();
+        }
+        Some(item)
+    }
+
+    pub fn cancel(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.driver_abort.abort();
     }
 
     #[cfg(test)]
@@ -66,21 +95,13 @@ impl Iterator for BatchStream {
     ///
     /// Panics if called from a Tokio runtime thread (uses `blocking_recv`).
     fn next(&mut self) -> Option<Self::Item> {
-        if self.finished {
-            return None;
-        }
-        let item = self.rx.blocking_recv()?;
-        if item.is_err() {
-            self.finished = true;
-            self.cancelled.store(true, Ordering::SeqCst);
-        }
-        Some(item)
+        self.next_batch()
     }
 }
 
 impl Drop for BatchStream {
     fn drop(&mut self) {
-        self.cancelled.store(true, Ordering::SeqCst);
+        self.cancel();
     }
 }
 
@@ -158,9 +179,6 @@ impl FileSource {
     }
 }
 
-/// Plans and starts a background scan; see [`BatchStream`].
-///
-/// Validation errors return [`StorageError::Plan`] immediately; read errors yield in the stream.
 pub fn scan(
     runtime: &Arc<StorageRuntime>,
     snapshot: &Snapshot,
@@ -219,26 +237,30 @@ pub fn scan(
         },
     });
 
-    runtime.io().spawn(async move {
-        futures::stream::iter(splits)
-            .for_each_concurrent(threads, |(source, rows)| {
-                let shared = shared.clone();
-                async move {
-                    if let Err(e) = read_split(&shared, &source, rows).await {
-                        shared.fail(e).await;
+    let driver_abort = runtime
+        .io()
+        .spawn(async move {
+            futures::stream::iter(splits)
+                .for_each_concurrent(threads, |(source, rows)| {
+                    let shared = shared.clone();
+                    async move {
+                        if let Err(e) = read_split(&shared, &source, rows).await {
+                            shared.fail(e).await;
+                        }
                     }
-                }
-            })
-            .await;
-    });
+                })
+                .await;
+        })
+        .abort_handle();
 
     Ok(BatchStream {
-        rx,
+        rx: Mutex::new(rx),
         pruning_report: scan_plan.pruning_report,
         cancelled,
+        closed: AtomicBool::new(false),
+        driver_abort,
         #[cfg(test)]
         chunks_read,
-        finished: false,
         _runtime: runtime.clone(),
     })
 }
@@ -273,10 +295,11 @@ async fn read_split(
         #[cfg(test)]
         shared.chunks_read.fetch_add(1, Ordering::SeqCst);
 
-        let work = shared.clone();
+        let session = shared.session.clone();
+        let schema = shared.schema.clone();
         let batch = shared
             .cpu
-            .spawn(async move { to_record_batch(&work.session, chunk, &work.schema) })
+            .spawn(async move { to_record_batch(&session, chunk, &schema) })
             .await
             .map_err(|e| StorageError::Internal(format!("cpu task failed: {e}")))??;
 
@@ -555,6 +578,46 @@ mod tests {
                 Field::new("name", DataType::Utf8View, true),
                 Field::new("id", DataType::Int64, false),
             ]))
+        );
+    }
+
+    #[test]
+    fn cancel_wakes_thread_blocked_in_next_batch() {
+        let rt = runtime(1);
+        let (tx, rx) = mpsc::channel(1);
+        let driver_abort = rt
+            .io()
+            .spawn(async move {
+                let _tx = tx;
+                std::future::pending::<()>().await;
+            })
+            .abort_handle();
+        let stream = Arc::new(BatchStream {
+            rx: Mutex::new(rx),
+            pruning_report: PruningReport {
+                files_total: 0,
+                files_skipped: 0,
+            },
+            cancelled: Arc::new(AtomicBool::new(false)),
+            closed: AtomicBool::new(false),
+            driver_abort,
+            chunks_read: Arc::new(AtomicUsize::new(0)),
+            _runtime: rt,
+        });
+
+        let puller_stream = stream.clone();
+        let puller = std::thread::spawn(move || puller_stream.next_batch());
+
+        std::thread::sleep(Duration::from_millis(20));
+
+        let start = std::time::Instant::now();
+        stream.cancel();
+        let got = puller.join().unwrap();
+        assert!(got.is_none());
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "cancel stalled for {:?}",
+            start.elapsed()
         );
     }
 }
