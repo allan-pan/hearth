@@ -397,36 +397,14 @@ fn run_sink<S: Source>(
     slots: &[SlotValue],
     pool: Option<&WorkerPool>,
 ) -> EngineResult<SlotValue> {
-    match &pipeline.sink {
-        PhysicalSink::Collect(sink) => Ok(SlotValue::Batches(drive(
-            source,
-            &pipeline.operators,
-            sink,
-            slots,
-            pool,
-        )?)),
-        PhysicalSink::Aggregate(sink) => Ok(SlotValue::Batches(drive(
-            source,
-            &pipeline.operators,
-            sink,
-            slots,
-            pool,
-        )?)),
-        PhysicalSink::Sort(sink) => Ok(SlotValue::Batches(drive(
-            source,
-            &pipeline.operators,
-            sink,
-            slots,
-            pool,
-        )?)),
-        PhysicalSink::TopN(sink) => Ok(SlotValue::Batches(drive(
-            source,
-            &pipeline.operators,
-            sink,
-            slots,
-            pool,
-        )?)),
-    }
+    let ops = &pipeline.operators;
+    let batches = match &pipeline.sink {
+        PhysicalSink::Collect(sink) => drive(source, ops, sink, slots, pool)?,
+        PhysicalSink::Aggregate(sink) => drive(source, ops, sink, slots, pool)?,
+        PhysicalSink::Sort(sink) => drive(source, ops, sink, slots, pool)?,
+        PhysicalSink::TopN(sink) => drive(source, ops, sink, slots, pool)?,
+    };
+    Ok(SlotValue::Batches(batches))
 }
 
 pub fn drive<S: Source, O: Operator, K: Sink>(
@@ -441,154 +419,116 @@ pub fn drive<S: Source, O: Operator, K: Sink>(
     let mut sink_global = sink.init_global();
     let stopped = AtomicBool::new(false);
 
-    if let Some(pool) = pool {
-        let results = Mutex::new(Vec::new());
-        pool.run(|_| {
-            let outcome = run_worker(
-                source,
-                &source_global,
-                operators,
-                &op_globals,
-                sink,
-                &sink_global,
-                &stopped,
-            );
-            if outcome.is_err() {
-                stopped.store(true, Ordering::Release);
-                source.cancel(&source_global);
-            }
-            results.lock().unwrap().push(outcome);
-        });
-        drop(source_global);
-
-        let locals: Vec<K::Local> = results
-            .into_inner()
-            .unwrap()
-            .into_iter()
-            .collect::<EngineResult<_>>()?;
-        for local in locals {
-            sink.combine(&mut sink_global, local)?;
-        }
-    } else {
-        let outcome = run_worker(
+    let run_one = || {
+        PipelineWorker {
             source,
-            &source_global,
+            source_global: &source_global,
+            source_local: source.init_local(&source_global),
             operators,
-            &op_globals,
+            op_globals: &op_globals,
+            op_locals: operators
+                .iter()
+                .zip(&op_globals)
+                .map(|(op, g)| op.init_local(g))
+                .collect(),
             sink,
-            &sink_global,
-            &stopped,
-        );
-        drop(source_global);
-        sink.combine(&mut sink_global, outcome?)?;
-    }
+            sink_global: &sink_global,
+            sink_local: sink.init_local(&sink_global),
+            stopped: &stopped,
+        }
+        .run()
+    };
 
+    let outcomes = match pool {
+        Some(pool) => {
+            let results = Mutex::new(Vec::new());
+            pool.run(|_| results.lock().unwrap().push(run_one()));
+            results.into_inner().unwrap()
+        }
+        None => vec![run_one()],
+    };
+    drop(source_global);
+
+    let locals: Vec<K::Local> = outcomes.into_iter().collect::<EngineResult<_>>()?;
+    for local in locals {
+        sink.combine(&mut sink_global, local)?;
+    }
     sink.finalize(sink_global)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_worker<S: Source, O: Operator, K: Sink>(
-    source: &S,
-    source_global: &S::Global,
-    operators: &[O],
-    op_globals: &[O::Global],
-    sink: &K,
-    sink_global: &K::Global,
-    stopped: &AtomicBool,
-) -> EngineResult<K::Local> {
-    let mut source_local = source.init_local(source_global);
-    let mut op_locals: Vec<O::Local> = operators
-        .iter()
-        .zip(op_globals)
-        .map(|(op, g)| op.init_local(g))
-        .collect();
-    let mut sink_local = sink.init_local(sink_global);
-
-    while !stopped.load(Ordering::Acquire) {
-        let Some(batch) = source.next(source_global, &mut source_local)? else {
-            break;
-        };
-        let finished = push_from(
-            0,
-            operators,
-            op_globals,
-            &mut op_locals,
-            sink,
-            sink_global,
-            &mut sink_local,
-            batch,
-        )?;
-        if finished {
-            stopped.store(true, Ordering::Release);
-            source.cancel(source_global);
-            break;
-        }
-    }
-    Ok(sink_local)
+struct PipelineWorker<'a, S: Source, O: Operator, K: Sink> {
+    source: &'a S,
+    source_global: &'a S::Global,
+    source_local: S::Local,
+    operators: &'a [O],
+    op_globals: &'a [O::Global],
+    op_locals: Vec<O::Local>,
+    sink: &'a K,
+    sink_global: &'a K::Global,
+    sink_local: K::Local,
+    stopped: &'a AtomicBool,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn push_from<O: Operator, K: Sink>(
-    op_idx: usize,
-    operators: &[O],
-    op_globals: &[O::Global],
-    op_locals: &mut [O::Local],
-    sink: &K,
-    sink_global: &K::Global,
-    sink_local: &mut K::Local,
-    batch: RecordBatch,
-) -> EngineResult<bool> {
-    if op_idx == operators.len() {
-        return Ok(matches!(
-            sink.sink(sink_global, sink_local, batch)?,
-            SinkResult::Finished
-        ));
+impl<S: Source, O: Operator, K: Sink> PipelineWorker<'_, S, O, K> {
+    fn run(mut self) -> EngineResult<K::Local> {
+        let outcome = self.drain();
+        if outcome.is_err() {
+            self.stop();
+        }
+        outcome.map(|()| self.sink_local)
     }
 
-    loop {
-        match operators[op_idx].execute(&op_globals[op_idx], &mut op_locals[op_idx], &batch)? {
-            OperatorResult::NeedMoreInput(None) => return Ok(false),
-            OperatorResult::NeedMoreInput(Some(out)) => {
-                return push_from(
-                    op_idx + 1,
-                    operators,
-                    op_globals,
-                    op_locals,
-                    sink,
-                    sink_global,
-                    sink_local,
-                    out,
-                );
+    fn drain(&mut self) -> EngineResult<()> {
+        while !self.stopped.load(Ordering::Acquire) {
+            let Some(batch) = self
+                .source
+                .next(self.source_global, &mut self.source_local)?
+            else {
+                break;
+            };
+            if self.push_from(0, batch)? {
+                self.stop();
+                break;
             }
-            OperatorResult::HaveMoreOutput(out) => {
-                let finished = push_from(
-                    op_idx + 1,
-                    operators,
-                    op_globals,
-                    op_locals,
-                    sink,
-                    sink_global,
-                    sink_local,
-                    out,
-                )?;
-                if finished {
+        }
+        Ok(())
+    }
+
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        self.source.cancel(self.source_global);
+    }
+
+    fn push_from(&mut self, op_idx: usize, batch: RecordBatch) -> EngineResult<bool> {
+        if op_idx == self.operators.len() {
+            return Ok(matches!(
+                self.sink
+                    .sink(self.sink_global, &mut self.sink_local, batch)?,
+                SinkResult::Finished
+            ));
+        }
+
+        loop {
+            match self.operators[op_idx].execute(
+                &self.op_globals[op_idx],
+                &mut self.op_locals[op_idx],
+                &batch,
+            )? {
+                OperatorResult::NeedMoreInput(None) => return Ok(false),
+                OperatorResult::NeedMoreInput(Some(out)) => {
+                    return self.push_from(op_idx + 1, out);
+                }
+                OperatorResult::HaveMoreOutput(out) => {
+                    if self.push_from(op_idx + 1, out)? {
+                        return Ok(true);
+                    }
+                }
+                OperatorResult::Finished(out) => {
+                    if let Some(out) = out {
+                        self.push_from(op_idx + 1, out)?;
+                    }
                     return Ok(true);
                 }
-            }
-            OperatorResult::Finished(out) => {
-                if let Some(out) = out {
-                    push_from(
-                        op_idx + 1,
-                        operators,
-                        op_globals,
-                        op_locals,
-                        sink,
-                        sink_global,
-                        sink_local,
-                        out,
-                    )?;
-                }
-                return Ok(true);
             }
         }
     }
