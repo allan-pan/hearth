@@ -1,6 +1,7 @@
+use std::sync::Mutex;
+
 use arrow::record_batch::RecordBatch;
 
-use crate::error::EngineResult;
 use crate::exec::OperatorResult;
 
 pub struct LimitOp {
@@ -8,48 +9,57 @@ pub struct LimitOp {
     pub fetch: Option<usize>,
 }
 
-pub struct LimitLocal {
+struct LimitState {
     remaining_skip: usize,
     remaining_fetch: Option<usize>,
 }
 
+pub struct LimitGlobal {
+    state: Mutex<LimitState>,
+}
+
 impl LimitOp {
-    pub fn init_local(&self) -> LimitLocal {
-        LimitLocal {
-            remaining_skip: self.skip,
-            remaining_fetch: self.fetch,
+    pub fn init_global(&self) -> LimitGlobal {
+        LimitGlobal {
+            state: Mutex::new(LimitState {
+                remaining_skip: self.skip,
+                remaining_fetch: self.fetch,
+            }),
         }
     }
 }
 
-impl LimitLocal {
-    pub fn execute(&mut self, input: &RecordBatch) -> EngineResult<OperatorResult> {
-        if self.remaining_fetch == Some(0) {
-            return Ok(OperatorResult::Finished(None));
-        }
-        let num_rows = input.num_rows();
-        if self.remaining_skip >= num_rows {
-            self.remaining_skip -= num_rows;
-            return Ok(OperatorResult::NeedMoreInput(None));
-        }
+impl LimitGlobal {
+    pub fn execute(&self, input: &RecordBatch) -> OperatorResult {
+        let (offset, len, finished) = {
+            let mut state = self.state.lock().unwrap();
+            if state.remaining_fetch == Some(0) {
+                return OperatorResult::Finished(None);
+            }
+            let num_rows = input.num_rows();
+            if state.remaining_skip >= num_rows {
+                state.remaining_skip -= num_rows;
+                return OperatorResult::NeedMoreInput(None);
+            }
 
-        let offset = std::mem::take(&mut self.remaining_skip);
-        let avail = num_rows - offset;
+            let offset = std::mem::take(&mut state.remaining_skip);
+            let avail = num_rows - offset;
 
-        match &mut self.remaining_fetch {
-            None => Ok(OperatorResult::NeedMoreInput(Some(
-                input.slice(offset, avail),
-            ))),
-            Some(rem) => {
-                let take = avail.min(*rem);
-                *rem -= take;
-                let sliced = input.slice(offset, take);
-                if *rem == 0 {
-                    Ok(OperatorResult::Finished(Some(sliced)))
-                } else {
-                    Ok(OperatorResult::NeedMoreInput(Some(sliced)))
+            match &mut state.remaining_fetch {
+                None => (offset, avail, false),
+                Some(rem) => {
+                    let take = avail.min(*rem);
+                    *rem -= take;
+                    (offset, take, *rem == 0)
                 }
             }
+        };
+
+        let sliced = input.slice(offset, len);
+        if finished {
+            OperatorResult::Finished(Some(sliced))
+        } else {
+            OperatorResult::NeedMoreInput(Some(sliced))
         }
     }
 }
@@ -83,12 +93,12 @@ mod tests {
     }
 
     fn run_limit(skip: usize, fetch: Option<usize>, inputs: &[&[i64]]) -> (Vec<i64>, bool) {
-        let mut state = LimitOp { skip, fetch }.init_local();
+        let state = LimitOp { skip, fetch }.init_global();
         let mut out = Vec::new();
         let mut finished = false;
         for rows in inputs {
             let batch = int_batch(rows);
-            match state.execute(&batch).unwrap() {
+            match state.execute(&batch) {
                 OperatorResult::NeedMoreInput(Some(b)) => out.push(b),
                 OperatorResult::NeedMoreInput(None) => {}
                 OperatorResult::Finished(opt) => {
@@ -145,18 +155,77 @@ mod tests {
 
     #[test]
     fn execute_after_finished_returns_finished_none() {
-        let mut state = LimitOp {
+        let state = LimitOp {
             skip: 0,
             fetch: Some(1),
         }
-        .init_local();
+        .init_global();
         assert!(matches!(
-            state.execute(&int_batch(&[1, 2])).unwrap(),
+            state.execute(&int_batch(&[1, 2])),
             OperatorResult::Finished(Some(_))
         ));
         assert!(matches!(
-            state.execute(&int_batch(&[3, 4])).unwrap(),
+            state.execute(&int_batch(&[3, 4])),
             OperatorResult::Finished(None)
         ));
+    }
+
+    #[test]
+    fn concurrent_workers_respect_exact_limit_and_offset() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let batches: Vec<RecordBatch> = (0..40)
+            .map(|i| {
+                let start = i * 10;
+                int_batch(&(start..start + 10).collect::<Vec<_>>())
+            })
+            .collect();
+
+        for (skip, fetch, expected_rows) in [
+            (0, Some(0), 0),
+            (0, Some(37), 37),
+            (55, None, 345),
+            (23, Some(41), 41),
+            (500, Some(10), 0),
+        ] {
+            let state = LimitOp { skip, fetch }.init_global();
+            let cursor = AtomicUsize::new(0);
+            let out = Mutex::new(Vec::new());
+
+            std::thread::scope(|s| {
+                for _ in 0..4 {
+                    s.spawn(|| {
+                        while let Some(batch) = batches.get(cursor.fetch_add(1, Ordering::Relaxed))
+                        {
+                            match state.execute(batch) {
+                                OperatorResult::NeedMoreInput(Some(b)) => {
+                                    out.lock().unwrap().push(b);
+                                }
+                                OperatorResult::NeedMoreInput(None) => {}
+                                OperatorResult::Finished(opt) => {
+                                    if let Some(b) = opt {
+                                        out.lock().unwrap().push(b);
+                                    }
+                                    break;
+                                }
+                                OperatorResult::HaveMoreOutput(_) => {
+                                    panic!("LimitOp never returns HaveMoreOutput")
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+
+            let mut rows = values(&out.into_inner().unwrap());
+            assert_eq!(rows.len(), expected_rows, "skip={skip}, fetch={fetch:?}");
+            rows.sort();
+            rows.dedup();
+            assert_eq!(
+                rows.len(),
+                expected_rows,
+                "duplicate rows emitted for skip={skip}, fetch={fetch:?}"
+            );
+        }
     }
 }

@@ -111,35 +111,35 @@ pub enum PhysicalOperator {
     Limit(LimitOp),
 }
 
-pub enum OperatorLocal {
+pub enum OperatorGlobal {
     Stateless,
-    Limit(limit::LimitLocal),
+    Limit(limit::LimitGlobal),
 }
 
 impl Operator for PhysicalOperator {
-    type Global = ();
-    type Local = OperatorLocal;
+    type Global = OperatorGlobal;
+    type Local = ();
 
-    fn init_global(&self) -> Self::Global {}
-
-    fn init_local(&self, _global: &Self::Global) -> Self::Local {
+    fn init_global(&self) -> Self::Global {
         match self {
-            Self::Filter(_) | Self::Project(_) => OperatorLocal::Stateless,
-            Self::Limit(op) => OperatorLocal::Limit(op.init_local()),
+            Self::Filter(_) | Self::Project(_) => OperatorGlobal::Stateless,
+            Self::Limit(op) => OperatorGlobal::Limit(op.init_global()),
         }
     }
 
+    fn init_local(&self, _global: &Self::Global) -> Self::Local {}
+
     fn execute(
         &self,
-        _global: &Self::Global,
-        local: &mut Self::Local,
+        global: &Self::Global,
+        _local: &mut Self::Local,
         input: &RecordBatch,
     ) -> EngineResult<OperatorResult> {
-        match (self, local) {
-            (Self::Filter(op), OperatorLocal::Stateless) => op.execute(input),
-            (Self::Project(op), OperatorLocal::Stateless) => op.execute(input),
-            (Self::Limit(_), OperatorLocal::Limit(state)) => state.execute(input),
-            _ => unreachable!("operator and local state always match"),
+        match (self, global) {
+            (Self::Filter(op), OperatorGlobal::Stateless) => op.execute(input),
+            (Self::Project(op), OperatorGlobal::Stateless) => op.execute(input),
+            (Self::Limit(_), OperatorGlobal::Limit(state)) => Ok(state.execute(input)),
+            _ => unreachable!("operator and global state always match"),
         }
     }
 }
