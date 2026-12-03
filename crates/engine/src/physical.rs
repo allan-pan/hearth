@@ -481,4 +481,19 @@ mod tests {
             )
         );
     }
+
+    #[test]
+    fn ordered_breakers_mark_downstream_pipeline_non_parallelizable() {
+        let sorted = plan_sql("SELECT id FROM people ORDER BY id").unwrap();
+        assert!(sorted.pipelines[0].is_parallelizable(&[]));
+        assert!(!sorted.pipelines[1].is_parallelizable(&sorted.pipelines[..1]));
+
+        let top_n = plan_sql("SELECT id FROM people ORDER BY id LIMIT 5").unwrap();
+        assert!(top_n.pipelines[0].is_parallelizable(&[]));
+        assert!(!top_n.pipelines[1].is_parallelizable(&top_n.pipelines[..1]));
+
+        let grouped = plan_sql("SELECT name, COUNT(*) FROM people GROUP BY name").unwrap();
+        assert!(grouped.pipelines[0].is_parallelizable(&[]));
+        assert!(grouped.pipelines[1].is_parallelizable(&grouped.pipelines[..1]));
+    }
 }

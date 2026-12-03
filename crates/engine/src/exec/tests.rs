@@ -395,3 +395,93 @@ fn pipeline_handoff_via_slot_source_and_batch_slicing() {
     assert_eq!(chunk_sizes, vec![3, 1, 3]);
     assert_eq!(collect_values(&batches), vec![1, 2, 3, 4, 5, 6, 7]);
 }
+
+#[test]
+fn unordered_slot_source_distributes_slices_across_threads() {
+    use std::sync::Mutex;
+
+    let slots = vec![SlotValue::Batches(vec![
+        int_batch(&[1, 2, 3, 4, 5]),
+        int_batch(&[]),
+        int_batch(&[6, 7, 8, 9]),
+    ])];
+    let source = SlotSource::new(SlotId(0)).with_batch_size(2);
+    let global = source.init_global(&slots).unwrap();
+    let collected = Mutex::new(Vec::new());
+
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                while let Some(batch) = source.next(&global, &mut ()).unwrap() {
+                    assert!(batch.num_rows() <= 2);
+                    collected.lock().unwrap().extend(collect_values(&[batch]));
+                }
+            });
+        }
+    });
+
+    let mut values = collected.into_inner().unwrap();
+    values.sort();
+    assert_eq!(values, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+}
+
+#[test]
+fn slot_source_cancel_stops_subsequent_next_calls() {
+    let slots = vec![SlotValue::Batches(vec![
+        int_batch(&[1, 2]),
+        int_batch(&[3, 4]),
+    ])];
+    let source = SlotSource::new(SlotId(0)).with_batch_size(2);
+    let global = source.init_global(&slots).unwrap();
+
+    assert!(source.next(&global, &mut ()).unwrap().is_some());
+    source.cancel(&global);
+    assert!(source.next(&global, &mut ()).unwrap().is_none());
+}
+
+#[test]
+fn pipeline_is_parallelizable_respects_source_and_upstream_sink() {
+    use crate::expr::{Expr, SortKey};
+
+    let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+    let sort_pipeline = Pipeline {
+        source: PhysicalSource::Empty,
+        operators: Vec::new(),
+        sink: PhysicalSink::Sort(
+            SortSink::new(
+                vec![SortKey {
+                    expr: Expr::Column {
+                        index: 0,
+                        name: "x".into(),
+                    },
+                    ascending: true,
+                    nulls_first: false,
+                }],
+                schema,
+            )
+            .unwrap(),
+        ),
+    };
+    let collect_pipeline = Pipeline {
+        source: PhysicalSource::Empty,
+        operators: Vec::new(),
+        sink: PhysicalSink::Collect(CollectSink),
+    };
+    let upstream = [sort_pipeline, collect_pipeline];
+
+    assert!(!upstream[0].is_parallelizable(&[]));
+
+    let ordered_slot = Pipeline {
+        source: PhysicalSource::Slot(SlotSource::new(SlotId(0))),
+        operators: Vec::new(),
+        sink: PhysicalSink::Collect(CollectSink),
+    };
+    assert!(!ordered_slot.is_parallelizable(&upstream));
+
+    let unordered_slot = Pipeline {
+        source: PhysicalSource::Slot(SlotSource::new(SlotId(1))),
+        operators: Vec::new(),
+        sink: PhysicalSink::Collect(CollectSink),
+    };
+    assert!(unordered_slot.is_parallelizable(&upstream));
+}

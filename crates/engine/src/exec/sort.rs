@@ -977,10 +977,9 @@ mod tests {
         let slots = vec![SlotValue::Batches(out)];
         let source = SlotSource::new(SlotId(0)).with_batch_size(2);
         let global = source.init_global(&slots).unwrap();
-        let mut local = source.init_local(&global);
         let mut sizes = Vec::new();
         let mut vals = Vec::new();
-        while let Some(chunk) = source.next(&global, &mut local).unwrap() {
+        while let Some(chunk) = source.next(&global, &mut ()).unwrap() {
             sizes.push(chunk.num_rows());
             vals.extend_from_slice(chunk.column(0).as_primitive::<Int64Type>().values());
         }

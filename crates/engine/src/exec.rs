@@ -1,6 +1,7 @@
 //! Vectorized push-based pipeline driver, operators, and expression evaluation.
 
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arrow::record_batch::RecordBatch;
 
@@ -60,44 +61,47 @@ impl SlotSource {
     }
 }
 
-pub struct SlotSourceLocal {
-    batch_idx: usize,
-    row_offset: usize,
+pub struct SlotSourceGlobal {
+    slices: Vec<RecordBatch>,
+    cursor: AtomicUsize,
 }
 
 impl Source for SlotSource {
-    type Global = Vec<RecordBatch>;
-    type Local = SlotSourceLocal;
+    type Global = SlotSourceGlobal;
+    type Local = ();
 
     fn init_global(&self, slots: &[SlotValue]) -> EngineResult<Self::Global> {
         let SlotValue::Batches(batches) = &slots[self.slot.0];
-        Ok(batches.clone())
+        let mut slices = Vec::new();
+        for batch in batches {
+            let mut offset = 0;
+            while offset < batch.num_rows() {
+                let len = self.batch_size.min(batch.num_rows() - offset);
+                slices.push(batch.slice(offset, len));
+                offset += len;
+            }
+        }
+        Ok(SlotSourceGlobal {
+            slices,
+            cursor: AtomicUsize::new(0),
+        })
     }
 
-    fn init_local(&self, _global: &Self::Global) -> Self::Local {
-        SlotSourceLocal {
-            batch_idx: 0,
-            row_offset: 0,
-        }
-    }
+    fn init_local(&self, _global: &Self::Global) -> Self::Local {}
 
     fn next(
         &self,
         global: &Self::Global,
-        local: &mut Self::Local,
+        _local: &mut Self::Local,
     ) -> EngineResult<Option<RecordBatch>> {
-        while let Some(batch) = global.get(local.batch_idx) {
-            if local.row_offset >= batch.num_rows() {
-                local.batch_idx += 1;
-                local.row_offset = 0;
-                continue;
-            }
-            let start = local.row_offset;
-            let len = self.batch_size.min(batch.num_rows() - start);
-            local.row_offset += len;
-            return Ok(Some(batch.slice(start, len)));
-        }
-        Ok(None)
+        let idx = global.cursor.fetch_add(1, Ordering::Relaxed);
+        Ok(global.slices.get(idx).cloned())
+    }
+
+    fn cancel(&self, global: &Self::Global) {
+        global
+            .cursor
+            .fetch_max(global.slices.len(), Ordering::Relaxed);
     }
 }
 
@@ -243,6 +247,29 @@ pub struct Pipeline {
     pub source: PhysicalSource,
     pub operators: Vec<PhysicalOperator>,
     pub sink: PhysicalSink,
+}
+
+impl PhysicalSink {
+    pub fn produces_ordered(&self) -> bool {
+        match self {
+            Self::Sort(_) | Self::TopN(_) => true,
+            Self::Collect(_) | Self::Aggregate(_) => false,
+        }
+    }
+}
+
+impl Pipeline {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "called by execute in parallel driver")
+    )]
+    pub fn is_parallelizable(&self, upstream: &[Pipeline]) -> bool {
+        match &self.source {
+            PhysicalSource::Scan(_) => true,
+            PhysicalSource::Empty => false,
+            PhysicalSource::Slot(slot) => !upstream[slot.slot.0].sink.produces_ordered(),
+        }
+    }
 }
 
 impl fmt::Display for PhysicalSource {

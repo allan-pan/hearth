@@ -510,11 +510,10 @@ mod tests {
         let slots = vec![SlotValue::Batches(output)];
         let source = SlotSource::new(SlotId(0)).with_batch_size(3);
         let source_global = source.init_global(&slots).unwrap();
-        let mut source_local = source.init_local(&source_global);
 
         let mut chunk_sizes = Vec::new();
         let mut collected = Vec::new();
-        while let Some(chunk) = source.next(&source_global, &mut source_local).unwrap() {
+        while let Some(chunk) = source.next(&source_global, &mut ()).unwrap() {
             chunk_sizes.push(chunk.num_rows());
             collected.extend_from_slice(chunk.column(0).as_primitive::<Int64Type>().values());
         }
