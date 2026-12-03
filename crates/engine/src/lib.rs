@@ -30,21 +30,24 @@ pub struct Engine {
     runtime: Arc<StorageRuntime>,
     catalog: Arc<dyn Catalog>,
     optimizer: Optimizer,
+    executor: exec::Executor,
 }
 
 impl Engine {
     pub fn new(runtime: Arc<StorageRuntime>, catalog: Arc<dyn Catalog>) -> Self {
+        let threads = runtime.cpu_threads();
         Self {
             runtime,
             catalog,
             optimizer: Optimizer::default(),
+            executor: exec::Executor::new(threads),
         }
     }
 
     pub fn sql(&self, sql: &str) -> EngineResult<QueryResult> {
         let logical = self.bind(sql)?;
         let (_, physical) = self.optimize_and_plan(logical)?;
-        exec::execute(physical)
+        self.executor.execute(physical)
     }
 
     pub fn without_optimizer(self) -> Self {
@@ -53,6 +56,13 @@ impl Engine {
 
     fn with_optimizer(self, optimizer: Optimizer) -> Self {
         Self { optimizer, ..self }
+    }
+
+    pub fn with_threads(self, threads: usize) -> Self {
+        Self {
+            executor: exec::Executor::new(threads),
+            ..self
+        }
     }
 
     pub fn explain(&self, sql: &str) -> EngineResult<String> {
@@ -118,5 +128,46 @@ mod tests {
                 "P1: Scan(people, filter=[id > 1]) → Filter: #0 id > 1 → Project: #1 name → CollectSink\n",
             )
         );
+    }
+
+    #[test]
+    fn engine_is_send_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Engine>();
+    }
+
+    #[test]
+    #[should_panic]
+    fn with_threads_zero_panics() {
+        let runtime = Arc::new(StorageRuntime::new(1, 1).unwrap());
+        let catalog = Arc::new(MemoryCatalog::new());
+        let _ = Engine::new(runtime, catalog).with_threads(0);
+    }
+
+    #[test]
+    fn pool_initializes_lazily_only_on_parallel_execution() {
+        let runtime = Arc::new(StorageRuntime::new(1, 2).unwrap());
+        let mut catalog = MemoryCatalog::new();
+        catalog.register(
+            "people",
+            Snapshot {
+                version: 0,
+                files: Vec::new(),
+                schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+            },
+        );
+        let catalog = Arc::new(catalog);
+
+        let engine = Engine::new(runtime.clone(), catalog.clone()).with_threads(2);
+        assert!(!engine.executor.has_pool());
+        engine.explain("SELECT id FROM people").unwrap();
+        assert!(!engine.executor.has_pool());
+
+        let single = Engine::new(runtime.clone(), catalog.clone()).with_threads(1);
+        single.sql("SELECT id FROM people").unwrap();
+        assert!(!single.executor.has_pool());
+
+        engine.sql("SELECT id FROM people").unwrap();
+        assert!(engine.executor.has_pool());
     }
 }

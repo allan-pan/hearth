@@ -275,8 +275,8 @@ mod tests {
 
     use super::*;
     use crate::exec::{
-        CollectSink, PhysicalSink, PhysicalSource, Pipeline, SlotId, SlotSource, SlotValue, Source,
-        execute,
+        CollectSink, Executor, PhysicalSink, PhysicalSource, Pipeline, SlotId, SlotSource,
+        SlotValue, Source,
     };
     use crate::expr::AggFunc;
     use crate::physical::PhysicalPlan;
@@ -342,7 +342,7 @@ mod tests {
             ],
         };
 
-        let result = execute(plan).unwrap();
+        let result = Executor::new(1).execute(plan).unwrap();
         assert_eq!(result.batches.len(), 1);
         let batch = &result.batches[0];
         assert_eq!(batch.num_rows(), 1);
@@ -424,7 +424,7 @@ mod tests {
             ],
         };
 
-        let result = execute(plan).unwrap();
+        let result = Executor::new(1).execute(plan).unwrap();
         assert!(result.batches.is_empty());
     }
 

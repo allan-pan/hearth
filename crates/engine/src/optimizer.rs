@@ -12,7 +12,7 @@ mod constant_folding;
 mod predicate_pushdown;
 mod projection_pruning;
 
-pub trait Rule {
+pub trait Rule: Send + Sync {
     fn name(&self) -> &'static str;
     fn apply(&self, plan: LogicalPlan) -> EngineResult<LogicalPlan>;
 }

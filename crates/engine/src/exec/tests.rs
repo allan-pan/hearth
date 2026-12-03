@@ -180,7 +180,7 @@ impl Sink for RecordingSink {
 fn empty_source_still_calls_combine_and_finalize() {
     let (source, pulls) = CountingSource::new(Vec::new());
     let sink = RecordingSink { stop_after: None };
-    let out = drive::<_, TestOp, _>(&source, &[], &sink, &[]).unwrap();
+    let out = drive::<_, TestOp, _>(&source, &[], &sink, &[], None).unwrap();
 
     assert_eq!(pulls.load(Ordering::SeqCst), 1);
     assert!(out.batches.is_empty());
@@ -193,7 +193,7 @@ fn have_more_output_recalls_operator_with_same_input() {
     let (source, pulls) = CountingSource::new(vec![int_batch(&[1, 2]), int_batch(&[3])]);
     let sink = RecordingSink { stop_after: None };
     // Repeat(3) emits HaveMoreOutput twice, then NeedMoreInput(Some) on the 3rd call.
-    let out = drive(&source, &[TestOp::Repeat(3)], &sink, &[]).unwrap();
+    let out = drive(&source, &[TestOp::Repeat(3)], &sink, &[], None).unwrap();
 
     assert_eq!(pulls.load(Ordering::SeqCst), 3); // 2 batches + final None
     assert_eq!(
@@ -212,7 +212,7 @@ fn finished_operator_stops_pulling_from_source() {
         int_batch(&[4]),
     ]);
     let sink = RecordingSink { stop_after: None };
-    let out = drive(&source, &[TestOp::StopAfter(2)], &sink, &[]).unwrap();
+    let out = drive(&source, &[TestOp::StopAfter(2)], &sink, &[], None).unwrap();
 
     assert_eq!(pulls.load(Ordering::SeqCst), 2);
     assert_eq!(collect_values(&out.batches), vec![1, 2]);
@@ -229,6 +229,7 @@ fn finished_downstream_of_have_more_output_stops_immediately() {
         &[TestOp::Repeat(3), TestOp::StopAfter(2)],
         &sink,
         &[],
+        None,
     )
     .unwrap();
 
@@ -241,7 +242,7 @@ fn finished_downstream_of_have_more_output_stops_immediately() {
 fn need_more_input_none_drops_batches_without_calling_sink() {
     let (source, pulls) = CountingSource::new(vec![int_batch(&[1]), int_batch(&[2])]);
     let sink = RecordingSink { stop_after: None };
-    let out = drive(&source, &[TestOp::DropAll], &sink, &[]).unwrap();
+    let out = drive(&source, &[TestOp::DropAll], &sink, &[], None).unwrap();
 
     assert_eq!(pulls.load(Ordering::SeqCst), 3);
     assert!(out.batches.is_empty());
@@ -255,7 +256,7 @@ fn sink_finished_stops_pulling_from_source() {
     let sink = RecordingSink {
         stop_after: Some(1),
     };
-    let out = drive::<_, TestOp, _>(&source, &[], &sink, &[]).unwrap();
+    let out = drive::<_, TestOp, _>(&source, &[], &sink, &[], None).unwrap();
 
     assert_eq!(pulls.load(Ordering::SeqCst), 1);
     assert_eq!(collect_values(&out.batches), vec![1]);
@@ -302,7 +303,7 @@ fn physical_operator_pipeline_filters_projects_and_limits_early() {
         }),
     ];
     let sink = RecordingSink { stop_after: None };
-    let out = drive(&source, &operators, &sink, &[]).unwrap();
+    let out = drive(&source, &operators, &sink, &[], None).unwrap();
 
     // Batch 1 yields [3] (skipped), Batch 2 yields [4, 5, 6] -> emits [8, 10] and finishes.
     // Batch 3 is never pulled.
@@ -319,7 +320,7 @@ fn run_empty_pipeline_returns_empty_batches() {
         operators: Vec::new(),
         sink: PhysicalSink::Collect(CollectSink),
     };
-    let SlotValue::Batches(batches) = run(&pipeline, &[]).unwrap();
+    let SlotValue::Batches(batches) = run(&pipeline, &[], None).unwrap();
     assert!(batches.is_empty());
 }
 
@@ -377,7 +378,7 @@ fn run_scan_pipeline_filters_projects_and_collects() {
         sink: PhysicalSink::Collect(CollectSink),
     };
 
-    let SlotValue::Batches(batches) = run(&pipeline, &[]).unwrap();
+    let SlotValue::Batches(batches) = run(&pipeline, &[], None).unwrap();
     assert_eq!(collect_values(&batches), vec![6, 8]);
     assert_eq!(batches[0].schema(), projected_schema);
 }
@@ -385,11 +386,11 @@ fn run_scan_pipeline_filters_projects_and_collects() {
 #[test]
 fn pipeline_handoff_via_slot_source_and_batch_slicing() {
     let (source1, _) = CountingSource::new(vec![int_batch(&[1, 2, 3, 4]), int_batch(&[5, 6, 7])]);
-    let batches0 = drive::<_, TestOp, _>(&source1, &[], &CollectSink, &[]).unwrap();
+    let batches0 = drive::<_, TestOp, _>(&source1, &[], &CollectSink, &[], None).unwrap();
     let slots = vec![SlotValue::Batches(batches0)];
 
     let source2 = SlotSource::new(SlotId(0)).with_batch_size(3);
-    let batches = drive::<_, TestOp, _>(&source2, &[], &CollectSink, &slots).unwrap();
+    let batches = drive::<_, TestOp, _>(&source2, &[], &CollectSink, &slots, None).unwrap();
 
     let chunk_sizes: Vec<usize> = batches.iter().map(RecordBatch::num_rows).collect();
     assert_eq!(chunk_sizes, vec![3, 1, 3]);
@@ -484,4 +485,143 @@ fn pipeline_is_parallelizable_respects_source_and_upstream_sink() {
         sink: PhysicalSink::Collect(CollectSink),
     };
     assert!(unordered_slot.is_parallelizable(&upstream));
+}
+
+struct SharedBatchSource {
+    batches: Vec<RecordBatch>,
+    fail_at: Option<usize>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Source for SharedBatchSource {
+    type Global = AtomicUsize;
+    type Local = ();
+
+    fn init_global(&self, _slots: &[SlotValue]) -> EngineResult<Self::Global> {
+        Ok(AtomicUsize::new(0))
+    }
+
+    fn init_local(&self, _global: &Self::Global) -> Self::Local {}
+
+    fn next(
+        &self,
+        global: &Self::Global,
+        _local: &mut Self::Local,
+    ) -> EngineResult<Option<RecordBatch>> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let idx = global.fetch_add(1, Ordering::Relaxed);
+        if self.fail_at == Some(idx) {
+            return Err(EngineError::Execution(format!("boom at {idx}")));
+        }
+        Ok(self.batches.get(idx).cloned())
+    }
+
+    fn cancel(&self, _global: &Self::Global) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
+struct TrackingSink {
+    combined: Arc<AtomicBool>,
+    finalized: Arc<AtomicBool>,
+}
+
+impl Sink for TrackingSink {
+    type Global = Vec<RecordBatch>;
+    type Local = Vec<RecordBatch>;
+    type Output = Vec<RecordBatch>;
+
+    fn init_global(&self) -> Self::Global {
+        Vec::new()
+    }
+
+    fn init_local(&self, _global: &Self::Global) -> Self::Local {
+        Vec::new()
+    }
+
+    fn sink(
+        &self,
+        _global: &Self::Global,
+        local: &mut Self::Local,
+        input: RecordBatch,
+    ) -> EngineResult<SinkResult> {
+        local.push(input);
+        Ok(SinkResult::NeedMoreInput)
+    }
+
+    fn combine(&self, global: &mut Self::Global, local: Self::Local) -> EngineResult<()> {
+        self.combined.store(true, Ordering::SeqCst);
+        global.extend(local);
+        Ok(())
+    }
+
+    fn finalize(&self, global: Self::Global) -> EngineResult<Self::Output> {
+        self.finalized.store(true, Ordering::SeqCst);
+        Ok(global)
+    }
+}
+
+#[test]
+fn drive_parallel_combines_results_across_workers() {
+    let pool = WorkerPool::new(4);
+    let batches: Vec<RecordBatch> = (0..20).map(|i| int_batch(&[i, i + 100])).collect();
+    let source = SharedBatchSource {
+        batches,
+        fail_at: None,
+        cancelled: Arc::new(AtomicBool::new(false)),
+    };
+    let out =
+        drive::<_, PhysicalOperator, _>(&source, &[], &CollectSink, &[], Some(&pool)).unwrap();
+
+    let mut values = collect_values(&out);
+    values.sort();
+    let mut expected: Vec<i64> = (0..20).flat_map(|i| [i, i + 100]).collect();
+    expected.sort();
+    assert_eq!(values, expected);
+}
+
+#[test]
+fn drive_parallel_early_finish_cancels_source_and_stops() {
+    let pool = WorkerPool::new(4);
+    let batches: Vec<RecordBatch> = (0..100).map(|i| int_batch(&[i])).collect();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let source = SharedBatchSource {
+        batches,
+        fail_at: None,
+        cancelled: cancelled.clone(),
+    };
+    let ops = [PhysicalOperator::Limit(LimitOp {
+        skip: 0,
+        fetch: Some(3),
+    })];
+    let out = drive(&source, &ops, &CollectSink, &[], Some(&pool)).unwrap();
+
+    assert!(cancelled.load(Ordering::Acquire));
+    assert_eq!(collect_values(&out).len(), 3);
+}
+
+#[test]
+fn drive_parallel_error_cancels_source_and_skips_combine_and_finalize() {
+    let pool = WorkerPool::new(4);
+    let batches: Vec<RecordBatch> = (0..20).map(|i| int_batch(&[i])).collect();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let combined = Arc::new(AtomicBool::new(false));
+    let finalized = Arc::new(AtomicBool::new(false));
+    let source = SharedBatchSource {
+        batches,
+        fail_at: Some(2),
+        cancelled: cancelled.clone(),
+    };
+    let sink = TrackingSink {
+        combined: combined.clone(),
+        finalized: finalized.clone(),
+    };
+
+    let err = drive::<_, PhysicalOperator, _>(&source, &[], &sink, &[], Some(&pool)).unwrap_err();
+    assert!(matches!(err, EngineError::Execution(msg) if msg == "boom at 2"));
+    assert!(cancelled.load(Ordering::Acquire));
+    assert!(!combined.load(Ordering::SeqCst));
+    assert!(!finalized.load(Ordering::SeqCst));
 }
