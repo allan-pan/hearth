@@ -2,7 +2,11 @@
 use std::fmt;
 
 use arrow::datatypes::{DataType, Date32Type, Decimal128Type, DecimalType};
-use chrono::NaiveDate;
+use chrono::{DateTime, NaiveDate, NaiveDateTime};
+
+use crate::types::{TIMESTAMP_NANOS, is_timestamp_nanos};
+
+const NANOS_PER_DAY: i64 = 86_400_000_000_000;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScalarValue {
@@ -18,6 +22,8 @@ pub enum ScalarValue {
     /// Days since 1970-01-01.
     Date32(i32),
     Utf8(String),
+    /// Nanoseconds since 1970-01-01 00:00:00 (timezone-naive).
+    TimestampNanos(i64),
 }
 
 impl ScalarValue {
@@ -32,6 +38,7 @@ impl ScalarValue {
             } => DataType::Decimal128(*precision, *scale),
             ScalarValue::Date32(_) => DataType::Date32,
             ScalarValue::Utf8(_) => DataType::Utf8View,
+            ScalarValue::TimestampNanos(_) => TIMESTAMP_NANOS,
         }
     }
     pub fn cast_to(&self, to: &DataType) -> Option<ScalarValue> {
@@ -56,12 +63,31 @@ impl ScalarValue {
                 DataType::Decimal128(precision, scale),
             ) => to_decimal(*value, *from, *precision, *scale),
             (ScalarValue::Utf8(text), DataType::Date32) => ScalarValue::parse_date(text),
+            (ScalarValue::Utf8(text), target) if is_timestamp_nanos(target) => {
+                ScalarValue::parse_timestamp(text)
+            }
+            (ScalarValue::Date32(days), target) if is_timestamp_nanos(target) => {
+                date32_to_timestamp_nanos(*days).map(ScalarValue::TimestampNanos)
+            }
             _ => None,
         }
     }
     pub fn parse_date(text: &str) -> Option<ScalarValue> {
-        let date = NaiveDate::parse_from_str(text, "%Y-%m-%d").ok()?;
-        Some(ScalarValue::Date32(Date32Type::from_naive_date(date)))
+        parse_date_days(text).map(ScalarValue::Date32)
+    }
+
+    pub fn parse_timestamp(text: &str) -> Option<ScalarValue> {
+        if let Some((_, frac)) = text.split_once('.')
+            && (frac.is_empty() || frac.len() > 9)
+        {
+            return None;
+        }
+        let nanos = NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f")
+            .or_else(|_| NaiveDateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S%.f"))
+            .ok()
+            .and_then(|dt| dt.and_utc().timestamp_nanos_opt())
+            .or_else(|| parse_date_days(text).and_then(date32_to_timestamp_nanos))?;
+        Some(ScalarValue::TimestampNanos(nanos))
     }
 
     pub fn checked_neg(&self) -> Option<ScalarValue> {
@@ -78,9 +104,21 @@ impl ScalarValue {
                 precision: *precision,
                 scale: *scale,
             }),
-            ScalarValue::Boolean(_) | ScalarValue::Date32(_) | ScalarValue::Utf8(_) => None,
+            ScalarValue::TimestampNanos(_)
+            | ScalarValue::Boolean(_)
+            | ScalarValue::Date32(_)
+            | ScalarValue::Utf8(_) => None,
         }
     }
+}
+
+fn parse_date_days(text: &str) -> Option<i32> {
+    let date = NaiveDate::parse_from_str(text, "%Y-%m-%d").ok()?;
+    Some(Date32Type::from_naive_date(date))
+}
+
+fn date32_to_timestamp_nanos(days: i32) -> Option<i64> {
+    i64::from(days).checked_mul(NANOS_PER_DAY)
 }
 
 fn to_decimal(value: i128, from: i8, precision: u8, scale: i8) -> Option<ScalarValue> {
@@ -121,6 +159,14 @@ impl fmt::Display for ScalarValue {
                 Some(date) => write!(f, "date '{}'", date.format("%Y-%m-%d")),
                 None => write!(f, "date({days} days)"),
             },
+            ScalarValue::TimestampNanos(timestamp) => {
+                let datetime = DateTime::from_timestamp_nanos(*timestamp);
+                write!(
+                    f,
+                    "timestamp '{}'",
+                    datetime.format("%Y-%m-%d %H:%M:%S%.9f")
+                )
+            }
             ScalarValue::Utf8(v) => write!(f, "'{}'", v.replace('\'', "''")),
         }
     }
@@ -178,6 +224,7 @@ mod tests {
                 DataType::Decimal128(15, 2),
             ),
             (ScalarValue::Date32(0), DataType::Date32),
+            (ScalarValue::TimestampNanos(0), TIMESTAMP_NANOS),
             (ScalarValue::Utf8("AIR".into()), DataType::Utf8View),
         ];
         for (value, expected) in cases {
@@ -199,6 +246,7 @@ mod tests {
             ScalarValue::Int64(7),
             ScalarValue::Utf8("a".into()),
             ScalarValue::Boolean(true),
+            ScalarValue::TimestampNanos(42),
             dec(5, 15, 2),
         ];
         for v in values {
@@ -342,9 +390,87 @@ mod tests {
             ScalarValue::Utf8("a".into()),
             ScalarValue::Boolean(true),
             ScalarValue::Date32(0),
+            ScalarValue::TimestampNanos(0),
         ];
         for value in cases {
             assert_eq!(value.checked_neg(), None, "{value}");
         }
+    }
+
+    #[test]
+    fn timestamp_display_formats_nanoseconds() {
+        assert_eq!(
+            ScalarValue::TimestampNanos(0).to_string(),
+            "timestamp '1970-01-01 00:00:00.000000000'"
+        );
+        assert_eq!(
+            ScalarValue::TimestampNanos(123_456_789).to_string(),
+            "timestamp '1970-01-01 00:00:00.123456789'"
+        );
+        assert_eq!(
+            ScalarValue::TimestampNanos(-1_000_000_000).to_string(),
+            "timestamp '1969-12-31 23:59:59.000000000'"
+        );
+    }
+
+    #[test]
+    fn parse_timestamp_accepts_space_t_fractional_date_only_and_pre_epoch() {
+        let cases = [
+            ("1970-01-01 00:00:00", 0),
+            ("1970-01-01T00:00:00", 0),
+            ("1970-01-01", 0),
+            ("1970-01-01 00:00:00.5", 500_000_000),
+            ("1970-01-01T00:00:00.123456789", 123_456_789),
+            ("1969-12-31 23:59:59", -1_000_000_000),
+            ("1969-12-31", -86_400_000_000_000),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(
+                ScalarValue::parse_timestamp(text),
+                Some(ScalarValue::TimestampNanos(expected)),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_timestamp_rejects_timezones_out_of_range_and_garbage() {
+        let cases = [
+            "1970-01-01 00:00:00Z",
+            "1970-01-01T00:00:00+00:00",
+            "1970-01-01 00:00:00-05:00",
+            "1600-01-01 00:00:00",
+            "2300-01-01 00:00:00",
+            "1970-01-01 00:00:00.1234567890",
+            "1970-02-30 00:00:00",
+            "",
+        ];
+        for text in cases {
+            assert_eq!(ScalarValue::parse_timestamp(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn cast_widens_date32_and_parses_string_to_timestamp() {
+        assert_eq!(
+            ScalarValue::Date32(1).cast_to(&TIMESTAMP_NANOS),
+            Some(ScalarValue::TimestampNanos(NANOS_PER_DAY))
+        );
+        assert_eq!(
+            ScalarValue::Date32(-1).cast_to(&TIMESTAMP_NANOS),
+            Some(ScalarValue::TimestampNanos(-NANOS_PER_DAY))
+        );
+        assert_eq!(
+            ScalarValue::Date32(i32::MAX).cast_to(&TIMESTAMP_NANOS),
+            None
+        );
+        assert_eq!(
+            ScalarValue::Utf8("1970-01-01T00:00:01".into()).cast_to(&TIMESTAMP_NANOS),
+            Some(ScalarValue::TimestampNanos(1_000_000_000))
+        );
+        assert_eq!(
+            ScalarValue::TimestampNanos(0).cast_to(&DataType::Date32),
+            None
+        );
     }
 }

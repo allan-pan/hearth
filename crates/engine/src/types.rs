@@ -1,7 +1,13 @@
 //! Type rules: which types an operation accepts and which type it produces.
-use arrow::datatypes::{DECIMAL128_MAX_PRECISION, DECIMAL128_MAX_SCALE, DataType};
+use arrow::datatypes::{DECIMAL128_MAX_PRECISION, DECIMAL128_MAX_SCALE, DataType, TimeUnit};
 
 use crate::expr::{AggFunc, BinaryOp};
+
+pub const TIMESTAMP_NANOS: DataType = DataType::Timestamp(TimeUnit::Nanosecond, None);
+
+pub fn is_timestamp_nanos(data_type: &DataType) -> bool {
+    *data_type == TIMESTAMP_NANOS
+}
 
 pub fn is_numeric(data_type: &DataType) -> bool {
     matches!(
@@ -29,6 +35,9 @@ pub fn common_type(left: &DataType, right: &DataType) -> Option<DataType> {
         }
         (DataType::Float64, other) | (other, DataType::Float64) => {
             is_numeric(other).then_some(DataType::Float64)
+        }
+        (DataType::Date32, other) | (other, DataType::Date32) if is_timestamp_nanos(other) => {
+            Some(TIMESTAMP_NANOS)
         }
         _ => decimal_union(as_decimal(left)?, as_decimal(right)?, 0),
     }
@@ -120,7 +129,15 @@ mod tests {
 
     #[test]
     fn same_type_is_its_own_common_type() {
-        for t in [Int32, Int64, Boolean, Utf8View, Date32, Decimal128(15, 2)] {
+        for t in [
+            Int32,
+            Int64,
+            Boolean,
+            Utf8View,
+            Date32,
+            TIMESTAMP_NANOS,
+            Decimal128(15, 2),
+        ] {
             check(t.clone(), t.clone(), Some(t));
         }
     }
@@ -232,6 +249,19 @@ mod tests {
         check(Float64, Int64, Some(Float64));
         check(Float64, Decimal128(15, 2), Some(Float64));
         check(Float64, Boolean, None);
+    }
+
+    #[test]
+    fn date32_widens_to_timestamp_nanosecond_only() {
+        check(Date32, TIMESTAMP_NANOS, Some(TIMESTAMP_NANOS));
+        check(TIMESTAMP_NANOS, Int64, None);
+        check(TIMESTAMP_NANOS, Int32, None);
+        check(TIMESTAMP_NANOS, Utf8View, None);
+        check(
+            TIMESTAMP_NANOS,
+            DataType::Timestamp(TimeUnit::Microsecond, None),
+            None,
+        );
     }
 
     #[test]

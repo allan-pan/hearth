@@ -3,19 +3,23 @@ use std::sync::Arc;
 use arrow::{
     array::{
         Array, ArrayRef, AsArray, BooleanArray, Date32Array, Datum, Decimal128Array, Float64Array,
-        Int32Array, Int64Array, StringViewArray, UInt32Array,
+        Int32Array, Int64Array, StringViewArray, TimestampNanosecondArray, UInt32Array,
     },
     compute::{
         CastOptions,
         kernels::{boolean, cast, cmp, numeric},
     },
-    datatypes::{DataType, Date32Type, Decimal128Type, Float64Type, Int32Type, Int64Type, Schema},
+    datatypes::{
+        DataType, Date32Type, Decimal128Type, Float64Type, Int32Type, Int64Type, Schema,
+        TimestampNanosecondType,
+    },
     error::ArrowError,
     record_batch::RecordBatch,
 };
 
 use crate::error::{EngineError, EngineResult};
 use crate::expr::{BinaryOp, Expr, ScalarValue};
+use crate::types::is_timestamp_nanos;
 
 pub enum ColumnarValue {
     Array(ArrayRef),
@@ -47,6 +51,7 @@ impl ColumnarValue {
             ),
             ScalarValue::Date32(v) => Arc::new(Date32Array::from(vec![*v])),
             ScalarValue::Utf8(v) => Arc::new(StringViewArray::from(vec![v.as_str()])),
+            ScalarValue::TimestampNanos(v) => Arc::new(TimestampNanosecondArray::from(vec![*v])),
         };
         Ok(Self::from_array(array, true))
     }
@@ -79,6 +84,9 @@ impl ColumnarValue {
             )),
             DataType::Utf8View => Some(ScalarValue::Utf8(
                 array.as_string_view().value(0).to_owned(),
+            )),
+            dt if is_timestamp_nanos(dt) => Some(ScalarValue::TimestampNanos(
+                array.as_primitive::<TimestampNanosecondType>().value(0),
             )),
             _ => None,
         }
@@ -694,6 +702,7 @@ mod tests {
             },
             ScalarValue::Date32(18628),
             ScalarValue::Utf8("Hello, world!".to_string()),
+            ScalarValue::TimestampNanos(1_700_000_000_123_456_789),
         ] {
             let val = ColumnarValue::from_scalar(&variant).unwrap();
             let (array, is_scalar) = val.get();

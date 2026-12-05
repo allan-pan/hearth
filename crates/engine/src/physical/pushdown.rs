@@ -176,6 +176,7 @@ fn scalar_to_literal(value: &ScalarValue) -> Option<Literal> {
             precision: *precision,
             scale: *scale,
         }),
+        ScalarValue::TimestampNanos(nano) => Some(Literal::TimestampNanos(*nano)),
         ScalarValue::Boolean(_) | ScalarValue::Float64(_) => None,
     }
 }
@@ -314,6 +315,35 @@ mod tests {
         assert_eq!(
             unsupported.to_string(),
             "P1: Scan(metrics) → Filter: #0 flag = true AND #1 score > CAST(1.5 AS Float64) → Project: #0 flag → CollectSink"
+        );
+    }
+
+    #[test]
+    fn timestamp_predicate_pushes_down_to_scan() {
+        let runtime = Arc::new(StorageRuntime::new(1, 1).unwrap());
+        let mut cat = MemoryCatalog::new();
+        cat.register(
+            "ticks",
+            Snapshot {
+                version: 0,
+                files: Vec::new(),
+                schema: Arc::new(Schema::new(vec![Field::new(
+                    "ts",
+                    crate::types::TIMESTAMP_NANOS,
+                    false,
+                )])),
+            },
+        );
+        let statements = Parser::parse_sql(
+            &GenericDialect {},
+            "SELECT ts FROM ticks WHERE ts >= '2026-01-01 09:30:00'",
+        )
+        .unwrap();
+        let logical = sql::bind(statements, &cat).unwrap();
+        let physical = plan(&logical, runtime).unwrap();
+        assert_eq!(
+            physical.to_string(),
+            "P1: Scan(ticks, filter=[ts >= timestamp '2026-01-01 09:30:00.000000000']) → Filter: #0 ts >= timestamp '2026-01-01 09:30:00.000000000' → Project: #0 ts → CollectSink"
         );
     }
 }
