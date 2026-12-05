@@ -34,6 +34,10 @@ impl PositiveNanos {
     pub fn new(nanos: i64) -> Option<Self> {
         (nanos > 0).then_some(Self(nanos))
     }
+
+    pub fn floor_timestamp(self, ts: i64) -> Option<i64> {
+        ts.checked_div_euclid(self.0)?.checked_mul(self.0)
+    }
 }
 
 impl fmt::Display for PositiveNanos {

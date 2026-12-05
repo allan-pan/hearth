@@ -3,9 +3,9 @@ use std::sync::Arc;
 
 use arrow::array::{
     Array, ArrayRef, BooleanArray, Date32Array, Decimal128Array, Float64Array, Int32Array,
-    Int64Array, StringViewArray,
+    Int64Array, StringViewArray, TimestampNanosecondArray,
 };
-use arrow::datatypes::{DataType, Date32Type, Field, Schema};
+use arrow::datatypes::{DataType, Date32Type, Field, Schema, TimeUnit};
 use arrow::record_batch::RecordBatch;
 use arrow::util::display::array_value_to_string;
 use chrono::NaiveDate;
@@ -893,4 +893,81 @@ fn fallible_expressions_under_false_and_constant_overflow_match_optimizer_on_off
     db.assert_execution_error("SELECT id FROM orders WHERE qty + 1 > 0 AND false");
     // Constant Int64 overflow must stay unfolded and error identically with optimizer on and off.
     db.assert_execution_error("SELECT 9223372036854775807 + 1 FROM orders");
+}
+
+#[test]
+fn tick_bars_time_bucket_interval_folding_and_scan_pushdown() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("symbol", DataType::Utf8View, false),
+        Field::new("ts", DataType::Timestamp(TimeUnit::Nanosecond, None), false),
+        Field::new("price", DataType::Decimal128(10, 2), false),
+        Field::new("qty", DataType::Int64, false),
+    ]));
+    let parse_ts = |s: &str| {
+        chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f")
+            .unwrap()
+            .and_utc()
+            .timestamp_nanos_opt()
+            .unwrap()
+    };
+    let make_batch = |rows: &[(&str, &str, i128, i64)]| {
+        let symbols = StringViewArray::from(rows.iter().map(|r| r.0).collect::<Vec<_>>());
+        let ts =
+            TimestampNanosecondArray::from(rows.iter().map(|r| parse_ts(r.1)).collect::<Vec<_>>());
+        let prices = dec128(rows.iter().map(|r| r.2).collect(), 10, 2);
+        let qtys = Int64Array::from(rows.iter().map(|r| r.3).collect::<Vec<_>>());
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(symbols) as ArrayRef,
+                Arc::new(ts) as ArrayRef,
+                prices,
+                Arc::new(qtys) as ArrayRef,
+            ],
+        )
+        .unwrap()
+    };
+
+    // File 1 is before the query window (pruned by storage); File 2 spans the 5-minute window.
+    let db = TestDb::from_batches(
+        "ticks",
+        vec![
+            make_batch(&[
+                ("AAPL", "2026-01-01 09:25:00.000", 18000, 10),
+                ("MSFT", "2026-01-01 09:29:59.999999999", 40000, 20),
+            ]),
+            make_batch(&[
+                ("AAPL", "2026-01-01 09:30:05.100", 18100, 5),
+                ("AAPL", "2026-01-01 09:30:45.900", 18250, 15),
+                ("AAPL", "2026-01-01 09:31:10.000", 18050, 8),
+                ("MSFT", "2026-01-01 09:30:30.000", 40100, 12),
+                ("AAPL", "2026-01-01 09:35:00.000", 19000, 100),
+            ]),
+        ],
+    );
+
+    let sql = "SELECT symbol, time_bucket('1m', ts) AS bar, \
+                      MIN(price), MAX(price), SUM(qty), COUNT(*), MIN(ts), MAX(ts) \
+               FROM ticks \
+               WHERE ts >= TIMESTAMP '2026-01-01 09:30:00' \
+                 AND ts < TIMESTAMP '2026-01-01 09:30:00' + INTERVAL '5' MINUTE \
+               GROUP BY symbol, time_bucket('1m', ts) \
+               ORDER BY symbol, bar";
+
+    assert_eq!(
+        db.ordered_rows(sql),
+        vec![
+            "AAPL, 2026-01-01T09:30:00, 181.00, 182.50, 20, 2, 2026-01-01T09:30:05.100, 2026-01-01T09:30:45.900",
+            "AAPL, 2026-01-01T09:31:00, 180.50, 180.50, 8, 1, 2026-01-01T09:31:10, 2026-01-01T09:31:10",
+            "MSFT, 2026-01-01T09:30:00, 401.00, 401.00, 12, 1, 2026-01-01T09:30:30, 2026-01-01T09:30:30",
+        ]
+    );
+
+    let plan = db.engine.explain(sql).unwrap();
+    assert!(
+        plan.contains(
+            "filter=[ts >= timestamp '2026-01-01 09:30:00.000000000' AND ts < timestamp '2026-01-01 09:35:00.000000000']"
+        ),
+        "expected folded timestamp scan pushdown in:\n{plan}"
+    );
 }

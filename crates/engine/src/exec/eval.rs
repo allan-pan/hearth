@@ -4,6 +4,7 @@ use arrow::{
     array::{
         Array, ArrayRef, AsArray, BooleanArray, Date32Array, Datum, Decimal128Array, Float64Array,
         Int32Array, Int64Array, StringViewArray, TimestampNanosecondArray, UInt32Array,
+        timezone::Tz,
     },
     compute::{
         CastOptions,
@@ -18,7 +19,7 @@ use arrow::{
 };
 
 use crate::error::{EngineError, EngineResult};
-use crate::expr::{BinaryOp, Expr, ScalarValue};
+use crate::expr::{BinaryOp, Expr, Interval, PositiveNanos, ScalarValue};
 use crate::types::is_timestamp_nanos;
 
 pub enum ColumnarValue {
@@ -183,11 +184,10 @@ pub fn evaluate(expr: &Expr, batch: &RecordBatch) -> EngineResult<ColumnarValue>
                 "unexpected aggregate expression {agg} during scalar evaluation"
             )));
         }
-        Expr::AddInterval { .. } | Expr::TimeBucket { .. } => {
-            return Err(EngineError::Execution(format!(
-                "evaluation of {expr} is not implemented yet"
-            )));
+        Expr::AddInterval { expr, interval } => {
+            eval_add_interval(evaluate(expr, batch)?, *interval)?
         }
+        Expr::TimeBucket { interval, expr } => eval_time_bucket(evaluate(expr, batch)?, *interval)?,
     };
     debug_assert_eq!(value.data_type(), &expr.data_type(batch.schema_ref()));
     Ok(value)
@@ -257,6 +257,41 @@ fn eval_bool_binary(
         Arc::new(f(l.as_boolean(), r.as_boolean())?),
         is_scalar,
     ))
+}
+
+fn map_timestamp_nanos(
+    value: ColumnarValue,
+    overflow_msg: &'static str,
+    f: impl Fn(i64) -> Option<i64>,
+) -> EngineResult<ColumnarValue> {
+    value.map_array(|a| {
+        let out: TimestampNanosecondArray =
+            a.as_primitive::<TimestampNanosecondType>()
+                .try_unary(|ts| {
+                    f(ts).ok_or_else(|| ArrowError::ArithmeticOverflow(overflow_msg.to_string()))
+                })?;
+        Ok(Arc::new(out))
+    })
+}
+
+fn eval_add_interval(value: ColumnarValue, interval: Interval) -> EngineResult<ColumnarValue> {
+    match interval {
+        Interval::Nanos(nanos) => map_timestamp_nanos(value, "timestamp interval overflow", |ts| {
+            ts.checked_add(nanos)
+        }),
+        Interval::Months(months) => {
+            let utc: Tz = "+00:00".parse().expect("valid UTC offset");
+            map_timestamp_nanos(value, "timestamp interval overflow", |ts| {
+                TimestampNanosecondType::add_year_months(ts, months, utc)
+            })
+        }
+    }
+}
+
+fn eval_time_bucket(value: ColumnarValue, interval: PositiveNanos) -> EngineResult<ColumnarValue> {
+    map_timestamp_nanos(value, "time_bucket overflow", |ts| {
+        interval.floor_timestamp(ts)
+    })
 }
 
 #[cfg(test)]
@@ -719,5 +754,115 @@ mod tests {
             )),
             None
         );
+    }
+
+    fn ts_batch(values: Vec<Option<i64>>) -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "ts",
+            crate::types::TIMESTAMP_NANOS,
+            true,
+        )]));
+        RecordBatch::try_new(
+            schema,
+            vec![Arc::new(TimestampNanosecondArray::from(values))],
+        )
+        .unwrap()
+    }
+
+    fn eval_ts(expr: &Expr, batch: &RecordBatch) -> Vec<Option<i64>> {
+        let arr = evaluate(expr, batch)
+            .unwrap()
+            .into_array(batch.num_rows())
+            .unwrap();
+        arr.as_primitive::<TimestampNanosecondType>()
+            .iter()
+            .collect()
+    }
+
+    fn parse_ts_nanos(text: &str) -> i64 {
+        match ScalarValue::parse_timestamp(text).unwrap() {
+            ScalarValue::TimestampNanos(v) => v,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn time_bucket_floors_positive_pre_epoch_boundaries_nulls_and_errors_on_overflow() {
+        let minute = PositiveNanos::new(60_000_000_000).unwrap();
+        let batch = ts_batch(vec![
+            Some(0),
+            Some(59_999_999_999),
+            Some(60_000_000_000),
+            Some(-1),
+            Some(-60_000_000_000),
+            None,
+        ]);
+        let expr = Expr::TimeBucket {
+            interval: minute,
+            expr: Box::new(col(0, "ts")),
+        };
+        assert_eq!(
+            eval_ts(&expr, &batch),
+            vec![
+                Some(0),
+                Some(0),
+                Some(60_000_000_000),
+                Some(-60_000_000_000),
+                Some(-60_000_000_000),
+                None,
+            ]
+        );
+
+        let const_expr = Expr::TimeBucket {
+            interval: minute,
+            expr: Box::new(lit(ScalarValue::TimestampNanos(75_000_000_000))),
+        };
+        assert_eq!(
+            evaluate_constant(&const_expr),
+            Some(ScalarValue::TimestampNanos(60_000_000_000))
+        );
+
+        let overflow_batch = ts_batch(vec![Some(i64::MIN)]);
+        assert!(matches!(
+            evaluate(&expr, &overflow_batch),
+            Err(EngineError::Execution(_))
+        ));
+    }
+
+    #[test]
+    fn add_interval_evaluates_fixed_and_calendar_with_clamping_nulls_and_overflow() {
+        let jan_31 = parse_ts_nanos("2026-01-31 09:30:00");
+        let feb_28 = parse_ts_nanos("2026-02-28 09:30:00");
+        let batch = ts_batch(vec![Some(jan_31), None]);
+
+        let plus_one_sec = Expr::AddInterval {
+            expr: Box::new(col(0, "ts")),
+            interval: Interval::Nanos(1_000_000_000),
+        };
+        assert_eq!(
+            eval_ts(&plus_one_sec, &batch),
+            vec![Some(jan_31 + 1_000_000_000), None]
+        );
+
+        let plus_one_month = Expr::AddInterval {
+            expr: Box::new(col(0, "ts")),
+            interval: Interval::Months(1),
+        };
+        assert_eq!(eval_ts(&plus_one_month, &batch), vec![Some(feb_28), None]);
+
+        let const_fold = Expr::AddInterval {
+            expr: Box::new(lit(ScalarValue::TimestampNanos(jan_31))),
+            interval: Interval::Months(1),
+        };
+        assert_eq!(
+            evaluate_constant(&const_fold),
+            Some(ScalarValue::TimestampNanos(feb_28))
+        );
+
+        let overflow_batch = ts_batch(vec![Some(i64::MAX)]);
+        assert!(matches!(
+            evaluate(&plus_one_sec, &overflow_batch),
+            Err(EngineError::Execution(_))
+        ));
     }
 }
