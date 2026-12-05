@@ -10,9 +10,11 @@ use arrow::array::{Array, AsArray};
 use arrow::compute::{max, max_string_view, min, min_string_view};
 use arrow::datatypes::{
     DataType, Date32Type, Decimal128Type, DecimalType, Field, Int32Type, Int64Type,
+    TimeUnit as ArrowTimeUnit, TimestampNanosecondType,
 };
+use arrow::temporal_conversions::timestamp_ns_to_datetime;
 use vortex::dtype::{DecimalDType, Nullability};
-use vortex::extension::datetime::{Date, TimeUnit};
+use vortex::extension::datetime::{Date, TimeUnit, Timestamp, TimestampOptions};
 use vortex::scalar::{DecimalValue, Scalar};
 
 use crate::error::{StorageError, StorageResult};
@@ -28,6 +30,7 @@ pub enum Literal {
         precision: u8,
         scale: i8,
     },
+    TimestampNanos(i64),
 }
 
 impl From<i64> for Literal {
@@ -67,6 +70,16 @@ impl fmt::Display for Literal {
                 "{}",
                 Decimal128Type::format_decimal(*value, *precision, *scale)
             ),
+            Literal::TimestampNanos(nanos) => match timestamp_ns_to_datetime(*nanos) {
+                Some(datetime) => {
+                    write!(
+                        f,
+                        "timestamp '{}'",
+                        datetime.format("%Y-%m-%d %H:%M:%S%.9f")
+                    )
+                }
+                None => write!(f, "timestamp({nanos} nanos)"),
+            },
         }
     }
 }
@@ -117,6 +130,10 @@ impl Literal {
                     scale: *col_scale,
                 }
             }
+            (
+                Literal::TimestampNanos(nanos),
+                DataType::Timestamp(ArrowTimeUnit::Nanosecond, None),
+            ) => Literal::TimestampNanos(*nanos),
             _ => {
                 return Err(plan(format!(
                     "column {column} cannot be compared with {self:?}"
@@ -143,6 +160,7 @@ impl Literal {
                     ..
                 },
             ) if scale_x == scale_y => Some(value_x.cmp(value_y)),
+            (Literal::TimestampNanos(x), Literal::TimestampNanos(y)) => Some(x.cmp(y)),
             _ => None,
         }
     }
@@ -161,6 +179,13 @@ impl Literal {
                 DecimalValue::I128(*value),
                 DecimalDType::new(*precision, *scale),
                 Nullability::NonNullable,
+            ),
+            Literal::TimestampNanos(nanos) => Scalar::extension::<Timestamp>(
+                TimestampOptions {
+                    unit: TimeUnit::Nanoseconds,
+                    tz: None,
+                },
+                Scalar::from(*nanos),
             ),
         }
     }
@@ -215,6 +240,10 @@ pub(crate) fn min_max(column: &dyn Array) -> Option<(Literal, Literal)> {
                 precision: *precision,
                 scale: *scale,
             })
+        }
+        DataType::Timestamp(ArrowTimeUnit::Nanosecond, None) => {
+            let values = column.as_primitive::<TimestampNanosecondType>();
+            both(min(values), max(values), Literal::TimestampNanos)
         }
         _ => None,
     }
@@ -376,5 +405,88 @@ mod tests {
     fn min_max_of_unsupported_type_is_none() {
         let column = arrow::array::Float64Array::from(vec![1.0, 2.0]);
         assert!(min_max(&column).is_none());
+    }
+
+    #[test]
+    fn keeps_timestamp_nanos() {
+        let ts = DataType::Timestamp(ArrowTimeUnit::Nanosecond, None);
+        let coerced = Literal::TimestampNanos(42).coerce_to(&field(ts));
+        assert!(matches!(coerced, Ok(Literal::TimestampNanos(42))));
+    }
+
+    #[test]
+    fn rejects_timestamp_nanos_for_other_column_types() {
+        let cases = [
+            DataType::Int64,
+            DataType::Date32,
+            DataType::Timestamp(ArrowTimeUnit::Microsecond, None),
+            DataType::Timestamp(ArrowTimeUnit::Nanosecond, Some("UTC".into())),
+        ];
+        for data_type in cases {
+            assert!(
+                Literal::TimestampNanos(42)
+                    .coerce_to(&field(data_type.clone()))
+                    .is_err(),
+                "expected error for {data_type:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_non_timestamp_literals_for_timestamp_column() {
+        let ts = field(DataType::Timestamp(ArrowTimeUnit::Nanosecond, None));
+        assert!(Literal::from("1970-01-01 00:00:00").coerce_to(&ts).is_err());
+        assert!(Literal::Date32(0).coerce_to(&ts).is_err());
+        assert!(Literal::Int64(0).coerce_to(&ts).is_err());
+    }
+
+    #[test]
+    fn compare_orders_timestamps_including_pre_epoch() {
+        let (a, b) = (Literal::TimestampNanos(-500), Literal::TimestampNanos(500));
+        assert_eq!(a.compare(&b), Some(Ordering::Less));
+        assert_eq!(a.compare(&a), Some(Ordering::Equal));
+        assert_eq!(b.compare(&a), Some(Ordering::Greater));
+    }
+
+    #[test]
+    fn compare_refuses_timestamp_against_int64() {
+        assert_eq!(Literal::TimestampNanos(1).compare(&Literal::Int64(1)), None);
+    }
+
+    #[test]
+    fn timestamp_display_formats_nanoseconds() {
+        assert_eq!(
+            Literal::TimestampNanos(0).to_string(),
+            "timestamp '1970-01-01 00:00:00.000000000'"
+        );
+        assert_eq!(
+            Literal::TimestampNanos(100_000_000).to_string(),
+            "timestamp '1970-01-01 00:00:00.100000000'"
+        );
+        assert_eq!(
+            Literal::TimestampNanos(120_000_000).to_string(),
+            "timestamp '1970-01-01 00:00:00.120000000'"
+        );
+        assert_eq!(
+            Literal::TimestampNanos(5).to_string(),
+            "timestamp '1970-01-01 00:00:00.000000005'"
+        );
+        assert_eq!(
+            Literal::TimestampNanos(-1_000_000_000).to_string(),
+            "timestamp '1969-12-31 23:59:59.000000000'"
+        );
+    }
+
+    #[test]
+    fn min_max_of_timestamp_column_handles_nulls_and_pre_epoch() {
+        let column = arrow::array::TimestampNanosecondArray::from(vec![
+            Some(500),
+            None,
+            Some(-1_000),
+            Some(250),
+        ]);
+        let (lo, hi) = min_max(&column).expect("non-null timestamps have min and max");
+        assert!(matches!(lo, Literal::TimestampNanos(-1_000)));
+        assert!(matches!(hi, Literal::TimestampNanos(500)));
     }
 }

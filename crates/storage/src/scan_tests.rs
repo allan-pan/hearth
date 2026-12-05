@@ -5,8 +5,9 @@ use std::sync::Arc;
 
 use arrow::array::{
     ArrayRef, Date32Array, Decimal128Array, Int32Array, Int64Array, StringViewArray,
+    TimestampNanosecondArray,
 };
-use arrow::datatypes::{DataType, Field, Schema};
+use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use arrow::record_batch::RecordBatch;
 
 use crate::error::StorageError;
@@ -246,52 +247,63 @@ fn pruning_skips_files_outside_the_predicate() {
     assert_eq!(values, (100..110).collect::<Vec<i64>>());
 }
 
-fn dated() -> TestTable {
+fn two_file_table(
+    column: &str,
+    data_type: DataType,
+    first: ArrayRef,
+    second: ArrayRef,
+) -> TestTable {
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
-        Field::new("day", DataType::Date32, true),
+        Field::new(column, data_type, true),
     ]));
-    let file = |ids: Vec<i64>, days: Vec<Option<i32>>| {
-        vec![
-            Arc::new(Int64Array::from(ids)) as ArrayRef,
-            Arc::new(Date32Array::from(days)) as ArrayRef,
-        ]
-    };
     write_table(
         schema,
         vec![
-            file(
-                vec![0, 1, 2, 3],
-                vec![Some(100), Some(101), Some(102), Some(103)],
-            ),
-            file(
-                vec![10, 11, 12, 13],
-                vec![Some(200), None, Some(202), Some(203)],
-            ),
+            vec![
+                Arc::new(Int64Array::from(vec![0, 1, 2, 3])) as ArrayRef,
+                first,
+            ],
+            vec![
+                Arc::new(Int64Array::from(vec![10, 11, 12, 13])) as ArrayRef,
+                second,
+            ],
         ],
     )
 }
 
+fn dated() -> TestTable {
+    two_file_table(
+        "day",
+        DataType::Date32,
+        Arc::new(Date32Array::from(vec![
+            Some(100),
+            Some(101),
+            Some(102),
+            Some(103),
+        ])),
+        Arc::new(Date32Array::from(vec![
+            Some(200),
+            None,
+            Some(202),
+            Some(203),
+        ])),
+    )
+}
+
 fn priced() -> TestTable {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, false),
-        Field::new("price", DataType::Decimal128(15, 2), true),
-    ]));
-    let file = |ids: Vec<i64>, cents: Vec<Option<i128>>| {
-        let prices = Decimal128Array::from(cents)
-            .with_precision_and_scale(15, 2)
-            .unwrap();
-        vec![
-            Arc::new(Int64Array::from(ids)) as ArrayRef,
-            Arc::new(prices) as ArrayRef,
-        ]
+    let array = |cents: Vec<Option<i128>>| -> ArrayRef {
+        Arc::new(
+            Decimal128Array::from(cents)
+                .with_precision_and_scale(15, 2)
+                .unwrap(),
+        )
     };
-    write_table(
-        schema,
-        vec![
-            file(vec![0, 1, 2, 3], vec![Some(1), Some(2), Some(3), Some(4)]),
-            file(vec![10, 11, 12, 13], vec![Some(5), None, Some(7), Some(50)]),
-        ],
+    two_file_table(
+        "price",
+        DataType::Decimal128(15, 2),
+        array(vec![Some(1), Some(2), Some(3), Some(4)]),
+        array(vec![Some(5), None, Some(7), Some(50)]),
     )
 }
 
@@ -337,4 +349,37 @@ fn decimal_literal_with_smaller_scale_is_rescaled() {
     };
     let p = Predicate::compare("price", CmpOp::Eq, half);
     assert_eq!(skipped_and_ids(&t.snapshot, p), (1, vec![13]));
+}
+
+fn timestamped() -> TestTable {
+    two_file_table(
+        "ts",
+        DataType::Timestamp(TimeUnit::Nanosecond, None),
+        Arc::new(TimestampNanosecondArray::from(vec![
+            Some(-2_000),
+            Some(-1_000),
+            Some(0),
+            Some(1_000),
+        ])),
+        Arc::new(TimestampNanosecondArray::from(vec![
+            Some(10_000),
+            None,
+            Some(12_000),
+            Some(13_000),
+        ])),
+    )
+}
+
+#[test]
+fn timestamp_range_filters_rows_and_skips_file() {
+    let t = timestamped();
+    let p = Predicate::compare("ts", CmpOp::Ge, Literal::TimestampNanos(12_000));
+    assert_eq!(skipped_and_ids(&t.snapshot, p), (1, vec![12, 13]));
+}
+
+#[test]
+fn timestamp_equality_matches_one_pre_epoch_row() {
+    let t = timestamped();
+    let p = Predicate::compare("ts", CmpOp::Eq, Literal::TimestampNanos(-1_000));
+    assert_eq!(skipped_and_ids(&t.snapshot, p), (1, vec![1]));
 }
