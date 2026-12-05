@@ -98,7 +98,12 @@ fn expr_to_predicate(expr: &Expr, schema: &Schema) -> Option<Predicate> {
             Some(maybe_not(pred, *negated))
         }
         Expr::Not(inner) => Some(Predicate::Not(Box::new(expr_to_predicate(inner, schema)?))),
-        Expr::Column { .. } | Expr::Literal(_) | Expr::Cast { .. } | Expr::Aggregate(_) => None,
+        Expr::Column { .. }
+        | Expr::Literal(_)
+        | Expr::Cast { .. }
+        | Expr::Aggregate(_)
+        | Expr::AddInterval { .. }
+        | Expr::TimeBucket { .. } => None,
     }
 }
 

@@ -12,6 +12,36 @@ mod scalar;
 pub use agg::{AggExpr, AggFunc};
 pub use scalar::ScalarValue;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Interval {
+    Nanos(i64),
+    Months(i32),
+}
+
+impl fmt::Display for Interval {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Interval::Nanos(nanos) => write!(f, "INTERVAL '{nanos} ns'"),
+            Interval::Months(months) => write!(f, "INTERVAL '{months} months'"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PositiveNanos(i64);
+
+impl PositiveNanos {
+    pub fn new(nanos: i64) -> Option<Self> {
+        (nanos > 0).then_some(Self(nanos))
+    }
+}
+
+impl fmt::Display for PositiveNanos {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} ns", self.0)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     Column {
@@ -39,6 +69,14 @@ pub enum Expr {
         to: DataType,
     },
     Aggregate(Box<AggExpr>),
+    AddInterval {
+        expr: Box<Expr>,
+        interval: Interval,
+    },
+    TimeBucket {
+        interval: PositiveNanos,
+        expr: Box<Expr>,
+    },
 }
 
 impl Expr {
@@ -68,6 +106,14 @@ impl Expr {
             },
             Expr::Not(_) | Expr::IsNull { .. } | Expr::InList { .. } => DataType::Boolean,
             Expr::Aggregate(agg) => agg.data_type(input),
+            Expr::AddInterval { expr, .. } | Expr::TimeBucket { expr, .. } => {
+                let input_type = expr.data_type(input);
+                if types::is_timestamp_nanos(&input_type) {
+                    input_type
+                } else {
+                    unreachable!("the binder only allows timestamp inputs to {self}")
+                }
+            }
         }
     }
 
@@ -76,36 +122,29 @@ impl Expr {
             Expr::Column { index, .. } => input.field(*index).is_nullable(),
             Expr::Literal(_) => false,
             Expr::Binary { left, right, .. } => left.nullable(input) || right.nullable(input),
-            Expr::Not(expr) => expr.nullable(input),
             Expr::IsNull { .. } => false,
             Expr::InList { expr, list, .. } => {
                 expr.nullable(input) || list.iter().any(|e| e.nullable(input))
             }
-            Expr::Cast { expr, .. } => expr.nullable(input),
+            Expr::Cast { expr, .. }
+            | Expr::Not(expr)
+            | Expr::AddInterval { expr, .. }
+            | Expr::TimeBucket { expr, .. } => expr.nullable(input),
             Expr::Aggregate(agg) => agg.nullable(),
         }
     }
 
     pub fn contains_aggregate(&self) -> bool {
-        match self {
-            Expr::Aggregate(_) => true,
-            Expr::Column { .. } | Expr::Literal(_) => false,
-            Expr::Binary { left, right, .. } => {
-                left.contains_aggregate() || right.contains_aggregate()
-            }
-            Expr::Not(expr) | Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } => {
-                expr.contains_aggregate()
-            }
-            Expr::InList { expr, list, .. } => {
-                expr.contains_aggregate() || list.iter().any(Expr::contains_aggregate)
-            }
-        }
+        matches!(self, Expr::Aggregate(_)) || self.any_child(Expr::contains_aggregate)
     }
 
     pub fn is_infallible(&self) -> bool {
         match self {
             Expr::Column { .. } | Expr::Literal(_) => true,
-            Expr::Cast { .. } | Expr::Aggregate(_) => false,
+            Expr::Cast { .. }
+            | Expr::Aggregate(_)
+            | Expr::AddInterval { .. }
+            | Expr::TimeBucket { .. } => false,
             Expr::Binary { left, op, right } => match op {
                 BinaryOp::Add | BinaryOp::Subtract | BinaryOp::Multiply => false,
                 BinaryOp::Eq
@@ -159,6 +198,14 @@ impl Expr {
                 expr: boxed(expr)?,
                 to,
             },
+            Expr::AddInterval { expr, interval } => Expr::AddInterval {
+                expr: boxed(expr)?,
+                interval,
+            },
+            Expr::TimeBucket { interval, expr } => Expr::TimeBucket {
+                interval,
+                expr: boxed(expr)?,
+            },
         })
     }
 
@@ -180,7 +227,24 @@ impl Expr {
                     f(item);
                 }
             }
+            Expr::AddInterval { expr, .. } | Expr::TimeBucket { expr, .. } => {
+                f(expr);
+            }
         }
+    }
+
+    pub fn any_child(&self, mut f: impl FnMut(&Expr) -> bool) -> bool {
+        let mut found = false;
+        self.for_each_child(|child| {
+            if !found && f(child) {
+                found = true;
+            }
+        });
+        found
+    }
+
+    pub fn all_children(&self, mut f: impl FnMut(&Expr) -> bool) -> bool {
+        !self.any_child(|child| !f(child))
     }
 
     pub fn collect_columns(&self, out: &mut BTreeSet<usize>) {
@@ -239,6 +303,8 @@ impl fmt::Display for Expr {
                 }
                 write!(f, ")")
             }
+            Expr::AddInterval { expr, interval } => write!(f, "{expr} + {interval}"),
+            Expr::TimeBucket { interval, expr } => write!(f, "TIME_BUCKET({interval}, {expr})"),
         }
     }
 }

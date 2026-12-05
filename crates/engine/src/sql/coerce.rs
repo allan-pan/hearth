@@ -11,6 +11,27 @@ pub(super) fn coerce_pair(left: Expr, right: Expr, input: &Schema) -> EngineResu
     Ok((left, right))
 }
 
+pub(super) fn coerce_to(
+    expr: Expr,
+    target: &DataType,
+    input: &Schema,
+    context: &str,
+) -> EngineResult<Expr> {
+    let from = expr.data_type(input);
+    if from == *target {
+        return Ok(expr);
+    }
+    if let Some(casted) = literal_as(&expr, target) {
+        return Ok(casted);
+    }
+    if common_type(&from, target).as_ref() == Some(target) {
+        return Ok(convert(expr, &from, target));
+    }
+    Err(EngineError::Bind(format!(
+        "{context} needs {target}, got {expr} of type {from}"
+    )))
+}
+
 pub(super) fn coerce_operands(exprs: Vec<Expr>, input: &Schema) -> EngineResult<Vec<Expr>> {
     let types: Vec<DataType> = exprs.iter().map(|expr| expr.data_type(input)).collect();
     for target in &types {

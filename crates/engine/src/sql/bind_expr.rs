@@ -1,10 +1,10 @@
 use arrow::datatypes::{DataType, Schema};
-use sqlparser::ast::{self, Ident};
+use sqlparser::ast::{self, Ident, TimezoneInfo};
 
-use super::aggregate::{bind_aggregate, is_aggregate};
+use super::aggregate::{aggregate_func, bind_aggregate};
 use super::coerce::{coerce_arithmetic, coerce_operands, coerce_pair};
-use super::dates::fold_interval;
-use super::{normalize, not_supported};
+use super::dates::{bind_interval, bind_time_bucket};
+use super::{normalize, not_supported, reject_present};
 use crate::error::{EngineError, EngineResult};
 use crate::expr::{BinaryOp, Expr, ScalarValue};
 
@@ -68,14 +68,76 @@ pub(super) fn bind_expr(expr: ast::Expr, input: &Schema) -> EngineResult<Expr> {
                     .ok_or_else(|| EngineError::Bind(format!("invalid date literal '{text}'")))?;
                 Ok(Expr::Literal(value))
             }
+            (
+                ast::DataType::Timestamp(None, TimezoneInfo::None),
+                ast::Value::SingleQuotedString(text),
+            ) => {
+                let value = ScalarValue::parse_timestamp(&text).ok_or_else(|| {
+                    EngineError::Bind(format!("invalid timestamp literal '{text}'"))
+                })?;
+                Ok(Expr::Literal(value))
+            }
             (other, _) => Err(not_supported(&format!("the typed string literal {other}"))),
         },
-        ast::Expr::Function(function) if is_aggregate(&function) => {
-            let aggregate = bind_aggregate(function, input)?;
-            Ok(Expr::Aggregate(Box::new(aggregate)))
-        }
+        ast::Expr::Function(function) => bind_function(function, input),
         other => Err(not_supported(&format!("the expression {other}"))),
     }
+}
+
+fn bind_function(function: ast::Function, input: &Schema) -> EngineResult<Expr> {
+    let (name, args) = unpack_function(function)?;
+    if let Some(func) = aggregate_func(&name) {
+        return Ok(Expr::Aggregate(Box::new(bind_aggregate(
+            func, &name, args, input,
+        )?)));
+    }
+    if name == "time_bucket" {
+        return bind_time_bucket(args, input);
+    }
+    Err(not_supported(&format!("the function {name}")))
+}
+
+fn unpack_function(function: ast::Function) -> EngineResult<(String, Vec<ast::FunctionArg>)> {
+    let ast::Function {
+        name,
+        uses_odbc_syntax: _,
+        parameters,
+        args,
+        within_group,
+        filter,
+        null_treatment,
+        over,
+    } = function;
+    let [ast::ObjectNamePart::Identifier(ident)] = name.0.as_slice() else {
+        return Err(not_supported(&format!("the function {name}")));
+    };
+    let name = normalize(ident);
+    let unsupported = [
+        ("window functions (OVER)", over.is_some()),
+        ("FILTER", filter.is_some()),
+        ("WITHIN GROUP", !within_group.is_empty()),
+        ("IGNORE/RESPECT NULLS", null_treatment.is_some()),
+        (
+            "function parameters",
+            !matches!(parameters, ast::FunctionArguments::None),
+        ),
+    ];
+    reject_present(&unsupported)?;
+
+    let ast::FunctionArguments::List(ast::FunctionArgumentList {
+        duplicate_treatment,
+        args,
+        clauses,
+    }) = args
+    else {
+        return Err(EngineError::Bind(format!("{name} needs an argument")));
+    };
+    let unsupported = [
+        ("DISTINCT in function calls", duplicate_treatment.is_some()),
+        ("clauses in function calls", !clauses.is_empty()),
+    ];
+    reject_present(&unsupported)?;
+    Ok((name, args))
 }
 
 fn bind_column(ident: &Ident, input: &Schema) -> EngineResult<Expr> {
@@ -133,11 +195,11 @@ fn bind_binary(
 ) -> EngineResult<Expr> {
     use ast::BinaryOperator::{Minus, Plus};
     let (left, op, right) = match (left, op, right) {
-        (date, op @ (Plus | Minus), ast::Expr::Interval(interval)) => {
-            return fold_interval(date, op == Minus, interval, input);
+        (target, op @ (Plus | Minus), ast::Expr::Interval(interval)) => {
+            return bind_interval(target, op == Minus, interval, input);
         }
-        (ast::Expr::Interval(interval), Plus, date) => {
-            return fold_interval(date, false, interval, input);
+        (ast::Expr::Interval(interval), Plus, target) => {
+            return bind_interval(target, false, interval, input);
         }
         (ast::Expr::Interval(_), Minus, _) => {
             return Err(EngineError::Bind(

@@ -51,6 +51,13 @@ fn bind_sql(sql: &str) -> EngineResult<LogicalPlan> {
             Field::new("price", DataType::Decimal128(15, 2), false),
         ]),
     );
+    catalog.register(
+        "ticks",
+        table(vec![
+            Field::new("symbol", DataType::Utf8View, false),
+            Field::new("ts", crate::types::TIMESTAMP_NANOS, true),
+        ]),
+    );
     let statements = Parser::parse_sql(&GenericDialect {}, sql).unwrap();
     bind(statements, &catalog)
 }

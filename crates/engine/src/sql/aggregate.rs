@@ -2,15 +2,11 @@ use arrow::datatypes::Schema;
 use sqlparser::ast;
 
 use super::bind_expr::bind_expr;
-use super::{Projection, normalize, not_supported, reject_present};
+use super::{Projection, not_supported};
 use crate::error::{EngineError, EngineResult};
 use crate::expr::{AggExpr, AggFunc, Expr};
 use crate::logical::{LogicalPlan, aggregate_key_name};
 use crate::types::aggregate_type;
-
-pub(super) fn is_aggregate(function: &ast::Function) -> bool {
-    aggregate_func(&function.name).is_some()
-}
 
 pub(super) fn reject_aggregates(expr: &Expr, clause: &str) -> EngineResult<()> {
     if expr.contains_aggregate() {
@@ -90,11 +86,8 @@ impl Grouping<'_> {
     }
 }
 
-fn aggregate_func(name: &ast::ObjectName) -> Option<AggFunc> {
-    let [ast::ObjectNamePart::Identifier(ident)] = name.0.as_slice() else {
-        return None;
-    };
-    match normalize(ident).as_str() {
+pub(super) fn aggregate_func(name: &str) -> Option<AggFunc> {
+    match name {
         "count" => Some(AggFunc::Count),
         "sum" => Some(AggFunc::Sum),
         "min" => Some(AggFunc::Min),
@@ -104,49 +97,12 @@ fn aggregate_func(name: &ast::ObjectName) -> Option<AggFunc> {
     }
 }
 
-pub(super) fn bind_aggregate(function: ast::Function, input: &Schema) -> EngineResult<AggExpr> {
-    let ast::Function {
-        name,
-        uses_odbc_syntax: _,
-        parameters,
-        args,
-        within_group,
-        filter,
-        null_treatment,
-        over,
-    } = function;
-    let func =
-        aggregate_func(&name).ok_or_else(|| not_supported(&format!("the function {name}")))?;
-
-    let unsupported = [
-        ("window functions (OVER)", over.is_some()),
-        ("FILTER", filter.is_some()),
-        ("WITHIN GROUP", !within_group.is_empty()),
-        ("IGNORE/RESPECT NULLS", null_treatment.is_some()),
-        (
-            "function parameters",
-            !matches!(parameters, ast::FunctionArguments::None),
-        ),
-    ];
-    reject_present(&unsupported)?;
-
-    let ast::FunctionArguments::List(ast::FunctionArgumentList {
-        duplicate_treatment,
-        args,
-        clauses,
-    }) = args
-    else {
-        return Err(EngineError::Bind(format!("{name} needs an argument")));
-    };
-    let unsupported = [
-        (
-            "DISTINCT in aggregate functions",
-            duplicate_treatment.is_some(),
-        ),
-        ("clauses in aggregate functions", !clauses.is_empty()),
-    ];
-    reject_present(&unsupported)?;
-
+pub(super) fn bind_aggregate(
+    func: AggFunc,
+    name: &str,
+    args: Vec<ast::FunctionArg>,
+    input: &Schema,
+) -> EngineResult<AggExpr> {
     let Ok([arg]) = <[ast::FunctionArg; 1]>::try_from(args) else {
         return Err(EngineError::Bind(format!(
             "{name} takes exactly one argument"

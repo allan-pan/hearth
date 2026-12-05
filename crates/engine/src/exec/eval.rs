@@ -183,6 +183,11 @@ pub fn evaluate(expr: &Expr, batch: &RecordBatch) -> EngineResult<ColumnarValue>
                 "unexpected aggregate expression {agg} during scalar evaluation"
             )));
         }
+        Expr::AddInterval { .. } | Expr::TimeBucket { .. } => {
+            return Err(EngineError::Execution(format!(
+                "evaluation of {expr} is not implemented yet"
+            )));
+        }
     };
     debug_assert_eq!(value.data_type(), &expr.data_type(batch.schema_ref()));
     Ok(value)
@@ -197,17 +202,7 @@ pub fn evaluate_constant(expr: &Expr) -> Option<ScalarValue> {
 }
 
 fn contains_column(expr: &Expr) -> bool {
-    match expr {
-        Expr::Column { .. } => true,
-        Expr::Literal(_) | Expr::Aggregate(_) => false,
-        Expr::Binary { left, right, .. } => contains_column(left) || contains_column(right),
-        Expr::Not(inner) | Expr::IsNull { expr: inner, .. } | Expr::Cast { expr: inner, .. } => {
-            contains_column(inner)
-        }
-        Expr::InList { expr, list, .. } => {
-            contains_column(expr) || list.iter().any(contains_column)
-        }
-    }
+    matches!(expr, Expr::Column { .. }) || expr.any_child(contains_column)
 }
 
 fn eval_binary(

@@ -177,15 +177,10 @@ fn simplify(expr: Expr, schema: &Schema, preserve_nullability: bool) -> Expr {
 }
 
 fn can_fold_now(expr: &Expr) -> bool {
-    let is_lit = |e: &Expr| matches!(e, Expr::Literal(_));
-    match expr {
-        Expr::Column { .. } | Expr::Literal(_) | Expr::Aggregate(_) => false,
-        Expr::Binary { left, right, .. } => is_lit(left) && is_lit(right),
-        Expr::Not(inner) | Expr::IsNull { expr: inner, .. } | Expr::Cast { expr: inner, .. } => {
-            is_lit(inner)
-        }
-        Expr::InList { expr, list, .. } => is_lit(expr) && list.iter().all(is_lit),
-    }
+    !matches!(
+        expr,
+        Expr::Column { .. } | Expr::Literal(_) | Expr::Aggregate(_)
+    ) && expr.all_children(|child| matches!(child, Expr::Literal(_)))
 }
 
 #[cfg(test)]
