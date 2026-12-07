@@ -109,22 +109,11 @@ mod tests {
         files: Vec<Vec<ArrayRef>>,
     ) -> (Snapshot, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
-        let table_files = files
-            .into_iter()
-            .enumerate()
-            .map(|(i, cols)| {
-                let batch = RecordBatch::try_new(schema.clone(), cols).unwrap();
-                write_tablefile(runtime, dir.path(), i as u64 + 1, batch).unwrap()
-            })
-            .collect();
-        (
-            Snapshot {
-                version: 0,
-                schema,
-                files: table_files,
-            },
-            dir,
-        )
+        let table_files = files.into_iter().enumerate().map(|(i, cols)| {
+            let batch = RecordBatch::try_new(schema.clone(), cols).unwrap();
+            write_tablefile(runtime, dir.path(), i as u64 + 1, batch).unwrap()
+        });
+        (Snapshot::from_files(0, schema.clone(), table_files), dir)
     }
 
     #[test]
@@ -223,7 +212,9 @@ mod tests {
             schema,
             vec![vec![Arc::new(Int64Array::from(vec![1]))]],
         );
-        snapshot.files[0].path = snapshot.files[0].path.with_file_name("missing.vortex");
+        let mut file = snapshot.files[0].clone();
+        file.path = file.path.with_file_name("missing.vortex");
+        snapshot.files = Arc::from([file]);
 
         let source = ScanSource::all_columns("people", runtime, snapshot);
         let global = source.init_global(&[]).unwrap();

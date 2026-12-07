@@ -50,7 +50,7 @@ pub(crate) fn plan(
     let mut files_skipped = 0;
     let mut certain_rows: u64 = 0;
 
-    'files: for file in &snapshot.files {
+    'files: for file in snapshot.files.iter() {
         if filter.as_ref().is_some_and(|f| !can_match(f, &file.stats)) {
             files_skipped += 1;
             continue;
@@ -155,11 +155,7 @@ mod tests {
     }
 
     fn snapshot(files: Vec<TableFile>) -> Snapshot {
-        Snapshot {
-            version: 0,
-            schema: sample_batch().schema(),
-            files,
-        }
+        Snapshot::from_files(0, sample_batch().schema(), files)
     }
 
     fn plan_with(files: Vec<TableFile>, predicate: &Predicate, limit: Option<usize>) -> ScanPlan {
@@ -380,11 +376,7 @@ mod tests {
             }],
             ..file(1, 3)
         };
-        let snap = Snapshot {
-            version: 0,
-            schema,
-            files: vec![file],
-        };
+        let snap = Snapshot::from_files(0, schema, vec![file]);
         let predicate = Predicate::compare("x", CmpOp::Gt, 5i64);
         let plan = plan(&snap, &Projection::new(["x"]), &predicate, None).unwrap();
         assert!(plan.files.is_empty());

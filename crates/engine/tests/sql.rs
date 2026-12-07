@@ -27,22 +27,11 @@ impl TestDb {
         let dir = tempfile::tempdir().unwrap();
         let runtime = Arc::new(StorageRuntime::new(1, batches.len().max(1)).unwrap());
         let schema = batches[0].schema();
-        let files = batches
-            .into_iter()
-            .enumerate()
-            .map(|(index, batch)| {
-                write_tablefile(&runtime, dir.path(), index as u64 + 1, batch).unwrap()
-            })
-            .collect();
+        let files = batches.into_iter().enumerate().map(|(index, batch)| {
+            write_tablefile(&runtime, dir.path(), index as u64 + 1, batch).unwrap()
+        });
         let mut catalog = MemoryCatalog::new();
-        catalog.register(
-            table,
-            Snapshot {
-                version: 0,
-                schema,
-                files,
-            },
-        );
+        catalog.register(table, Snapshot::from_files(0, schema, files));
         let catalog = Arc::new(catalog);
         Self {
             engine: Engine::new(runtime.clone(), catalog.clone()),
@@ -140,14 +129,7 @@ fn schema_engine(tables: &[(&str, Arc<Schema>)]) -> Engine {
     let runtime = Arc::new(StorageRuntime::new(1, 1).unwrap());
     let mut catalog = MemoryCatalog::new();
     for (name, schema) in tables {
-        catalog.register(
-            name,
-            Snapshot {
-                version: 0,
-                schema: schema.clone(),
-                files: Vec::new(),
-            },
-        );
+        catalog.register(name, Snapshot::empty(schema.clone()));
     }
     Engine::new(runtime, Arc::new(catalog))
 }

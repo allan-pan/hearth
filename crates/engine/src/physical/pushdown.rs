@@ -206,14 +206,10 @@ mod tests {
         let mut catalog = MemoryCatalog::new();
         catalog.register(
             "people",
-            Snapshot {
-                version: 0,
-                files: Vec::new(),
-                schema: Arc::new(Schema::new(vec![
-                    Field::new("id", DataType::Int64, false),
-                    Field::new("name", DataType::Utf8View, true),
-                ])),
-            },
+            Snapshot::empty(Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("name", DataType::Utf8View, true),
+            ]))),
         );
         let statements = Parser::parse_sql(&GenericDialect {}, query).unwrap();
         let logical = sql::bind(statements, &catalog).unwrap();
@@ -224,14 +220,10 @@ mod tests {
     #[test]
     fn predicate_pushdown_after_projection_pruning_uses_projected_schema() {
         let runtime = Arc::new(StorageRuntime::new(1, 1).unwrap());
-        let snapshot = Snapshot {
-            version: 0,
-            files: Vec::new(),
-            schema: Arc::new(Schema::new(vec![
-                Field::new("id", DataType::Int64, false),
-                Field::new("name", DataType::Utf8View, true),
-            ])),
-        };
+        let snapshot = Snapshot::empty(Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8View, true),
+        ])));
         let scan = LogicalPlan::Scan {
             table: "people".into(),
             snapshot,
@@ -301,14 +293,10 @@ mod tests {
         let mut cat = MemoryCatalog::new();
         cat.register(
             "metrics",
-            Snapshot {
-                version: 0,
-                files: Vec::new(),
-                schema: Arc::new(Schema::new(vec![
-                    Field::new("flag", DataType::Boolean, false),
-                    Field::new("score", DataType::Float64, false),
-                ])),
-            },
+            Snapshot::empty(Arc::new(Schema::new(vec![
+                Field::new("flag", DataType::Boolean, false),
+                Field::new("score", DataType::Float64, false),
+            ]))),
         );
         let statements = Parser::parse_sql(
             &GenericDialect {},
@@ -329,15 +317,11 @@ mod tests {
         let mut cat = MemoryCatalog::new();
         cat.register(
             "ticks",
-            Snapshot {
-                version: 0,
-                files: Vec::new(),
-                schema: Arc::new(Schema::new(vec![Field::new(
-                    "ts",
-                    crate::types::TIMESTAMP_NANOS,
-                    false,
-                )])),
-            },
+            Snapshot::empty(Arc::new(Schema::new(vec![Field::new(
+                "ts",
+                crate::types::TIMESTAMP_NANOS,
+                false,
+            )]))),
         );
         let statements = Parser::parse_sql(
             &GenericDialect {},

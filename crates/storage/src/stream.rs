@@ -452,11 +452,7 @@ mod tests {
 
     #[test]
     fn empty_snapshot_yields_nothing() {
-        let snap = Snapshot {
-            version: 0,
-            schema: id_schema(),
-            files: vec![],
-        };
+        let snap = Snapshot::empty(id_schema());
         let rt = runtime(1);
         let mut stream = scan(&rt, &snap, &ids(), &Predicate::True, None).unwrap();
         assert!(stream.next().is_none());
@@ -465,11 +461,7 @@ mod tests {
 
     #[test]
     fn unknown_projection_column_is_plan_error() {
-        let snap = Snapshot {
-            version: 0,
-            schema: id_schema(),
-            files: vec![],
-        };
+        let snap = Snapshot::empty(id_schema());
         let rt = runtime(1);
         let result = scan(
             &rt,
@@ -484,8 +476,9 @@ mod tests {
     #[test]
     fn read_error_is_reported_then_stream_ends() {
         let mut table = single_id_table(0..10);
-        let file = &mut table.snapshot.files[0];
+        let mut file = table.snapshot.files[0].clone();
         file.path = file.path.with_file_name("does-not-exist.vortex");
+        table.snapshot.files = Arc::from([file]);
         let rt = runtime(1);
         let mut stream = scan(&rt, &table.snapshot, &ids(), &Predicate::True, None).unwrap();
         assert!(matches!(stream.next(), Some(Err(StorageError::Vortex(_)))));

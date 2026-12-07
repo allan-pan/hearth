@@ -100,14 +100,10 @@ mod tests {
         let mut catalog = MemoryCatalog::new();
         catalog.register(
             "people",
-            Snapshot {
-                version: 0,
-                files: Vec::new(),
-                schema: Arc::new(Schema::new(vec![
-                    Field::new("id", DataType::Int64, false),
-                    Field::new("name", DataType::Utf8View, true),
-                ])),
-            },
+            Snapshot::empty(Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("name", DataType::Utf8View, true),
+            ]))),
         );
         let engine = Engine::new(runtime, Arc::new(catalog)).without_optimizer();
         let out = engine
@@ -150,11 +146,11 @@ mod tests {
         let mut catalog = MemoryCatalog::new();
         catalog.register(
             "people",
-            Snapshot {
-                version: 0,
-                files: Vec::new(),
-                schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
-            },
+            Snapshot::empty(Arc::new(Schema::new(vec![Field::new(
+                "id",
+                DataType::Int64,
+                false,
+            )]))),
         );
         let catalog = Arc::new(catalog);
 

@@ -110,11 +110,7 @@ pub(super) mod test_util {
     pub(crate) fn scan(table: &str, fields: Vec<Field>) -> LogicalPlan {
         LogicalPlan::Scan {
             table: table.into(),
-            snapshot: Snapshot {
-                version: 0,
-                files: Vec::new(),
-                schema: Arc::new(Schema::new(fields)),
-            },
+            snapshot: Snapshot::empty(Arc::new(Schema::new(fields))),
             projection: None,
         }
     }

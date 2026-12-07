@@ -18,11 +18,7 @@ mod predicates;
 mod select;
 
 fn table(fields: Vec<Field>) -> Snapshot {
-    Snapshot {
-        version: 0,
-        files: Vec::new(),
-        schema: Arc::new(Schema::new(fields)),
-    }
+    Snapshot::empty(Arc::new(Schema::new(fields)))
 }
 
 /// Tables: `people(id, name)`, `items(id, qty Int32, price Decimal128(15, 2))` and

@@ -1,13 +1,15 @@
 //! What a table is made of: immutable files, and snapshots that list them.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use arrow::datatypes::Schema;
+use arrow::datatypes::SchemaRef;
+use arrow::record_batch::RecordBatch;
 
+use crate::error::{StorageError, StorageResult};
 use crate::value::Literal;
 
-/// Per-file column stats. `None` min/max means unknown and never prunes the file.
 #[derive(Debug, Clone)]
 pub struct ColumnStats {
     pub name: String,
@@ -25,11 +27,146 @@ pub struct TableFile {
     pub stats: Vec<ColumnStats>,
 }
 
-/// Immutable table view at one version; concurrent writes don't affect scans reading it.
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     pub version: u64,
-    pub files: Vec<TableFile>,
-    /// Shared by all files; empty `files` is valid.
-    pub schema: Arc<Schema>,
+    pub files: Arc<[TableFile]>,
+    pub schema: SchemaRef,
+    pub sort_key: Arc<[String]>,
+    pub live_batches: Arc<[RecordBatch]>,
+}
+
+impl Snapshot {
+    pub fn empty(schema: SchemaRef) -> Self {
+        Snapshot {
+            version: 0,
+            files: Arc::new([]),
+            schema,
+            sort_key: Arc::new([]),
+            live_batches: Arc::new([]),
+        }
+    }
+
+    pub fn from_files(
+        version: u64,
+        schema: SchemaRef,
+        files: impl IntoIterator<Item = TableFile>,
+    ) -> Self {
+        Snapshot {
+            version,
+            files: files.into_iter().collect(),
+            schema,
+            sort_key: Arc::new([]),
+            live_batches: Arc::new([]),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableSpec {
+    schema: SchemaRef,
+    sort_key: Arc<[String]>,
+}
+
+impl TableSpec {
+    pub fn new<S: Into<String>>(
+        schema: SchemaRef,
+        sort_key: impl IntoIterator<Item = S>,
+    ) -> StorageResult<Self> {
+        let sort_key: Vec<String> = sort_key.into_iter().map(Into::into).collect();
+        let mut seen = HashSet::with_capacity(sort_key.len());
+        for key in &sort_key {
+            if schema.field_with_name(key).is_err() {
+                return Err(StorageError::Plan(format!(
+                    "sort key column '{key}' not found in schema"
+                )));
+            }
+            if !seen.insert(key.as_str()) {
+                return Err(StorageError::Plan(format!(
+                    "duplicate sort key column '{key}'"
+                )));
+            }
+        }
+        Ok(Self {
+            schema,
+            sort_key: Arc::from(sort_key),
+        })
+    }
+
+    pub fn unsorted(schema: SchemaRef) -> Self {
+        Self {
+            schema,
+            sort_key: Arc::new([]),
+        }
+    }
+
+    pub fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    pub fn sort_key(&self) -> &[String] {
+        &self.sort_key
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::datatypes::{DataType, Field, Schema};
+
+    fn sample_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("symbol", DataType::Utf8View, false),
+            Field::new("ts", DataType::Int64, false),
+            Field::new("price", DataType::Int64, false),
+        ]))
+    }
+
+    #[test]
+    fn table_spec_accepts_empty_and_valid_sort_keys() {
+        let empty = TableSpec::unsorted(sample_schema());
+        assert_eq!(empty.schema(), &sample_schema());
+        assert!(empty.sort_key().is_empty());
+
+        let valid = TableSpec::new(sample_schema(), ["symbol", "ts"]).unwrap();
+        assert_eq!(valid.sort_key(), &["symbol", "ts"]);
+    }
+
+    #[test]
+    fn table_spec_rejects_missing_sort_key_column() {
+        let res = TableSpec::new(sample_schema(), ["symbol", "missing"]);
+        assert!(matches!(res, Err(StorageError::Plan(_))));
+    }
+
+    #[test]
+    fn table_spec_rejects_duplicate_sort_key_column() {
+        let res = TableSpec::new(sample_schema(), ["symbol", "ts", "symbol"]);
+        assert!(matches!(res, Err(StorageError::Plan(_))));
+    }
+
+    #[test]
+    fn snapshot_constructors_populate_expected_defaults() {
+        let schema = sample_schema();
+        let empty = Snapshot::empty(schema.clone());
+        assert_eq!(empty.version, 0);
+        assert_eq!(empty.schema, schema);
+        assert!(empty.files.is_empty());
+        assert!(empty.sort_key.is_empty());
+        assert!(empty.live_batches.is_empty());
+
+        let file = TableFile {
+            id: 1,
+            path: PathBuf::from("1.vortex"),
+            row_count: 10,
+            size_bytes: 128,
+            stats: vec![],
+        };
+        let snap = Snapshot::from_files(4, schema.clone(), vec![file]);
+        assert_eq!(snap.version, 4);
+        assert_eq!(snap.schema, schema);
+        assert_eq!(snap.files.len(), 1);
+        assert_eq!(snap.files[0].id, 1);
+        assert!(snap.sort_key.is_empty());
+        assert!(snap.live_batches.is_empty());
+    }
 }

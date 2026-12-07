@@ -308,11 +308,7 @@ mod tests {
         ]));
         LogicalPlan::Scan {
             table: "people".into(),
-            snapshot: Snapshot {
-                version: 0,
-                files: Vec::new(),
-                schema,
-            },
+            snapshot: Snapshot::empty(schema),
             projection: None,
         }
     }

@@ -41,11 +41,7 @@ mod tests {
     #[test]
     fn registered_table_found() {
         let mut catalog = MemoryCatalog::new();
-        let snapshot = Snapshot {
-            version: 7,
-            files: Vec::new(),
-            schema: Arc::new(Schema::empty()),
-        };
+        let snapshot = Snapshot::from_files(7, Arc::new(Schema::empty()), vec![]);
 
         catalog.register("test_table", snapshot);
 

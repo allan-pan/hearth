@@ -337,11 +337,7 @@ fn run_scan_pipeline_filters_projects_and_collects() {
     let batch = int_batch(&[1, 2, 3, 4, 5]);
     let schema = batch.schema();
     let file = write_tablefile(&runtime, dir.path(), 1, batch).unwrap();
-    let snapshot = Snapshot {
-        version: 0,
-        schema,
-        files: vec![file],
-    };
+    let snapshot = Snapshot::from_files(0, schema, vec![file]);
 
     let projected_schema = Arc::new(Schema::new(vec![Field::new(
         "doubled",

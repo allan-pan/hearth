@@ -29,20 +29,12 @@ pub(crate) struct TestTable {
 pub(crate) fn write_table(schema: SchemaRef, files: Vec<Vec<ArrayRef>>) -> TestTable {
     let dir = tempfile::tempdir().unwrap();
     let rt = StorageRuntime::new(1, 1).unwrap();
-    let files = files
-        .into_iter()
-        .enumerate()
-        .map(|(i, columns)| {
-            let batch = RecordBatch::try_new(schema.clone(), columns).unwrap();
-            write_tablefile(&rt, dir.path(), i as u64 + 1, batch).unwrap()
-        })
-        .collect();
+    let files = files.into_iter().enumerate().map(|(i, columns)| {
+        let batch = RecordBatch::try_new(schema.clone(), columns).unwrap();
+        write_tablefile(&rt, dir.path(), i as u64 + 1, batch).unwrap()
+    });
     TestTable {
-        snapshot: Snapshot {
-            version: 0,
-            schema,
-            files,
-        },
+        snapshot: Snapshot::from_files(0, schema.clone(), files),
         _dir: dir,
     }
 }

@@ -224,14 +224,7 @@ mod tests {
             Field::new("id", DataType::Int64, false),
             Field::new("name", DataType::Utf8View, true),
         ]));
-        catalog.register(
-            "people",
-            Snapshot {
-                version: 0,
-                files: Vec::new(),
-                schema,
-            },
-        );
+        catalog.register("people", Snapshot::empty(schema));
         catalog
     }
 
@@ -420,14 +413,10 @@ mod tests {
     #[test]
     fn projected_scan_narrows_scan_source_and_physical_schema() {
         let runtime = Arc::new(StorageRuntime::new(1, 1).unwrap());
-        let snapshot = Snapshot {
-            version: 0,
-            files: Vec::new(),
-            schema: Arc::new(Schema::new(vec![
-                Field::new("id", DataType::Int64, false),
-                Field::new("name", DataType::Utf8View, true),
-            ])),
-        };
+        let snapshot = Snapshot::empty(Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8View, true),
+        ])));
         let logical = LogicalPlan::Scan {
             table: "people".into(),
             snapshot,
