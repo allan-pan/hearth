@@ -15,6 +15,8 @@ pub mod table;
 pub mod value;
 pub mod write;
 
+#[allow(dead_code)]
+pub(crate) mod manifest;
 mod pushdown;
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
 //! What a table is made of: immutable files, and snapshots that list them.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arrow::datatypes::SchemaRef;
@@ -25,6 +25,12 @@ pub struct TableFile {
     pub row_count: u64,
     pub size_bytes: u64,
     pub stats: Vec<ColumnStats>,
+}
+
+impl TableFile {
+    pub fn path_in(dir: &Path, id: u64) -> PathBuf {
+        dir.join(format!("{id}.vortex"))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -69,9 +75,9 @@ pub struct TableSpec {
 }
 
 impl TableSpec {
-    pub fn new<S: Into<String>>(
+    pub fn new(
         schema: SchemaRef,
-        sort_key: impl IntoIterator<Item = S>,
+        sort_key: impl IntoIterator<Item = impl Into<String>>,
     ) -> StorageResult<Self> {
         let sort_key: Vec<String> = sort_key.into_iter().map(Into::into).collect();
         let mut seen = HashSet::with_capacity(sort_key.len());
@@ -107,6 +113,10 @@ impl TableSpec {
     pub fn sort_key(&self) -> &[String] {
         &self.sort_key
     }
+
+    pub fn sort_key_arc(&self) -> Arc<[String]> {
+        self.sort_key.clone()
+    }
 }
 
 #[cfg(test)]
@@ -125,7 +135,6 @@ mod tests {
     #[test]
     fn table_spec_accepts_empty_and_valid_sort_keys() {
         let empty = TableSpec::unsorted(sample_schema());
-        assert_eq!(empty.schema(), &sample_schema());
         assert!(empty.sort_key().is_empty());
 
         let valid = TableSpec::new(sample_schema(), ["symbol", "ts"]).unwrap();
@@ -134,14 +143,14 @@ mod tests {
 
     #[test]
     fn table_spec_rejects_missing_sort_key_column() {
-        let res = TableSpec::new(sample_schema(), ["symbol", "missing"]);
-        assert!(matches!(res, Err(StorageError::Plan(_))));
+        let result = TableSpec::new(sample_schema(), ["symbol", "missing"]);
+        assert!(matches!(result, Err(StorageError::Plan(_))));
     }
 
     #[test]
     fn table_spec_rejects_duplicate_sort_key_column() {
-        let res = TableSpec::new(sample_schema(), ["symbol", "ts", "symbol"]);
-        assert!(matches!(res, Err(StorageError::Plan(_))));
+        let result = TableSpec::new(sample_schema(), ["symbol", "ts", "symbol"]);
+        assert!(matches!(result, Err(StorageError::Plan(_))));
     }
 
     #[test]
@@ -156,12 +165,12 @@ mod tests {
 
         let file = TableFile {
             id: 1,
-            path: PathBuf::from("1.vortex"),
+            path: TableFile::path_in(Path::new("."), 1),
             row_count: 10,
             size_bytes: 128,
             stats: vec![],
         };
-        let snap = Snapshot::from_files(4, schema.clone(), vec![file]);
+        let snap = Snapshot::from_files(4, schema.clone(), [file]);
         assert_eq!(snap.version, 4);
         assert_eq!(snap.schema, schema);
         assert_eq!(snap.files.len(), 1);

@@ -26,7 +26,7 @@ pub fn write_tablefile(
     id: u64,
     batch: RecordBatch,
 ) -> StorageResult<TableFile> {
-    let path = dir.join(format!("{id}.vortex"));
+    let path = TableFile::path_in(dir, id);
     let stats = compute_stats(&batch);
     let row_count = batch.num_rows() as u64;
 

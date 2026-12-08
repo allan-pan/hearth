@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 arrow = "59"
+crc32c = "0.6"
 futures = "0.3"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "fs", "sync"] }
 vortex = { version = "0.93.0", features = ["files", "tokio"] }
