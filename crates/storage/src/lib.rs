@@ -18,6 +18,8 @@ pub mod write;
 #[allow(dead_code)]
 pub(crate) mod manifest;
 mod pushdown;
+#[allow(dead_code)]
+pub(crate) mod wal;
 
 #[cfg(test)]
 mod scan_tests;
