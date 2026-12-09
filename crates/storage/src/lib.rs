@@ -17,6 +17,7 @@ pub mod write;
 
 #[allow(dead_code)]
 pub(crate) mod manifest;
+mod mem_filter;
 mod pushdown;
 #[allow(dead_code)]
 pub(crate) mod wal;

@@ -32,10 +32,15 @@ impl Projection {
                 .all(|(col, field)| col == field.name())
     }
 
-    pub(crate) fn validate(&self, schema: &Schema) -> StorageResult<()> {
+    pub(crate) fn resolve_indices(&self, schema: &Schema) -> StorageResult<Vec<usize>> {
         self.columns
             .iter()
-            .try_for_each(|name| field(schema, name).map(|_| ()))
+            .map(|name| {
+                schema
+                    .index_of(name)
+                    .map_err(|_| StorageError::Plan(format!("unknown column {name}")))
+            })
+            .collect()
     }
 }
 
@@ -209,12 +214,21 @@ mod tests {
 
     #[test]
     fn known_projection_column_is_valid() {
-        assert!(Projection::new(["name"]).validate(&schema()).is_ok());
+        assert_eq!(
+            Projection::new(["name"])
+                .resolve_indices(&schema())
+                .unwrap(),
+            vec![1]
+        );
     }
 
     #[test]
     fn unknown_projection_column_is_error() {
-        assert!(Projection::new(["missing"]).validate(&schema()).is_err());
+        assert!(
+            Projection::new(["missing"])
+                .resolve_indices(&schema())
+                .is_err()
+        );
     }
 
     #[test]

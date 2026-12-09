@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use arrow::array::{Array, StructArray};
-use arrow::datatypes::{Schema, SchemaRef};
+use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use futures::StreamExt;
 use tokio::sync::{OnceCell, mpsc};
@@ -29,6 +29,7 @@ use vortex::file::{OpenOptionsSessionExt, VortexFile};
 use vortex::session::VortexSession;
 
 use crate::error::{StorageError, StorageResult};
+use crate::mem_filter::filter_and_project;
 use crate::plan::{PruningReport, plan};
 use crate::pushdown::{predicate_expr, projection_expr};
 use crate::runtime::StorageRuntime;
@@ -117,7 +118,9 @@ struct Shared {
     cpu: tokio::runtime::Handle,
     schema: SchemaRef,
     projection: Expression,
+    projection_indices: Vec<usize>,
     filter: Option<Expression>,
+    mem_filter: Option<Predicate>,
     tx: mpsc::Sender<StorageResult<RecordBatch>>,
     cancelled: Arc<AtomicBool>,
     #[cfg(test)]
@@ -142,6 +145,22 @@ impl Shared {
             self.cancelled.store(true, Ordering::SeqCst);
         }
         granted
+    }
+
+    async fn emit(&self, batch: RecordBatch) -> bool {
+        if batch.num_rows() == 0 {
+            return true;
+        }
+        let granted = self.reserve(batch.num_rows());
+        if granted == 0 {
+            return false;
+        }
+        let batch = if granted < batch.num_rows() {
+            batch.slice(0, granted)
+        } else {
+            batch
+        };
+        self.tx.send(Ok(batch)).await.is_ok()
     }
 
     async fn fail(&self, e: StorageError) {
@@ -187,19 +206,7 @@ pub fn scan(
     limit: Option<usize>,
 ) -> StorageResult<BatchStream> {
     let scan_plan = plan(snapshot, projection, predicate, limit)?;
-    let projected_schema = Arc::new(Schema::new(
-        projection
-            .columns
-            .iter()
-            .map(|name| {
-                snapshot
-                    .schema
-                    .field_with_name(name)
-                    .expect("validated by plan")
-                    .clone()
-            })
-            .collect::<Vec<_>>(),
-    ));
+    let projected_schema = Arc::new(snapshot.schema.project(&scan_plan.projection_indices)?);
 
     let splits: Vec<(Arc<FileSource>, Range<u64>)> = scan_plan
         .files
@@ -214,6 +221,7 @@ pub fn scan(
                 .map(move |rows| (source.clone(), rows))
         })
         .collect();
+    let mem_batches = scan_plan.mem_batches;
 
     let threads = runtime.cpu_threads();
     let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY_PER_THREAD * threads);
@@ -226,7 +234,9 @@ pub fn scan(
         cpu: runtime.cpu().clone(),
         schema: projected_schema,
         projection: projection_expr(&projection.columns),
+        projection_indices: scan_plan.projection_indices,
         filter: scan_plan.filter.as_ref().map(predicate_expr),
+        mem_filter: scan_plan.filter,
         tx,
         cancelled: cancelled.clone(),
         #[cfg(test)]
@@ -240,6 +250,16 @@ pub fn scan(
     let driver_abort = runtime
         .io()
         .spawn(async move {
+            futures::stream::iter(mem_batches)
+                .for_each_concurrent(threads, |batch| {
+                    let shared = shared.clone();
+                    async move {
+                        if let Err(e) = scan_mem_batch(&shared, batch).await {
+                            shared.fail(e).await;
+                        }
+                    }
+                })
+                .await;
             futures::stream::iter(splits)
                 .for_each_concurrent(threads, |(source, rows)| {
                     let shared = shared.clone();
@@ -303,22 +323,31 @@ async fn read_split(
             .await
             .map_err(|e| StorageError::Internal(format!("cpu task failed: {e}")))??;
 
-        if batch.num_rows() == 0 {
-            continue;
-        }
-        let granted = shared.reserve(batch.num_rows());
-        if granted == 0 {
-            return Ok(());
-        }
-        let batch = if granted < batch.num_rows() {
-            batch.slice(0, granted)
-        } else {
-            batch
-        };
-        if shared.tx.send(Ok(batch)).await.is_err() {
+        if !shared.emit(batch).await {
             return Ok(());
         }
     }
+}
+
+async fn scan_mem_batch(shared: &Arc<Shared>, batch: RecordBatch) -> StorageResult<()> {
+    if shared.stopped() {
+        return Ok(());
+    }
+    let task_shared = shared.clone();
+    let filtered = shared
+        .cpu
+        .spawn(async move {
+            filter_and_project(
+                &batch,
+                task_shared.mem_filter.as_ref(),
+                &task_shared.projection_indices,
+            )
+        })
+        .await
+        .map_err(|e| StorageError::Internal(format!("cpu task failed: {e}")))??;
+
+    shared.emit(filtered).await;
+    Ok(())
 }
 
 fn to_record_batch(
@@ -612,5 +641,55 @@ mod tests {
             "cancel stalled for {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn unified_scan_reads_mem_batches_and_vortex_files_together() {
+        let mut table = single_id_table(0..50);
+        let mem1 = RecordBatch::try_new(
+            id_schema(),
+            vec![Arc::new(Int64Array::from_iter_values(50..75)) as ArrayRef],
+        )
+        .unwrap();
+        let mem2 = RecordBatch::try_new(
+            id_schema(),
+            vec![Arc::new(Int64Array::from_iter_values(75..100)) as ArrayRef],
+        )
+        .unwrap();
+        table.snapshot.mem_batches = Arc::from([mem1, mem2]);
+
+        let rt = runtime(2);
+        let pred = Predicate::compare("id", CmpOp::Ge, 40i64);
+        let batches = collect(scan(&rt, &table.snapshot, &ids(), &pred, None).unwrap());
+        let mut values = int64_values(&batches);
+        values.sort();
+        assert_eq!(values, (40..100i64).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn unified_scan_enforces_exact_limit_and_limit_zero_across_mem_and_files() {
+        let mut table = single_id_table(0..100);
+        let mem = RecordBatch::try_new(
+            id_schema(),
+            vec![Arc::new(Int64Array::from_iter_values(100..120)) as ArrayRef],
+        )
+        .unwrap();
+        table.snapshot.mem_batches = Arc::from([mem]);
+        let rt = runtime(2);
+
+        // Limit smaller than mem_batches.
+        let batches =
+            collect(scan(&rt, &table.snapshot, &ids(), &Predicate::True, Some(5)).unwrap());
+        assert_eq!(int64_values(&batches).len(), 5);
+
+        // Limit spanning mem_batches into Vortex files.
+        let batches =
+            collect(scan(&rt, &table.snapshot, &ids(), &Predicate::True, Some(35)).unwrap());
+        assert_eq!(int64_values(&batches).len(), 35);
+
+        // Limit zero emits nothing from either tier.
+        let mut stream = scan(&rt, &table.snapshot, &ids(), &Predicate::True, Some(0)).unwrap();
+        assert!(stream.next().is_none());
+        assert_eq!(stream.chunks_read(), 0);
     }
 }

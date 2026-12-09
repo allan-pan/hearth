@@ -5,6 +5,8 @@ use std::cmp::Ordering;
 use std::ops::Range;
 use std::path::PathBuf;
 
+use arrow::record_batch::RecordBatch;
+
 use crate::error::StorageResult;
 use crate::scan::{CmpOp, Predicate, Projection};
 use crate::table::{ColumnStats, Snapshot};
@@ -28,6 +30,8 @@ pub(crate) struct FileScan {
 
 #[derive(Debug, Clone)]
 pub(crate) struct ScanPlan {
+    pub projection_indices: Vec<usize>,
+    pub mem_batches: Vec<RecordBatch>,
     pub files: Vec<FileScan>,
     pub pruning_report: PruningReport,
     pub filter: Option<Predicate>,
@@ -39,18 +43,35 @@ pub(crate) fn plan(
     predicate: &Predicate,
     limit: Option<usize>,
 ) -> StorageResult<ScanPlan> {
-    projection.validate(&snapshot.schema)?;
+    let projection_indices = projection.resolve_indices(&snapshot.schema)?;
     let filter = match predicate.coerce(&snapshot.schema)? {
         Predicate::True => None,
         p => Some(p),
     };
     let limit_covered = |certain_rows: u64| limit.is_some_and(|n| certain_rows >= n as u64);
 
+    let mut mem_batches = Vec::new();
     let mut files = Vec::new();
     let mut files_skipped = 0;
     let mut certain_rows: u64 = 0;
 
+    for batch in snapshot.mem_batches.iter() {
+        if limit_covered(certain_rows) {
+            break;
+        }
+        if batch.num_rows() == 0 {
+            continue;
+        }
+        if filter.is_none() {
+            certain_rows += batch.num_rows() as u64;
+        }
+        mem_batches.push(batch.clone());
+    }
+
     'files: for file in snapshot.files.iter() {
+        if limit_covered(certain_rows) {
+            break 'files;
+        }
         if filter.as_ref().is_some_and(|f| !can_match(f, &file.stats)) {
             files_skipped += 1;
             continue;
@@ -78,6 +99,8 @@ pub(crate) fn plan(
     }
 
     Ok(ScanPlan {
+        projection_indices,
+        mem_batches,
         files,
         pruning_report: PruningReport {
             files_total: snapshot.files.len() as u64,

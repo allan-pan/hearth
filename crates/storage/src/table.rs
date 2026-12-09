@@ -39,7 +39,7 @@ pub struct Snapshot {
     pub files: Arc<[TableFile]>,
     pub schema: SchemaRef,
     pub sort_key: Arc<[String]>,
-    pub live_batches: Arc<[RecordBatch]>,
+    pub mem_batches: Arc<[RecordBatch]>,
 }
 
 impl Snapshot {
@@ -49,7 +49,7 @@ impl Snapshot {
             files: Arc::new([]),
             schema,
             sort_key: Arc::new([]),
-            live_batches: Arc::new([]),
+            mem_batches: Arc::new([]),
         }
     }
 
@@ -63,7 +63,7 @@ impl Snapshot {
             files: files.into_iter().collect(),
             schema,
             sort_key: Arc::new([]),
-            live_batches: Arc::new([]),
+            mem_batches: Arc::new([]),
         }
     }
 }
@@ -161,7 +161,7 @@ mod tests {
         assert_eq!(empty.schema, schema);
         assert!(empty.files.is_empty());
         assert!(empty.sort_key.is_empty());
-        assert!(empty.live_batches.is_empty());
+        assert!(empty.mem_batches.is_empty());
 
         let file = TableFile {
             id: 1,
@@ -176,6 +176,6 @@ mod tests {
         assert_eq!(snap.files.len(), 1);
         assert_eq!(snap.files[0].id, 1);
         assert!(snap.sort_key.is_empty());
-        assert!(snap.live_batches.is_empty());
+        assert!(snap.mem_batches.is_empty());
     }
 }

@@ -5,8 +5,12 @@
 
 use std::cmp::Ordering;
 use std::fmt;
+use std::sync::Arc;
 
-use arrow::array::{Array, AsArray};
+use arrow::array::{
+    Array, ArrayRef, AsArray, Date32Array, Decimal128Array, Int32Array, Int64Array,
+    Scalar as ArrowScalar, StringViewArray, TimestampNanosecondArray,
+};
 use arrow::compute::{max, max_string_view, min, min_string_view};
 use arrow::datatypes::{
     DataType, Date32Type, Decimal128Type, DecimalType, Field, Int32Type, Int64Type,
@@ -188,6 +192,26 @@ impl Literal {
                 Scalar::from(*nanos),
             ),
         }
+    }
+
+    pub(crate) fn to_arrow_scalar(&self) -> StorageResult<ArrowScalar<ArrayRef>> {
+        let array: ArrayRef = match self {
+            Literal::Int32(v) => Arc::new(Int32Array::from(vec![*v])),
+            Literal::Int64(v) => Arc::new(Int64Array::from(vec![*v])),
+            Literal::Utf8(s) => Arc::new(StringViewArray::from(vec![s.as_str()])),
+            Literal::Date32(days) => Arc::new(Date32Array::from(vec![*days])),
+            Literal::Decimal128 {
+                value,
+                precision,
+                scale,
+            } => Arc::new(
+                Decimal128Array::from(vec![*value]).with_precision_and_scale(*precision, *scale)?,
+            ),
+            Literal::TimestampNanos(nanos) => {
+                Arc::new(TimestampNanosecondArray::from(vec![*nanos]))
+            }
+        };
+        Ok(ArrowScalar::new(array))
     }
 }
 
