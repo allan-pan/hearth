@@ -3,6 +3,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use arrow::ipc::reader::StreamReader;
 use arrow::ipc::writer::StreamWriter;
@@ -19,7 +20,7 @@ pub(crate) struct WalRecovered {
 
 struct ActiveSegment {
     id: u64,
-    file: File,
+    file: Arc<File>,
     max_lsn: u64,
 }
 
@@ -111,7 +112,7 @@ impl Wal {
         let frame = encode_frame(lsn, batch)?;
         match &mut self.active {
             Some(active) => {
-                active.file.write_all(&frame)?;
+                (&*active.file).write_all(&frame)?;
                 active.max_lsn = active.max_lsn.max(lsn);
             }
             None => {
@@ -129,12 +130,16 @@ impl Wal {
                 self.next_segment_id += 1;
                 self.active = Some(ActiveSegment {
                     id,
-                    file,
+                    file: Arc::new(file),
                     max_lsn: lsn,
                 });
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn active_file(&self) -> Option<Arc<File>> {
+        self.active.as_ref().map(|a| a.file.clone())
     }
 
     pub(crate) fn sync_data(&self) -> StorageResult<()> {

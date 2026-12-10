@@ -277,3 +277,170 @@ fn empty_flush_is_noop_and_unsorted_table_flushes_all_rows() {
     assert_eq!(writer.snapshot().files.len(), 1);
     assert_eq!(scan_ids(&rt, &writer.snapshot()), vec![1, 2, 3]);
 }
+
+#[test]
+fn background_flushes_and_concurrent_scans_never_drop_or_duplicate_rows() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let rt = test_runtime();
+    let spec = test_spec();
+
+    let writer = Arc::new(
+        TableWriter::open(
+            rt.clone(),
+            dir.path().to_path_buf(),
+            spec,
+            SyncPolicy::EveryBatch,
+            10,
+        )
+        .unwrap(),
+    );
+
+    let done = Arc::new(AtomicBool::new(false));
+    let reader_writer = writer.clone();
+    let reader_rt = rt.clone();
+    let reader_done = done.clone();
+
+    let reader = std::thread::spawn(move || {
+        let mut prev_count = 0usize;
+        let mut reads = 0usize;
+        while !reader_done.load(Ordering::Acquire) {
+            let snap = reader_writer.snapshot();
+            let ids = scan_ids(&reader_rt, &snap);
+            assert!(
+                ids.len() >= prev_count,
+                "row count regressed from {prev_count} to {}",
+                ids.len()
+            );
+            // Every seen id must be unique and contiguous 0..ids.len().
+            let expected: Vec<i64> = (0..ids.len() as i64).collect();
+            assert_eq!(ids, expected, "gap or duplicate observed mid-flush");
+            prev_count = ids.len();
+            reads += 1;
+        }
+        assert!(reads > 0);
+    });
+
+    for batch_idx in 0..40i64 {
+        let base = batch_idx * 5;
+        let ids = [base, base + 1, base + 2, base + 3, base + 4];
+        let syms = ["AAPL", "MSFT", "GOOG", "AAPL", "MSFT"];
+        writer.append(make_batch(&ids, &syms)).unwrap();
+    }
+    writer.flush().unwrap();
+    done.store(true, Ordering::Release);
+    reader.join().unwrap();
+
+    let snap = writer.snapshot();
+    assert!(snap.mem_batches.is_empty());
+    assert!(
+        snap.files.len() >= 2,
+        "expected multiple background flushes"
+    );
+    assert_eq!(scan_ids(&rt, &snap), (0..200i64).collect::<Vec<_>>());
+}
+
+#[test]
+fn periodic_sync_recovers_unflushed_batches_on_drop_without_force_flushing() {
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let rt = test_runtime();
+    let spec = test_spec();
+
+    let writer = TableWriter::open(
+        rt.clone(),
+        dir.path().to_path_buf(),
+        spec,
+        SyncPolicy::Periodic(Duration::from_millis(20)),
+        100,
+    )
+    .unwrap();
+    writer
+        .append(make_batch(&[1, 2, 3], &["A", "B", "C"]))
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    writer.append(make_batch(&[4, 5], &["D", "E"])).unwrap();
+    drop(writer);
+
+    let reopened = TableWriter::open_existing(
+        rt.clone(),
+        dir.path().to_path_buf(),
+        SyncPolicy::Periodic(Duration::from_millis(20)),
+        100,
+    )
+    .unwrap();
+    let snap = reopened.snapshot();
+    assert!(snap.files.is_empty());
+    assert_eq!(scan_ids(&rt, &snap), vec![1, 2, 3, 4, 5]);
+}
+
+#[test]
+fn sticky_error_propagates_to_flush_and_subsequent_appends() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = test_runtime();
+    let spec = test_spec();
+
+    let writer =
+        TableWriter::open(rt, dir.path().to_path_buf(), spec, SyncPolicy::None, 100).unwrap();
+    writer.append(make_batch(&[1, 2], &["A", "B"])).unwrap();
+
+    std::fs::create_dir(dir.path().join("1.vortex")).unwrap();
+
+    assert!(matches!(writer.flush(), Err(StorageError::Internal(_))));
+    assert!(matches!(
+        writer.append(make_batch(&[3], &["C"])),
+        Err(StorageError::Internal(_))
+    ));
+    assert!(matches!(writer.flush(), Err(StorageError::Internal(_))));
+}
+
+#[test]
+fn backpressure_handles_burst_appends_exceeding_double_buffer_capacity() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = test_runtime();
+    let spec = test_spec();
+
+    let writer = Arc::new(
+        TableWriter::open(
+            rt.clone(),
+            dir.path().to_path_buf(),
+            spec,
+            SyncPolicy::None,
+            1_000,
+        )
+        .unwrap(),
+    );
+
+    let ids: Vec<i64> = (0..1_000).collect();
+    let syms: Vec<&str> = (0..1_000)
+        .map(|i| match i % 3 {
+            0 => "AAPL",
+            1 => "MSFT",
+            _ => "GOOG",
+        })
+        .collect();
+    let batch = make_batch(&ids, &syms);
+
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let w = writer.clone();
+        let b = batch.clone();
+        handles.push(std::thread::spawn(move || {
+            for _ in 0..5 {
+                w.append(b.clone()).unwrap();
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    writer.flush().unwrap();
+
+    let snap = writer.snapshot();
+    assert!(snap.mem_batches.is_empty());
+    let total_rows: u64 = snap.files.iter().map(|f| f.row_count).sum();
+    assert_eq!(total_rows, 20_000);
+    assert!(snap.files.len() >= 2);
+}
