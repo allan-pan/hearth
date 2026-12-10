@@ -7,6 +7,7 @@
 //! - [`runtime::StorageRuntime`] io & cpu thread pools
 
 pub mod error;
+pub mod ingest;
 pub mod plan;
 pub mod runtime;
 pub mod scan;
