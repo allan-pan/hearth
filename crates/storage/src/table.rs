@@ -31,6 +31,14 @@ impl TableFile {
     pub fn path_in(dir: &Path, id: u64) -> PathBuf {
         dir.join(format!("{id}.vortex"))
     }
+
+    pub(crate) fn parse_id(file_name: &str) -> Option<u64> {
+        let digits = file_name.strip_suffix(".vortex")?;
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        digits.parse().ok()
+    }
 }
 
 #[derive(Debug, Clone)]

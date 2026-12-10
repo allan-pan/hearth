@@ -16,13 +16,13 @@ pub mod table;
 pub mod value;
 pub mod write;
 
-#[allow(dead_code)]
 pub(crate) mod manifest;
 mod mem_filter;
 mod pushdown;
-#[allow(dead_code)]
 pub(crate) mod wal;
 
+#[cfg(test)]
+mod ingest_tests;
 #[cfg(test)]
 mod scan_tests;
 #[cfg(test)]

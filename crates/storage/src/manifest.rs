@@ -45,6 +45,30 @@ pub(crate) struct ManifestLog {
 }
 
 impl ManifestLog {
+    pub(crate) fn open_or_create(
+        dir: &Path,
+        spec: &TableSpec,
+    ) -> StorageResult<(Self, ManifestRecovered)> {
+        if dir.join(MANIFEST_FILENAME).exists() {
+            let (manifest, recovered) = Self::open(dir)?;
+            if recovered.spec != *spec {
+                return Err(StorageError::Plan(
+                    "table spec does not match existing manifest".into(),
+                ));
+            }
+            Ok((manifest, recovered))
+        } else {
+            let manifest = Self::create(dir, spec)?;
+            let recovered = ManifestRecovered {
+                spec: spec.clone(),
+                files: Vec::new(),
+                committed_lsn: 0,
+                next_file_id: 1,
+            };
+            Ok((manifest, recovered))
+        }
+    }
+
     pub(crate) fn create(dir: &Path, spec: &TableSpec) -> StorageResult<Self> {
         let path = dir.join(MANIFEST_FILENAME);
         let file = OpenOptions::new()
@@ -85,6 +109,7 @@ impl ManifestLog {
         self.write_frame(&payload)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn append_remove_file(&mut self, file_id: u64) -> StorageResult<()> {
         let payload = encode_remove_file(file_id);
         self.write_frame(&payload)

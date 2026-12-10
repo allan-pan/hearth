@@ -13,6 +13,10 @@ use crate::value::min_max;
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
+pub(crate) fn is_temp_file_name(file_name: &str) -> bool {
+    file_name.starts_with('.') && file_name.ends_with(".tmp")
+}
+
 /// Atomically writes and syncs `batch` to `dir/{id}.vortex`, returning its [`TableFile`].
 ///
 /// Returns `AlreadyExists` rather than overwriting an existing file.

@@ -5,13 +5,17 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+use arrow::array::UInt32Array;
+use arrow::compute::{concat_batches, take_record_batch};
 use arrow::record_batch::RecordBatch;
+use arrow::row::{RowConverter, SortField};
 
 use crate::error::{StorageError, StorageResult};
 use crate::manifest::{ManifestLog, ManifestRecovered};
 use crate::runtime::StorageRuntime;
 use crate::table::{Snapshot, TableFile, TableSpec};
 use crate::wal::Wal;
+use crate::write::{is_temp_file_name, write_tablefile};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncPolicy {
@@ -20,11 +24,10 @@ pub enum SyncPolicy {
     None,
 }
 
-#[allow(dead_code)]
 struct WriterState {
     active: Vec<RecordBatch>,
     active_rows: usize,
-    files: Vec<TableFile>,
+    files: Arc<[TableFile]>,
     wal: Option<Wal>,
     manifest: ManifestLog,
     next_lsn: u64,
@@ -32,12 +35,12 @@ struct WriterState {
     version: u64,
 }
 
-#[allow(dead_code)]
 pub struct TableWriter {
     runtime: Arc<StorageRuntime>,
     dir: PathBuf,
     spec: TableSpec,
     sync: SyncPolicy,
+    #[allow(dead_code)]
     flush_rows: usize,
     snapshot: RwLock<Snapshot>,
     state: Mutex<WriterState>,
@@ -53,30 +56,11 @@ impl TableWriter {
     ) -> StorageResult<Self> {
         if flush_rows == 0 {
             return Err(StorageError::Plan(
-                "flush rows must be greater than 0".into(),
+                "flush_rows must be greater than 0".into(),
             ));
         }
         std::fs::create_dir_all(&dir)?;
-
-        let (manifest, recovered) = if dir.join("manifest.log").exists() {
-            let (manifest, recovered) = ManifestLog::open(&dir)?;
-            if recovered.spec != spec {
-                return Err(StorageError::Plan(
-                    "table spec does not match existing manifest".into(),
-                ));
-            }
-            (manifest, recovered)
-        } else {
-            let manifest = ManifestLog::create(&dir, &spec)?;
-            let recovered = ManifestRecovered {
-                spec,
-                files: Vec::new(),
-                committed_lsn: 0,
-                next_file_id: 1,
-            };
-            (manifest, recovered)
-        };
-
+        let (manifest, recovered) = ManifestLog::open_or_create(&dir, &spec)?;
         Self::finish_open(runtime, dir, sync, flush_rows, manifest, recovered)
     }
 
@@ -88,7 +72,7 @@ impl TableWriter {
     ) -> StorageResult<Self> {
         if flush_rows == 0 {
             return Err(StorageError::Plan(
-                "flush rows must be greater than 0".into(),
+                "flush_rows must be greater than 0".into(),
             ));
         }
         let (manifest, recovered) = ManifestLog::open(&dir)?;
@@ -114,25 +98,19 @@ impl TableWriter {
             }
         };
         let active_rows: usize = active.iter().map(RecordBatch::num_rows).sum();
-
-        let snapshot = Snapshot {
-            version: 0,
-            schema: recovered.spec.schema().clone(),
-            sort_key: recovered.spec.sort_key_arc(),
-            mem_batches: Arc::from(active.as_slice()),
-            files: Arc::from(recovered.files.as_slice()),
-        };
+        let files: Arc<[TableFile]> = Arc::from(recovered.files);
 
         let state = WriterState {
             active,
             active_rows,
-            files: recovered.files,
+            files,
             wal,
             manifest,
             next_lsn: last_lsn + 1,
             next_file_id: recovered.next_file_id,
             version: 0,
         };
+        let snapshot = build_snapshot(&recovered.spec, &state);
 
         Ok(Self {
             runtime,
@@ -143,6 +121,10 @@ impl TableWriter {
             snapshot: RwLock::new(snapshot),
             state: Mutex::new(state),
         })
+    }
+
+    pub fn spec(&self) -> &TableSpec {
+        &self.spec
     }
 
     pub fn append(&self, batch: RecordBatch) -> StorageResult<u64> {
@@ -173,19 +155,54 @@ impl TableWriter {
         Ok(lsn)
     }
 
+    pub fn flush(&self) -> StorageResult<()> {
+        let mut state = self.state.lock().unwrap();
+        if state.active_rows == 0 {
+            return Ok(());
+        }
+
+        let high_water_lsn = state.next_lsn - 1;
+        let file_id = state.next_file_id;
+        state.next_file_id += 1;
+        if let Some(wal) = &mut state.wal {
+            wal.rotate();
+        }
+
+        let sorted = sort_batches(&self.spec, &state.active)?;
+        let file = write_tablefile(&self.runtime, &self.dir, file_id, sorted)?;
+        state.manifest.append_add_file(high_water_lsn, &file)?;
+
+        let mut next_files = Vec::with_capacity(state.files.len() + 1);
+        next_files.extend(state.files.iter().cloned());
+        next_files.push(file);
+        state.files = Arc::from(next_files);
+        state.active.clear();
+        state.active_rows = 0;
+        state.version += 1;
+        self.publish_snapshot(&state);
+
+        if let Some(wal) = &mut state.wal {
+            let _ = wal.unlink_up_to(high_water_lsn);
+        }
+        Ok(())
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         self.snapshot.read().unwrap().clone()
     }
 
     fn publish_snapshot(&self, state: &WriterState) {
-        let next = Snapshot {
-            version: state.version,
-            schema: self.spec.schema().clone(),
-            sort_key: self.spec.sort_key_arc(),
-            mem_batches: Arc::from(state.active.as_slice()),
-            files: Arc::from(state.files.as_slice()),
-        };
-        *self.snapshot.write().unwrap() = next;
+        *self.snapshot.write().unwrap() = build_snapshot(&self.spec, state);
+    }
+}
+
+fn build_snapshot(spec: &TableSpec, state: &WriterState) -> Snapshot {
+    Snapshot {
+        version: state.version,
+        schema: spec.schema().clone(),
+        sort_key: spec.sort_key_arc(),
+        mem_batches: Arc::from(state.active.as_slice()),
+        files: state.files.clone(),
     }
 }
 
@@ -201,12 +218,9 @@ fn cleanup_orphans(dir: &Path, active_files: &HashSet<u64>) -> StorageResult<()>
         let Some(file_name) = name.to_str() else {
             continue;
         };
-        let is_temp = file_name.starts_with('.') && file_name.ends_with(".tmp");
-        let is_unreferenced_vortex = file_name
-            .strip_suffix(".vortex")
-            .and_then(|s| s.parse::<u64>().ok())
-            .is_some_and(|file_id| !active_files.contains(&file_id));
-        if is_temp || is_unreferenced_vortex {
+        let is_unreferenced_vortex =
+            TableFile::parse_id(file_name).is_some_and(|file_id| !active_files.contains(&file_id));
+        if is_temp_file_name(file_name) || is_unreferenced_vortex {
             orphans.push(path);
         }
     }
@@ -217,166 +231,29 @@ fn cleanup_orphans(dir: &Path, active_files: &HashSet<u64>) -> StorageResult<()>
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use arrow::array::{ArrayRef, Int64Array, StringViewArray};
-    use arrow::datatypes::{DataType, Field, Schema};
-
-    use super::*;
-    use crate::scan::{Predicate, Projection};
-    use crate::stream::scan;
-    use crate::test_util::int64_values;
-
-    fn test_runtime() -> Arc<StorageRuntime> {
-        Arc::new(StorageRuntime::new(1, 2).unwrap())
+fn sort_batches(spec: &TableSpec, batches: &[RecordBatch]) -> StorageResult<RecordBatch> {
+    let batch = if batches.len() == 1 {
+        batches[0].clone()
+    } else {
+        concat_batches(spec.schema(), batches)?
+    };
+    if spec.sort_key().is_empty() || batch.num_rows() <= 1 {
+        return Ok(batch);
     }
 
-    fn test_spec() -> TableSpec {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Int64, false),
-            Field::new("sym", DataType::Utf8View, false),
-        ]));
-        TableSpec::new(schema, ["sym", "id"]).unwrap()
+    let row_count = u32::try_from(batch.num_rows())
+        .map_err(|_| StorageError::Internal("flush batch exceeds u32 row count".into()))?;
+    let mut sort_fields = Vec::with_capacity(spec.sort_key().len());
+    let mut key_columns = Vec::with_capacity(spec.sort_key().len());
+    for col_name in spec.sort_key() {
+        let idx = spec.schema().index_of(col_name)?;
+        sort_fields.push(SortField::new(spec.schema().field(idx).data_type().clone()));
+        key_columns.push(batch.column(idx).clone());
     }
 
-    fn make_batch(ids: &[i64], syms: &[&str]) -> RecordBatch {
-        let schema = test_spec().schema().clone();
-        let id_col = Arc::new(Int64Array::from(ids.to_vec())) as ArrayRef;
-        let sym_col = Arc::new(StringViewArray::from(syms.to_vec())) as ArrayRef;
-        RecordBatch::try_new(schema, vec![id_col, sym_col]).unwrap()
-    }
-
-    fn scan_ids(rt: &Arc<StorageRuntime>, snap: &Snapshot) -> Vec<i64> {
-        let batches: Vec<_> = scan(rt, snap, &Projection::new(["id"]), &Predicate::True, None)
-            .unwrap()
-            .map(|b| b.unwrap())
-            .collect();
-        let mut ids = int64_values(&batches);
-        ids.sort();
-        ids
-    }
-
-    #[test]
-    fn append_and_crash_recovery_replays_wal_on_open_and_open_existing() {
-        let dir = tempfile::tempdir().unwrap();
-        let rt = test_runtime();
-        let spec = test_spec();
-
-        let writer = TableWriter::open(
-            rt.clone(),
-            dir.path().to_path_buf(),
-            spec.clone(),
-            SyncPolicy::EveryBatch,
-            100,
-        )
-        .unwrap();
-        assert_eq!(writer.append(make_batch(&[1, 2], &["A", "B"])).unwrap(), 1);
-        assert_eq!(writer.append(make_batch(&[3], &["A"])).unwrap(), 2);
-        // Empty batch returns current LSN without bumping version.
-        let v_before = writer.snapshot().version;
-        assert_eq!(writer.append(make_batch(&[], &[])).unwrap(), 2);
-        assert_eq!(writer.snapshot().version, v_before);
-        assert_eq!(scan_ids(&rt, &writer.snapshot()), vec![1, 2, 3]);
-        drop(writer);
-
-        let reopened = TableWriter::open(
-            rt.clone(),
-            dir.path().to_path_buf(),
-            spec,
-            SyncPolicy::EveryBatch,
-            100,
-        )
-        .unwrap();
-        assert_eq!(scan_ids(&rt, &reopened.snapshot()), vec![1, 2, 3]);
-        assert_eq!(reopened.append(make_batch(&[4], &["C"])).unwrap(), 3);
-        drop(reopened);
-
-        let existing = TableWriter::open_existing(
-            rt.clone(),
-            dir.path().to_path_buf(),
-            SyncPolicy::EveryBatch,
-            100,
-        )
-        .unwrap();
-        assert_eq!(existing.spec, test_spec());
-        assert_eq!(scan_ids(&rt, &existing.snapshot()), vec![1, 2, 3, 4]);
-    }
-
-    #[test]
-    fn open_rejects_zero_flush_rows_and_spec_mismatch_and_bad_batch_schema() {
-        let dir = tempfile::tempdir().unwrap();
-        let rt = test_runtime();
-        let spec = test_spec();
-
-        assert!(matches!(
-            TableWriter::open(
-                rt.clone(),
-                dir.path().to_path_buf(),
-                spec.clone(),
-                SyncPolicy::None,
-                0
-            ),
-            Err(StorageError::Plan(_))
-        ));
-
-        let writer = TableWriter::open(
-            rt.clone(),
-            dir.path().to_path_buf(),
-            spec,
-            SyncPolicy::None,
-            10,
-        )
-        .unwrap();
-        let wrong_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
-        let bad_batch = RecordBatch::try_new(
-            wrong_schema.clone(),
-            vec![Arc::new(Int64Array::from(vec![1]))],
-        )
-        .unwrap();
-        assert!(matches!(
-            writer.append(bad_batch),
-            Err(StorageError::Plan(_))
-        ));
-        drop(writer);
-
-        let wrong_spec = TableSpec::unsorted(wrong_schema);
-        assert!(matches!(
-            TableWriter::open(
-                rt,
-                dir.path().to_path_buf(),
-                wrong_spec,
-                SyncPolicy::None,
-                10
-            ),
-            Err(StorageError::Plan(_))
-        ));
-    }
-
-    #[test]
-    fn open_cleans_orphan_tmp_and_unreferenced_vortex_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let rt = test_runtime();
-        let spec = test_spec();
-
-        let writer = TableWriter::open(
-            rt.clone(),
-            dir.path().to_path_buf(),
-            spec.clone(),
-            SyncPolicy::None,
-            10,
-        )
-        .unwrap();
-        drop(writer);
-
-        let orphan_tmp = dir.path().join(".1.vortex.123-0.tmp");
-        let orphan_vortex = dir.path().join("99.vortex");
-        std::fs::write(&orphan_tmp, b"partial").unwrap();
-        std::fs::write(&orphan_vortex, b"unreferenced").unwrap();
-
-        let _reopened =
-            TableWriter::open(rt, dir.path().to_path_buf(), spec, SyncPolicy::None, 10).unwrap();
-        assert!(!orphan_tmp.exists());
-        assert!(!orphan_vortex.exists());
-        assert!(dir.path().join("manifest.log").exists());
-    }
+    let converter = RowConverter::new(sort_fields)?;
+    let rows = converter.convert_columns(&key_columns)?;
+    let mut indices: Vec<u32> = (0..row_count).collect();
+    indices.sort_by(|&a, &b| rows.row(a as usize).cmp(&rows.row(b as usize)));
+    Ok(take_record_batch(&batch, &UInt32Array::from(indices))?)
 }
