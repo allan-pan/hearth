@@ -1,4 +1,6 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use arrow::array::{ArrayRef, AsArray, Int64Array, StringViewArray};
 use arrow::datatypes::{DataType, Field, Schema};
@@ -10,7 +12,7 @@ use crate::runtime::StorageRuntime;
 use crate::scan::{Predicate, Projection};
 use crate::stream::scan;
 use crate::table::{Snapshot, TableSpec};
-use crate::test_util::int64_values;
+use crate::test_util::{int64_values, write_config as cfg};
 use crate::value::Literal;
 
 fn test_runtime() -> Arc<StorageRuntime> {
@@ -43,17 +45,17 @@ fn scan_ids(rt: &Arc<StorageRuntime>, snap: &Snapshot) -> Vec<i64> {
 }
 
 #[test]
-fn append_and_crash_recovery_replays_wal_on_open_and_open_existing() {
+fn append_and_crash_recovery_replays_wal_on_open() {
     let dir = tempfile::tempdir().unwrap();
+    let table_dir = dir.path().join("table");
     let rt = test_runtime();
     let spec = test_spec();
 
-    let writer = TableWriter::open(
+    let writer = TableWriter::create(
         rt.clone(),
-        dir.path().to_path_buf(),
-        spec.clone(),
-        SyncPolicy::EveryBatch,
-        100,
+        table_dir.clone(),
+        spec,
+        cfg(SyncPolicy::EveryBatch, 100),
     )
     .unwrap();
     assert_eq!(writer.append(make_batch(&[1, 2], &["A", "B"])).unwrap(), 1);
@@ -66,120 +68,91 @@ fn append_and_crash_recovery_replays_wal_on_open_and_open_existing() {
 
     let reopened = TableWriter::open(
         rt.clone(),
-        dir.path().to_path_buf(),
-        spec,
-        SyncPolicy::EveryBatch,
-        100,
+        table_dir.clone(),
+        cfg(SyncPolicy::EveryBatch, 100),
     )
     .unwrap();
+    assert_eq!(reopened.spec(), &test_spec());
     assert_eq!(scan_ids(&rt, &reopened.snapshot()), vec![1, 2, 3]);
     assert_eq!(reopened.append(make_batch(&[4], &["C"])).unwrap(), 3);
     drop(reopened);
 
-    let existing = TableWriter::open_existing(
-        rt.clone(),
-        dir.path().to_path_buf(),
-        SyncPolicy::EveryBatch,
-        100,
-    )
-    .unwrap();
-    assert_eq!(existing.spec(), &test_spec());
-    assert_eq!(scan_ids(&rt, &existing.snapshot()), vec![1, 2, 3, 4]);
+    let reopened_again =
+        TableWriter::open(rt.clone(), table_dir, cfg(SyncPolicy::EveryBatch, 100)).unwrap();
+    assert_eq!(scan_ids(&rt, &reopened_again.snapshot()), vec![1, 2, 3, 4]);
 }
 
 #[test]
-fn open_rejects_zero_flush_rows_and_spec_mismatch_and_bad_batch_schema() {
+fn rejects_bad_batch_schema_and_duplicate_create() {
     let dir = tempfile::tempdir().unwrap();
+    let table_dir = dir.path().join("table");
     let rt = test_runtime();
     let spec = test_spec();
 
-    assert!(matches!(
-        TableWriter::open(
-            rt.clone(),
-            dir.path().to_path_buf(),
-            spec.clone(),
-            SyncPolicy::None,
-            0
-        ),
-        Err(StorageError::Plan(_))
-    ));
-
-    let writer = TableWriter::open(
+    let writer = TableWriter::create(
         rt.clone(),
-        dir.path().to_path_buf(),
-        spec,
-        SyncPolicy::None,
-        10,
+        table_dir.clone(),
+        spec.clone(),
+        cfg(SyncPolicy::None, 10),
     )
     .unwrap();
     let wrong_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
-    let bad_batch = RecordBatch::try_new(
-        wrong_schema.clone(),
-        vec![Arc::new(Int64Array::from(vec![1]))],
-    )
-    .unwrap();
+    let bad_batch =
+        RecordBatch::try_new(wrong_schema, vec![Arc::new(Int64Array::from(vec![1]))]).unwrap();
     assert!(matches!(
         writer.append(bad_batch),
         Err(StorageError::Plan(_))
     ));
     drop(writer);
 
-    let wrong_spec = TableSpec::unsorted(wrong_schema);
     assert!(matches!(
-        TableWriter::open(
-            rt,
-            dir.path().to_path_buf(),
-            wrong_spec,
-            SyncPolicy::None,
-            10
-        ),
-        Err(StorageError::Plan(_))
+        TableWriter::create(rt, table_dir, spec, cfg(SyncPolicy::None, 10)),
+        Err(StorageError::Io(ref e)) if e.kind() == std::io::ErrorKind::AlreadyExists
     ));
 }
 
 #[test]
 fn open_cleans_orphan_tmp_and_unreferenced_vortex_files() {
     let dir = tempfile::tempdir().unwrap();
+    let table_dir = dir.path().join("table");
     let rt = test_runtime();
     let spec = test_spec();
 
-    let writer = TableWriter::open(
+    let writer = TableWriter::create(
         rt.clone(),
-        dir.path().to_path_buf(),
-        spec.clone(),
-        SyncPolicy::None,
-        10,
+        table_dir.clone(),
+        spec,
+        cfg(SyncPolicy::None, 10),
     )
     .unwrap();
     drop(writer);
 
-    let orphan_tmp = dir.path().join(".1.vortex.123-0.tmp");
-    let orphan_vortex = dir.path().join("99.vortex");
-    let non_numeric_vortex = dir.path().join("+1.vortex");
+    let orphan_tmp = table_dir.join(".1.vortex.123-0.tmp");
+    let orphan_vortex = table_dir.join("99.vortex");
+    let non_numeric_vortex = table_dir.join("+1.vortex");
     std::fs::write(&orphan_tmp, b"partial").unwrap();
     std::fs::write(&orphan_vortex, b"unreferenced").unwrap();
     std::fs::write(&non_numeric_vortex, b"keep").unwrap();
 
-    let _reopened =
-        TableWriter::open(rt, dir.path().to_path_buf(), spec, SyncPolicy::None, 10).unwrap();
+    let _reopened = TableWriter::open(rt, table_dir.clone(), cfg(SyncPolicy::None, 10)).unwrap();
     assert!(!orphan_tmp.exists());
     assert!(!orphan_vortex.exists());
     assert!(non_numeric_vortex.exists());
-    assert!(dir.path().join("manifest.log").exists());
+    assert!(table_dir.join("manifest.log").exists());
 }
 
 #[test]
 fn flush_sorts_by_sort_key_commits_manifest_and_unlinks_wal() {
     let dir = tempfile::tempdir().unwrap();
+    let table_dir = dir.path().join("table");
     let rt = test_runtime();
     let spec = test_spec();
 
-    let writer = TableWriter::open(
+    let writer = TableWriter::create(
         rt.clone(),
-        dir.path().to_path_buf(),
+        table_dir.clone(),
         spec,
-        SyncPolicy::EveryBatch,
-        100,
+        cfg(SyncPolicy::EveryBatch, 100),
     )
     .unwrap();
     writer
@@ -188,7 +161,7 @@ fn flush_sorts_by_sort_key_commits_manifest_and_unlinks_wal() {
     writer
         .append(make_batch(&[5, 15], &["AAPL", "GOOG"]))
         .unwrap();
-    assert!(dir.path().join("wal-000001.log").exists());
+    assert!(table_dir.join("wal-000001.log").exists());
 
     writer.flush().unwrap();
 
@@ -196,7 +169,7 @@ fn flush_sorts_by_sort_key_commits_manifest_and_unlinks_wal() {
     assert!(snap.mem_batches.is_empty());
     assert_eq!(snap.files.len(), 1);
     assert_eq!(snap.files[0].row_count, 5);
-    assert!(!dir.path().join("wal-000001.log").exists());
+    assert!(!table_dir.join("wal-000001.log").exists());
 
     assert!(matches!(
         snap.files[0].stats[0].min,
@@ -240,13 +213,8 @@ fn flush_sorts_by_sort_key_commits_manifest_and_unlinks_wal() {
     );
     drop(writer);
 
-    let reopened = TableWriter::open_existing(
-        rt.clone(),
-        dir.path().to_path_buf(),
-        SyncPolicy::EveryBatch,
-        100,
-    )
-    .unwrap();
+    let reopened =
+        TableWriter::open(rt.clone(), table_dir, cfg(SyncPolicy::EveryBatch, 100)).unwrap();
     assert!(reopened.snapshot().mem_batches.is_empty());
     assert_eq!(reopened.snapshot().files.len(), 1);
     assert_eq!(scan_ids(&rt, &reopened.snapshot()), vec![5, 10, 15, 20, 30]);
@@ -255,17 +223,12 @@ fn flush_sorts_by_sort_key_commits_manifest_and_unlinks_wal() {
 #[test]
 fn empty_flush_is_noop_and_unsorted_table_flushes_all_rows() {
     let dir = tempfile::tempdir().unwrap();
+    let table_dir = dir.path().join("table");
     let rt = test_runtime();
     let spec = TableSpec::unsorted(test_spec().schema().clone());
 
-    let writer = TableWriter::open(
-        rt.clone(),
-        dir.path().to_path_buf(),
-        spec,
-        SyncPolicy::None,
-        10,
-    )
-    .unwrap();
+    let writer =
+        TableWriter::create(rt.clone(), table_dir, spec, cfg(SyncPolicy::None, 10)).unwrap();
     writer.flush().unwrap();
     assert_eq!(writer.snapshot().version, 0);
     assert!(writer.snapshot().files.is_empty());
@@ -280,21 +243,13 @@ fn empty_flush_is_noop_and_unsorted_table_flushes_all_rows() {
 
 #[test]
 fn background_flushes_and_concurrent_scans_never_drop_or_duplicate_rows() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
     let dir = tempfile::tempdir().unwrap();
+    let table_dir = dir.path().join("table");
     let rt = test_runtime();
     let spec = test_spec();
 
     let writer = Arc::new(
-        TableWriter::open(
-            rt.clone(),
-            dir.path().to_path_buf(),
-            spec,
-            SyncPolicy::EveryBatch,
-            10,
-        )
-        .unwrap(),
+        TableWriter::create(rt.clone(), table_dir, spec, cfg(SyncPolicy::EveryBatch, 10)).unwrap(),
     );
 
     let done = Arc::new(AtomicBool::new(false));
@@ -313,7 +268,6 @@ fn background_flushes_and_concurrent_scans_never_drop_or_duplicate_rows() {
                 "row count regressed from {prev_count} to {}",
                 ids.len()
             );
-            // Every seen id must be unique and contiguous 0..ids.len().
             let expected: Vec<i64> = (0..ids.len() as i64).collect();
             assert_eq!(ids, expected, "gap or duplicate observed mid-flush");
             prev_count = ids.len();
@@ -343,20 +297,13 @@ fn background_flushes_and_concurrent_scans_never_drop_or_duplicate_rows() {
 
 #[test]
 fn periodic_sync_recovers_unflushed_batches_on_drop_without_force_flushing() {
-    use std::time::Duration;
-
     let dir = tempfile::tempdir().unwrap();
+    let table_dir = dir.path().join("table");
     let rt = test_runtime();
     let spec = test_spec();
+    let config = cfg(SyncPolicy::Periodic(Duration::from_millis(20)), 100);
 
-    let writer = TableWriter::open(
-        rt.clone(),
-        dir.path().to_path_buf(),
-        spec,
-        SyncPolicy::Periodic(Duration::from_millis(20)),
-        100,
-    )
-    .unwrap();
+    let writer = TableWriter::create(rt.clone(), table_dir.clone(), spec, config).unwrap();
     writer
         .append(make_batch(&[1, 2, 3], &["A", "B", "C"]))
         .unwrap();
@@ -364,13 +311,7 @@ fn periodic_sync_recovers_unflushed_batches_on_drop_without_force_flushing() {
     writer.append(make_batch(&[4, 5], &["D", "E"])).unwrap();
     drop(writer);
 
-    let reopened = TableWriter::open_existing(
-        rt.clone(),
-        dir.path().to_path_buf(),
-        SyncPolicy::Periodic(Duration::from_millis(20)),
-        100,
-    )
-    .unwrap();
+    let reopened = TableWriter::open(rt.clone(), table_dir, config).unwrap();
     let snap = reopened.snapshot();
     assert!(snap.files.is_empty());
     assert_eq!(scan_ids(&rt, &snap), vec![1, 2, 3, 4, 5]);
@@ -379,14 +320,15 @@ fn periodic_sync_recovers_unflushed_batches_on_drop_without_force_flushing() {
 #[test]
 fn sticky_error_propagates_to_flush_and_subsequent_appends() {
     let dir = tempfile::tempdir().unwrap();
+    let table_dir = dir.path().join("table");
     let rt = test_runtime();
     let spec = test_spec();
 
     let writer =
-        TableWriter::open(rt, dir.path().to_path_buf(), spec, SyncPolicy::None, 100).unwrap();
+        TableWriter::create(rt, table_dir.clone(), spec, cfg(SyncPolicy::None, 100)).unwrap();
     writer.append(make_batch(&[1, 2], &["A", "B"])).unwrap();
 
-    std::fs::create_dir(dir.path().join("1.vortex")).unwrap();
+    std::fs::create_dir(table_dir.join("1.vortex")).unwrap();
 
     assert!(matches!(writer.flush(), Err(StorageError::Internal(_))));
     assert!(matches!(
@@ -399,19 +341,12 @@ fn sticky_error_propagates_to_flush_and_subsequent_appends() {
 #[test]
 fn backpressure_handles_burst_appends_exceeding_double_buffer_capacity() {
     let dir = tempfile::tempdir().unwrap();
+    let table_dir = dir.path().join("table");
     let rt = test_runtime();
     let spec = test_spec();
 
-    let writer = Arc::new(
-        TableWriter::open(
-            rt.clone(),
-            dir.path().to_path_buf(),
-            spec,
-            SyncPolicy::None,
-            1_000,
-        )
-        .unwrap(),
-    );
+    let writer =
+        Arc::new(TableWriter::create(rt, table_dir, spec, cfg(SyncPolicy::None, 1_000)).unwrap());
 
     let ids: Vec<i64> = (0..1_000).collect();
     let syms: Vec<&str> = (0..1_000)

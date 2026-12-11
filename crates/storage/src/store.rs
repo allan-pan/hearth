@@ -1,0 +1,288 @@
+//! Durable directory-backed multi-table store managing one [`TableWriter`] per table subdirectory.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+use crate::error::{StorageError, StorageResult};
+use crate::ingest::{TableWriter, WriteConfig};
+use crate::manifest::ManifestLog;
+use crate::runtime::StorageRuntime;
+use crate::table::{Snapshot, TableSpec};
+
+static NEXT_STAGING_ID: AtomicU64 = AtomicU64::new(0);
+
+const STAGING_PREFIX: &str = ".create-";
+const STAGING_SUFFIX: &str = ".tmp";
+
+pub struct TableStore {
+    runtime: Arc<StorageRuntime>,
+    root_dir: PathBuf,
+    config: WriteConfig,
+    create_lock: Mutex<()>,
+    tables: RwLock<HashMap<String, Arc<TableWriter>>>,
+}
+
+impl TableStore {
+    pub fn open(
+        runtime: Arc<StorageRuntime>,
+        root_dir: PathBuf,
+        config: WriteConfig,
+    ) -> StorageResult<Self> {
+        std::fs::create_dir_all(&root_dir)?;
+
+        let mut stale_staging = Vec::new();
+        let mut discovered = Vec::new();
+        for entry in std::fs::read_dir(&root_dir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let path = entry.path();
+            let name = entry.file_name();
+            if let Some(s) = name.to_str()
+                && is_staging_dir_name(s)
+            {
+                stale_staging.push(path);
+                continue;
+            }
+            if !ManifestLog::exists_in(&path) {
+                continue;
+            }
+            let Some(table_name) = name.to_str() else {
+                return Err(StorageError::Internal(format!(
+                    "non-UTF-8 table directory name: {:?}",
+                    name
+                )));
+            };
+            if !is_valid_table_name(table_name) {
+                return Err(StorageError::Internal(format!(
+                    "invalid table directory name on disk: {table_name}"
+                )));
+            }
+            discovered.push((table_name.to_owned(), path));
+        }
+
+        for staging in stale_staging {
+            let _ = std::fs::remove_dir_all(staging);
+        }
+        let mut tables = HashMap::with_capacity(discovered.len());
+        for (table_name, path) in discovered {
+            let writer = TableWriter::open(runtime.clone(), path, config)?;
+            tables.insert(table_name, Arc::new(writer));
+        }
+
+        Ok(Self {
+            runtime,
+            root_dir,
+            config,
+            create_lock: Mutex::new(()),
+            tables: RwLock::new(tables),
+        })
+    }
+
+    /// Table names must be non-empty ASCII lowercase (`[a-z_][a-z0-9_]*`) so they are portable
+    /// across case-insensitive filesystems and match normalized unquoted SQL identifiers.
+    pub fn create_table(&self, name: &str, spec: TableSpec) -> StorageResult<Arc<TableWriter>> {
+        if !is_valid_table_name(name) {
+            return Err(StorageError::Plan(format!("invalid table name: {name}")));
+        }
+        let _create_guard = self.create_lock.lock().unwrap();
+        if self.tables.read().unwrap().contains_key(name) {
+            return Err(StorageError::Plan(format!("table already exists: {name}")));
+        }
+
+        let table_dir = self.root_dir.join(name);
+        if table_dir.exists() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("path already exists: {}", table_dir.display()),
+            )
+            .into());
+        }
+
+        let staging_dir = self.root_dir.join(format!(
+            "{STAGING_PREFIX}{name}-{}-{}{STAGING_SUFFIX}",
+            std::process::id(),
+            NEXT_STAGING_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&staging_dir)?;
+
+        let staged = (|| -> StorageResult<()> {
+            let _manifest = ManifestLog::create(&staging_dir, &spec)?;
+            std::fs::rename(&staging_dir, &table_dir)?;
+            Ok(())
+        })();
+        if let Err(err) = staged {
+            let _ = std::fs::remove_dir_all(&staging_dir);
+            return Err(err);
+        }
+
+        let writer = Arc::new(TableWriter::open(
+            self.runtime.clone(),
+            table_dir,
+            self.config,
+        )?);
+        self.tables
+            .write()
+            .unwrap()
+            .insert(name.to_owned(), writer.clone());
+        Ok(writer)
+    }
+
+    pub fn writer(&self, name: &str) -> Option<Arc<TableWriter>> {
+        self.tables.read().unwrap().get(name).cloned()
+    }
+
+    pub fn snapshot(&self, name: &str) -> Option<Snapshot> {
+        self.tables.read().unwrap().get(name).map(|w| w.snapshot())
+    }
+}
+
+fn is_staging_dir_name(name: &str) -> bool {
+    name.starts_with(STAGING_PREFIX) && name.ends_with(STAGING_SUFFIX)
+}
+
+fn is_valid_table_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let valid_first = bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_lowercase() || b == b'_');
+    let valid_rest = bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    valid_first && valid_rest
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow::array::{ArrayRef, Int64Array};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::record_batch::RecordBatch;
+
+    use super::*;
+    use crate::ingest::SyncPolicy;
+    use crate::test_util::write_config;
+
+    fn test_spec() -> TableSpec {
+        TableSpec::unsorted(Arc::new(Schema::new(vec![Field::new(
+            "id",
+            DataType::Int64,
+            false,
+        )])))
+    }
+
+    #[test]
+    fn rejects_invalid_and_duplicate_table_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = Arc::new(StorageRuntime::new(1, 1).unwrap());
+        let store = TableStore::open(
+            rt,
+            dir.path().to_path_buf(),
+            write_config(SyncPolicy::None, 100),
+        )
+        .unwrap();
+        let spec = test_spec();
+
+        for bad in [
+            "", ".", "..", "a/b", "a\\b", "/abs", "a\0b", "Ticks", "1abc", "a-b",
+        ] {
+            assert!(
+                matches!(
+                    store.create_table(bad, spec.clone()),
+                    Err(StorageError::Plan(_))
+                ),
+                "expected invalid table name error for {bad:?}"
+            );
+        }
+
+        store.create_table("ticks_1", spec.clone()).unwrap();
+        assert!(store.writer("ticks_1").is_some());
+        assert!(store.snapshot("ticks_1").is_some());
+        assert!(matches!(
+            store.create_table("ticks_1", spec),
+            Err(StorageError::Plan(_))
+        ));
+    }
+
+    #[test]
+    fn create_table_refuses_to_hijack_existing_unrelated_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = Arc::new(StorageRuntime::new(1, 1).unwrap());
+        let unrelated = dir.path().join("existing");
+        std::fs::create_dir(&unrelated).unwrap();
+        let sentinel = unrelated.join("keep.txt");
+        std::fs::write(&sentinel, b"important").unwrap();
+
+        let store = TableStore::open(
+            rt,
+            dir.path().to_path_buf(),
+            write_config(SyncPolicy::None, 100),
+        )
+        .unwrap();
+        assert!(matches!(
+            store.create_table("existing", test_spec()),
+            Err(StorageError::Io(ref e)) if e.kind() == std::io::ErrorKind::AlreadyExists
+        ));
+        assert!(sentinel.exists());
+        assert!(!ManifestLog::exists_in(&unrelated));
+    }
+
+    #[test]
+    fn open_sweeps_stale_staging_recovers_tables_and_rejects_invalid_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = Arc::new(StorageRuntime::new(1, 1).unwrap());
+        let spec = test_spec();
+
+        {
+            let store = TableStore::open(
+                rt.clone(),
+                dir.path().to_path_buf(),
+                write_config(SyncPolicy::EveryBatch, 100),
+            )
+            .unwrap();
+            let writer = store.create_table("trades", spec.clone()).unwrap();
+            let batch = RecordBatch::try_new(
+                spec.schema().clone(),
+                vec![Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef],
+            )
+            .unwrap();
+            writer.append(batch).unwrap();
+        }
+
+        let stale = dir.path().join(".create-aborted-99-0.tmp");
+        std::fs::create_dir(&stale).unwrap();
+        std::fs::write(dir.path().join("README.txt"), b"ignore me").unwrap();
+        std::fs::create_dir(dir.path().join("NotATable")).unwrap();
+
+        let reopened = TableStore::open(
+            rt.clone(),
+            dir.path().to_path_buf(),
+            write_config(SyncPolicy::EveryBatch, 100),
+        )
+        .unwrap();
+        assert!(!stale.exists());
+        assert!(reopened.writer("trades").is_some());
+        assert_eq!(reopened.snapshot("trades").unwrap().mem_batches.len(), 1);
+        assert!(reopened.writer("NotATable").is_none());
+        drop(reopened);
+
+        let bad_dir = dir.path().join("BadName");
+        drop(
+            TableWriter::create(
+                rt.clone(),
+                bad_dir,
+                spec,
+                write_config(SyncPolicy::None, 100),
+            )
+            .unwrap(),
+        );
+        assert!(matches!(
+            TableStore::open(
+                rt,
+                dir.path().to_path_buf(),
+                write_config(SyncPolicy::None, 100)
+            ),
+            Err(StorageError::Internal(_))
+        ));
+    }
+}

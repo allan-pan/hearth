@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::fs::File;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
@@ -24,6 +25,12 @@ pub enum SyncPolicy {
     EveryBatch,
     Periodic(Duration),
     None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WriteConfig {
+    pub sync: SyncPolicy,
+    pub flush_rows: NonZeroUsize,
 }
 
 struct ActiveBuffer {
@@ -188,50 +195,49 @@ pub struct TableWriter {
 }
 
 impl TableWriter {
-    pub fn open(
+    pub fn create(
         runtime: Arc<StorageRuntime>,
         dir: PathBuf,
         spec: TableSpec,
-        sync: SyncPolicy,
-        flush_rows: usize,
+        config: WriteConfig,
     ) -> StorageResult<Self> {
-        if flush_rows == 0 {
-            return Err(StorageError::Plan(
-                "flush_rows must be greater than 0".into(),
-            ));
+        if let Some(parent) = dir.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
         }
-        std::fs::create_dir_all(&dir)?;
-        let (manifest, recovered) = ManifestLog::open_or_create(&dir, &spec)?;
-        Self::finish_open(runtime, dir, sync, flush_rows, manifest, recovered)
+        std::fs::create_dir(&dir)?;
+
+        let init = ManifestLog::create(&dir, &spec).and_then(|manifest| {
+            let recovered = ManifestRecovered::empty(spec);
+            Self::finish_open(runtime, dir.clone(), config, manifest, recovered)
+        });
+        if init.is_err() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        init
     }
 
-    pub fn open_existing(
+    pub fn open(
         runtime: Arc<StorageRuntime>,
         dir: PathBuf,
-        sync: SyncPolicy,
-        flush_rows: usize,
+        config: WriteConfig,
     ) -> StorageResult<Self> {
-        if flush_rows == 0 {
-            return Err(StorageError::Plan(
-                "flush_rows must be greater than 0".into(),
-            ));
-        }
         let (manifest, recovered) = ManifestLog::open(&dir)?;
-        Self::finish_open(runtime, dir, sync, flush_rows, manifest, recovered)
+        Self::finish_open(runtime, dir, config, manifest, recovered)
     }
 
     fn finish_open(
         runtime: Arc<StorageRuntime>,
         dir: PathBuf,
-        sync: SyncPolicy,
-        flush_rows: usize,
+        config: WriteConfig,
         manifest: ManifestLog,
         recovered: ManifestRecovered,
     ) -> StorageResult<Self> {
         let active_ids: HashSet<u64> = recovered.files.iter().map(|f| f.id).collect();
         cleanup_orphans(&dir, &active_ids)?;
 
-        let (wal, batches, last_lsn) = match sync {
+        let (wal, batches, last_lsn) = match config.sync {
             SyncPolicy::None => (WalMode::Disabled, Vec::new(), recovered.committed_lsn),
             SyncPolicy::EveryBatch => {
                 let (wal, wal_recovered) = Wal::open(&dir, recovered.committed_lsn)?;
@@ -274,7 +280,7 @@ impl TableWriter {
             runtime,
             dir,
             spec: recovered.spec,
-            flush_rows,
+            flush_rows: config.flush_rows.get(),
             snapshot: RwLock::new(snapshot),
             state: Mutex::new(state),
             cv: Condvar::new(),

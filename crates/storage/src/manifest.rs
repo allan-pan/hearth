@@ -3,6 +3,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use arrow::datatypes::SchemaRef;
 use arrow::ipc::reader::StreamReader;
@@ -40,50 +41,59 @@ pub(crate) struct ManifestRecovered {
     pub(crate) next_file_id: u64,
 }
 
+impl ManifestRecovered {
+    pub(crate) fn empty(spec: TableSpec) -> Self {
+        Self {
+            spec,
+            files: Vec::new(),
+            committed_lsn: 0,
+            next_file_id: 1,
+        }
+    }
+}
+
 pub(crate) struct ManifestLog {
     file: File,
 }
 
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
 impl ManifestLog {
-    pub(crate) fn open_or_create(
-        dir: &Path,
-        spec: &TableSpec,
-    ) -> StorageResult<(Self, ManifestRecovered)> {
-        if dir.join(MANIFEST_FILENAME).exists() {
-            let (manifest, recovered) = Self::open(dir)?;
-            if recovered.spec != *spec {
-                return Err(StorageError::Plan(
-                    "table spec does not match existing manifest".into(),
-                ));
-            }
-            Ok((manifest, recovered))
-        } else {
-            let manifest = Self::create(dir, spec)?;
-            let recovered = ManifestRecovered {
-                spec: spec.clone(),
-                files: Vec::new(),
-                committed_lsn: 0,
-                next_file_id: 1,
-            };
-            Ok((manifest, recovered))
-        }
+    pub(crate) fn exists_in(dir: &Path) -> bool {
+        dir.join(MANIFEST_FILENAME).is_file()
     }
 
     pub(crate) fn create(dir: &Path, spec: &TableSpec) -> StorageResult<Self> {
+        let frame = encode_frame(&encode_init(spec)?)?;
         let path = dir.join(MANIFEST_FILENAME);
-        let file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .read(true)
-            .open(&path)?;
-        let mut log = ManifestLog { file };
-        let payload = encode_init(spec)?;
-        if let Err(err) = log.write_frame(&payload) {
-            drop(log);
-            let _ = std::fs::remove_file(&path);
-            return Err(err);
-        }
-        Ok(log)
+        let temp = dir.join(format!(
+            ".{MANIFEST_FILENAME}.{}-{}.tmp",
+            std::process::id(),
+            NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+
+        let written = (|| -> StorageResult<()> {
+            let mut tmp_file = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&temp)?;
+            tmp_file.write_all(&frame)?;
+            tmp_file.sync_all()?;
+            drop(tmp_file);
+            std::fs::hard_link(&temp, &path)?;
+            Ok(())
+        })();
+        let cleaned = match std::fs::remove_file(&temp) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        };
+        written?;
+        cleaned?;
+
+        let mut file = OpenOptions::new().write(true).read(true).open(&path)?;
+        file.seek(SeekFrom::End(0))?;
+        Ok(ManifestLog { file })
     }
 
     pub(crate) fn open(dir: &Path) -> StorageResult<(Self, ManifestRecovered)> {
@@ -116,17 +126,22 @@ impl ManifestLog {
     }
 
     fn write_frame(&mut self, payload: &[u8]) -> StorageResult<()> {
-        let payload_len = u32::try_from(payload.len())
-            .map_err(|_| StorageError::Internal("manifest record exceeds u32 length".into()))?;
-        let crc = crc32c::crc32c(payload);
-        let mut frame = Vec::with_capacity(FRAME_HEADER_LEN + payload.len());
-        frame.extend_from_slice(&payload_len.to_le_bytes());
-        frame.extend_from_slice(&crc.to_le_bytes());
-        frame.extend_from_slice(payload);
+        let frame = encode_frame(payload)?;
         self.file.write_all(&frame)?;
         self.file.sync_all()?;
         Ok(())
     }
+}
+
+fn encode_frame(payload: &[u8]) -> StorageResult<Vec<u8>> {
+    let payload_len = u32::try_from(payload.len())
+        .map_err(|_| StorageError::Internal("manifest record exceeds u32 length".into()))?;
+    let crc = crc32c::crc32c(payload);
+    let mut frame = Vec::with_capacity(FRAME_HEADER_LEN + payload.len());
+    frame.extend_from_slice(&payload_len.to_le_bytes());
+    frame.extend_from_slice(&crc.to_le_bytes());
+    frame.extend_from_slice(payload);
+    Ok(frame)
 }
 
 fn scan_frames(bytes: &[u8]) -> StorageResult<(Vec<&[u8]>, usize, bool)> {

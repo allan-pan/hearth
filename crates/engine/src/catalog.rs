@@ -1,5 +1,8 @@
 use std::collections::HashMap;
+
+use storage::store::TableStore;
 use storage::table::Snapshot;
+
 pub trait Catalog: Send + Sync {
     fn table(&self, name: &str) -> Option<Snapshot>;
 }
@@ -29,6 +32,12 @@ impl Default for MemoryCatalog {
 impl Catalog for MemoryCatalog {
     fn table(&self, name: &str) -> Option<Snapshot> {
         self.tables.get(name).cloned()
+    }
+}
+
+impl Catalog for TableStore {
+    fn table(&self, name: &str) -> Option<Snapshot> {
+        self.snapshot(name)
     }
 }
 

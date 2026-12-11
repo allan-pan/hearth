@@ -11,6 +11,7 @@ pub mod ingest;
 pub mod plan;
 pub mod runtime;
 pub mod scan;
+pub mod store;
 pub mod stream;
 pub mod table;
 pub mod value;

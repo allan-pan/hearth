@@ -1,5 +1,6 @@
 //! Helpers shared by the storage tests.
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, Int64Array, StringViewArray};
@@ -7,9 +8,17 @@ use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use tempfile::TempDir;
 
+use crate::ingest::{SyncPolicy, WriteConfig};
 use crate::runtime::StorageRuntime;
 use crate::table::Snapshot;
 use crate::write::write_tablefile;
+
+pub(crate) fn write_config(sync: SyncPolicy, flush_rows: usize) -> WriteConfig {
+    WriteConfig {
+        sync,
+        flush_rows: NonZeroUsize::new(flush_rows).unwrap(),
+    }
+}
 
 pub(crate) fn sample_batch() -> RecordBatch {
     let schema = Arc::new(Schema::new(vec![
