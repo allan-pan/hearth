@@ -86,6 +86,31 @@ impl BindScope {
             name: self.schema.field(index).name().clone(),
         })
     }
+
+    pub(super) fn expand_qualified(&self, qualifier: &str) -> EngineResult<Vec<(Expr, String)>> {
+        let result: Vec<(Expr, String)> = self
+            .schema
+            .fields()
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.qualifiers[*i].as_deref() == Some(qualifier))
+            .map(|(index, field)| {
+                (
+                    Expr::Column {
+                        index,
+                        name: field.name().clone(),
+                    },
+                    field.name().clone(),
+                )
+            })
+            .collect();
+        if result.is_empty() {
+            return Err(EngineError::Bind(format!(
+                "table qualifier {qualifier} not found in scope"
+            )));
+        }
+        Ok(result)
+    }
 }
 
 pub fn bind(statements: Vec<Statement>, catalog: &dyn Catalog) -> EngineResult<LogicalPlan> {

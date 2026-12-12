@@ -88,8 +88,12 @@ fn unsupported_from_items_are_rejected() {
 fn unsupported_select_items_are_rejected() {
     let cases = [
         ("select id / 2 from people", "/"),
-        ("select people.* from people", "table.*"),
+        (
+            "select myschema.people.* from people",
+            "more than one qualifier",
+        ),
         ("select * exclude (id) from people", "EXCLUDE"),
+        ("select p.* exclude (id) from people p", "EXCLUDE"),
     ];
     for (sql, expected) in cases {
         let msg = not_supported_message(sql);
@@ -145,4 +149,23 @@ fn qualified_column_errors_and_three_part_identifiers() {
     assert!(bind_error_message("SELECT p.missing FROM people p").contains("missing"));
     assert!(bind_error_message(r#"SELECT p.id FROM people AS "P""#).contains("p"));
     assert!(not_supported_message("SELECT db.p.id FROM people p").contains("more than two"));
+}
+
+#[test]
+fn qualified_wildcard_expands_table_columns_and_rejects_unknown_qualifiers() {
+    assert_eq!(
+        plan_text("SELECT people.* FROM people"),
+        "Project: #0 id, #1 name\n  Scan: people\n"
+    );
+    assert_eq!(
+        plan_text("SELECT P.*, p.id AS extra FROM people AS p"),
+        "Project: #0 id, #1 name, #0 id AS extra\n  Scan: people\n"
+    );
+    assert_eq!(
+        plan_text(r#"SELECT "P".* FROM people AS "P""#),
+        "Project: #0 id, #1 name\n  Scan: people\n"
+    );
+    assert!(bind_error_message("SELECT people.* FROM people p").contains("people"));
+    assert!(bind_error_message("SELECT q.* FROM people p").contains("q"));
+    assert!(bind_error_message(r#"SELECT p.* FROM people AS "P""#).contains("p"));
 }

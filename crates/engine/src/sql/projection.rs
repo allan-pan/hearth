@@ -1,4 +1,7 @@
-use sqlparser::ast::{SelectItem, WildcardAdditionalOptions};
+use sqlparser::ast::{
+    ObjectName, ObjectNamePart, SelectItem, SelectItemQualifiedWildcardKind,
+    WildcardAdditionalOptions,
+};
 
 use super::bind_expr::bind_expr;
 use super::{BindScope, normalize, not_supported, reject_present};
@@ -34,7 +37,32 @@ pub(super) fn bind_projection(
                     exprs.push((column, field.name().clone()));
                 }
             }
-            SelectItem::QualifiedWildcard(..) => return Err(not_supported("table.*")),
+            SelectItem::QualifiedWildcard(kind, options) => {
+                check_wildcard_options(options)?;
+                let qualifier = match kind {
+                    SelectItemQualifiedWildcardKind::ObjectName(ObjectName(parts)) => {
+                        match parts.as_slice() {
+                            [ObjectNamePart::Identifier(ident)] => normalize(ident),
+                            [_] => {
+                                return Err(not_supported(
+                                    "qualified wildcard with non-identifier qualifier",
+                                ));
+                            }
+                            _ => {
+                                return Err(not_supported(
+                                    "qualified wildcard with more than one qualifier",
+                                ));
+                            }
+                        }
+                    }
+                    SelectItemQualifiedWildcardKind::Expr(_) => {
+                        return Err(not_supported(
+                            "qualified wildcard with non-identifier qualifier",
+                        ));
+                    }
+                };
+                exprs.extend(scope.expand_qualified(&qualifier)?);
+            }
             SelectItem::ExprWithAliases { .. } => {
                 return Err(not_supported("multiple aliases for one expression"));
             }
