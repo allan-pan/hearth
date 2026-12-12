@@ -75,16 +75,20 @@ impl BindScope {
     }
 
     pub(super) fn resolve_unqualified(&self, name: &str) -> EngineResult<Expr> {
-        let index = self
+        let mut matches = self
             .schema
             .fields()
             .iter()
-            .position(|f| f.name() == name)
-            .ok_or_else(|| EngineError::Bind(format!("column {name} does not exist")))?;
-        Ok(Expr::Column {
-            index,
-            name: self.schema.field(index).name().clone(),
-        })
+            .enumerate()
+            .filter(|(_, f)| f.name() == name);
+        match (matches.next(), matches.next()) {
+            (None, _) => Err(EngineError::Bind(format!("column {name} does not exist"))),
+            (Some((index, field)), None) => Ok(Expr::Column {
+                index,
+                name: field.name().clone(),
+            }),
+            (Some(_), Some(_)) => Err(EngineError::Bind(format!("ambiguous column {name}"))),
+        }
     }
 
     pub(super) fn expand_qualified(&self, qualifier: &str) -> EngineResult<Vec<(Expr, String)>> {

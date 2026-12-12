@@ -79,6 +79,68 @@ fn order_by_a_column_that_is_not_selected_is_not_supported_yet() {
 }
 
 #[test]
+fn order_by_rejects_ambiguous_output_columns() {
+    let dup = bind_error_message("select id, id from people order by id");
+    assert!(dup.contains("ambiguous") && dup.contains("id"), "{dup:?}");
+
+    let aliased = bind_error_message("select id as x, name as x from people order by x");
+    assert!(
+        aliased.contains("ambiguous") && aliased.contains("x"),
+        "{aliased:?}"
+    );
+
+    assert_eq!(
+        first_line("select id, id from people order by 1"),
+        "Sort: #0 id ASC NULLS LAST"
+    );
+}
+
+#[test]
+fn unqualified_lookup_rejects_ambiguous_columns_across_qualifiers() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("ts", DataType::Int64, false),
+        Field::new("price", DataType::Int64, false),
+        Field::new("ts", DataType::Int64, false),
+        Field::new("bid", DataType::Int64, false),
+    ]));
+    let scope = BindScope {
+        schema,
+        qualifiers: vec![
+            Some("t".to_string()),
+            Some("t".to_string()),
+            Some("q".to_string()),
+            Some("q".to_string()),
+        ],
+    };
+    let err = scope.resolve_unqualified("ts").unwrap_err();
+    assert!(
+        matches!(err, EngineError::Bind(ref msg) if msg.contains("ambiguous") && msg.contains("ts")),
+        "{err:?}"
+    );
+    assert_eq!(
+        scope.resolve_qualified("t", "ts").unwrap(),
+        Expr::Column {
+            index: 0,
+            name: "ts".into()
+        }
+    );
+    assert_eq!(
+        scope.resolve_qualified("q", "ts").unwrap(),
+        Expr::Column {
+            index: 2,
+            name: "ts".into()
+        }
+    );
+    assert_eq!(
+        scope.resolve_unqualified("bid").unwrap(),
+        Expr::Column {
+            index: 3,
+            name: "bid".into()
+        }
+    );
+}
+
+#[test]
 fn order_by_after_group_by_sorts_the_grouped_output() {
     assert_eq!(
         plan_text("select qty, sum(price) as s from items group by qty order by s desc, qty"),

@@ -70,7 +70,10 @@ fn order_expr(expr: ast::Expr, output: &BindScope, projected: &BindScope) -> Eng
                 reject_aggregates(&bound_expr, "ORDER BY")?;
                 Ok(bound_expr)
             }
-            Err(_) if bind_expr(expr, projected).is_ok() => {
+            Err(error)
+                if !matches!(&error, EngineError::Bind(msg) if msg.contains("ambiguous"))
+                    && bind_expr(expr, projected).is_ok() =>
+            {
                 Err(not_supported("ORDER BY a column that is not selected"))
             }
             Err(error) => Err(error),
