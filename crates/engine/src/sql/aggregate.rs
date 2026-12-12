@@ -1,8 +1,7 @@
-use arrow::datatypes::Schema;
 use sqlparser::ast;
 
 use super::bind_expr::bind_expr;
-use super::{Projection, not_supported};
+use super::{BindScope, Projection, not_supported};
 use crate::error::{EngineError, EngineResult};
 use crate::expr::{AggExpr, AggFunc, Expr};
 use crate::logical::{LogicalPlan, aggregate_key_name};
@@ -20,11 +19,11 @@ pub(super) fn bind_aggregation(
     input: LogicalPlan,
     group_by: Vec<ast::Expr>,
     items: Vec<(Expr, String)>,
+    scope: &BindScope,
 ) -> EngineResult<Projection> {
-    let input_schema = input.schema();
     let keys = group_by
         .into_iter()
-        .map(|key| match bind_expr(key, &input_schema)? {
+        .map(|key| match bind_expr(key, scope)? {
             Expr::Literal(value) => Err(not_supported(&format!("GROUP BY {value}"))),
             key => {
                 reject_aggregates(&key, "GROUP BY")?;
@@ -101,7 +100,7 @@ pub(super) fn bind_aggregate(
     func: AggFunc,
     name: &str,
     args: Vec<ast::FunctionArg>,
-    input: &Schema,
+    input: &BindScope,
 ) -> EngineResult<AggExpr> {
     let Ok([arg]) = <[ast::FunctionArg; 1]>::try_from(args) else {
         return Err(EngineError::Bind(format!(
@@ -115,7 +114,7 @@ pub(super) fn bind_aggregate(
         (func, ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(arg))) => {
             let expr = bind_expr(arg, input)?;
             reject_aggregates(&expr, "the argument of an aggregate function")?;
-            let data_type = expr.data_type(input);
+            let data_type = expr.data_type(input.schema());
             if aggregate_type(func, &data_type).is_none() {
                 return Err(EngineError::Bind(format!(
                     "{name} needs a number, got {expr} of type {data_type}"

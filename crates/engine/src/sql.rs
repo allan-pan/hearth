@@ -1,4 +1,5 @@
 //! Binds sqlparser's AST into a `LogicalPlan`.
+use arrow::datatypes::{Schema, SchemaRef};
 use sqlparser::ast::{GroupByExpr, Ident, Query, Select, SelectFlavor, SetExpr, Statement};
 
 use crate::catalog::Catalog;
@@ -21,6 +22,71 @@ use bind_expr::{bind_expr, require_boolean};
 use from::bind_from;
 use order::{bind_limit, bind_order_by};
 use projection::bind_projection;
+
+pub(super) struct BindScope {
+    schema: SchemaRef,
+    qualifiers: Vec<Option<String>>,
+}
+
+impl BindScope {
+    pub(super) fn from_table(schema: SchemaRef, qualifier: String) -> Self {
+        let len = schema.fields().len();
+        Self {
+            schema,
+            qualifiers: vec![Some(qualifier); len],
+        }
+    }
+
+    pub(super) fn unqualified(schema: SchemaRef) -> Self {
+        let len = schema.fields().len();
+        Self {
+            schema,
+            qualifiers: vec![None; len],
+        }
+    }
+
+    pub(super) fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    pub(super) fn resolve_qualified(&self, qualifier: &str, name: &str) -> EngineResult<Expr> {
+        if !self
+            .qualifiers
+            .iter()
+            .any(|q| q.as_deref() == Some(qualifier))
+        {
+            return Err(EngineError::Bind(format!(
+                "table qualifier {qualifier} not found in scope"
+            )));
+        }
+        let (index, field) = self
+            .schema
+            .fields()
+            .iter()
+            .enumerate()
+            .find(|(i, f)| self.qualifiers[*i].as_deref() == Some(qualifier) && f.name() == name)
+            .ok_or_else(|| {
+                EngineError::Bind(format!("column {qualifier}.{name} does not exist"))
+            })?;
+        Ok(Expr::Column {
+            index,
+            name: field.name().clone(),
+        })
+    }
+
+    pub(super) fn resolve_unqualified(&self, name: &str) -> EngineResult<Expr> {
+        let index = self
+            .schema
+            .fields()
+            .iter()
+            .position(|f| f.name() == name)
+            .ok_or_else(|| EngineError::Bind(format!("column {name} does not exist")))?;
+        Ok(Expr::Column {
+            index,
+            name: self.schema.field(index).name().clone(),
+        })
+    }
+}
 
 pub fn bind(statements: Vec<Statement>, catalog: &dyn Catalog) -> EngineResult<LogicalPlan> {
     let count = statements.len();
@@ -71,7 +137,9 @@ fn bind_query(query: Query, catalog: &dyn Catalog) -> EngineResult<LogicalPlan> 
         exprs,
     };
     if let Some(order_by) = order_by {
-        let keys = bind_order_by(order_by, &plan.schema(), &input_schema)?;
+        let output_scope = BindScope::unqualified(plan.schema());
+        let input_scope = BindScope::unqualified(input_schema);
+        let keys = bind_order_by(order_by, &output_scope, &input_scope)?;
         plan = LogicalPlan::Sort {
             input: Box::new(plan),
             keys,
@@ -150,13 +218,12 @@ fn bind_select(select: Select, catalog: &dyn Catalog) -> EngineResult<Projection
     ];
     reject_present(&unsupported)?;
 
-    let scan = bind_from(from, catalog)?;
+    let (scan, scope) = bind_from(from, catalog)?;
     let input = match selection {
         Some(predicate) => {
-            let schema = scan.schema();
-            let predicate = bind_expr(predicate, &schema)?;
+            let predicate = bind_expr(predicate, &scope)?;
             reject_aggregates(&predicate, "WHERE")?;
-            require_boolean(&predicate, &schema, "WHERE")?;
+            require_boolean(&predicate, scope.schema(), "WHERE")?;
             LogicalPlan::Filter {
                 input: Box::new(scan),
                 predicate,
@@ -164,9 +231,9 @@ fn bind_select(select: Select, catalog: &dyn Catalog) -> EngineResult<Projection
         }
         None => scan,
     };
-    let exprs = bind_projection(projection, &input.schema())?;
+    let exprs = bind_projection(projection, &scope)?;
     if !group_by.is_empty() || exprs.iter().any(|(expr, _)| expr.contains_aggregate()) {
-        return bind_aggregation(input, group_by, exprs);
+        return bind_aggregation(input, group_by, exprs, &scope);
     }
     Ok(Projection { input, exprs })
 }

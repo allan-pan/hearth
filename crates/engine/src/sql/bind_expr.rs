@@ -1,16 +1,16 @@
 use arrow::datatypes::{DataType, Schema};
-use sqlparser::ast::{self, Ident, TimezoneInfo};
+use sqlparser::ast::{self, TimezoneInfo};
 
 use super::aggregate::{aggregate_func, bind_aggregate};
 use super::coerce::{coerce_arithmetic, coerce_operands, coerce_pair};
 use super::dates::{bind_interval, bind_time_bucket};
-use super::{normalize, not_supported, reject_present};
+use super::{BindScope, normalize, not_supported, reject_present};
 use crate::error::{EngineError, EngineResult};
 use crate::expr::{BinaryOp, Expr, ScalarValue};
 
-pub(super) fn bind_expr(expr: ast::Expr, input: &Schema) -> EngineResult<Expr> {
+pub(super) fn bind_expr(expr: ast::Expr, input: &BindScope) -> EngineResult<Expr> {
     match expr {
-        ast::Expr::Identifier(ident) => bind_column(&ident, input),
+        ast::Expr::Identifier(ident) => input.resolve_unqualified(&normalize(&ident)),
         ast::Expr::Value(value) => bind_literal(value.into()),
         ast::Expr::BinaryOp { left, op, right } => bind_binary(*left, op, *right, input),
         ast::Expr::Nested(inner) => bind_expr(*inner, input),
@@ -19,7 +19,7 @@ pub(super) fn bind_expr(expr: ast::Expr, input: &Schema) -> EngineResult<Expr> {
             expr,
         } => {
             let expr = bind_expr(*expr, input)?;
-            require_boolean(&expr, input, "NOT")?;
+            require_boolean(&expr, input.schema(), "NOT")?;
             Ok(Expr::Not(Box::new(expr)))
         }
         ast::Expr::UnaryOp {
@@ -44,7 +44,7 @@ pub(super) fn bind_expr(expr: ast::Expr, input: &Schema) -> EngineResult<Expr> {
             for item in items {
                 operands.push(bind_expr(item, input)?);
             }
-            let mut operands = coerce_operands(operands, input)?;
+            let mut operands = coerce_operands(operands, input.schema())?;
             let expr = operands.remove(0);
             Ok(Expr::InList {
                 expr: Box::new(expr),
@@ -80,11 +80,18 @@ pub(super) fn bind_expr(expr: ast::Expr, input: &Schema) -> EngineResult<Expr> {
             (other, _) => Err(not_supported(&format!("the typed string literal {other}"))),
         },
         ast::Expr::Function(function) => bind_function(function, input),
+        ast::Expr::CompoundIdentifier(idents) => match idents.as_slice() {
+            [qualifier, col] => input.resolve_qualified(&normalize(qualifier), &normalize(col)),
+            [single] => input.resolve_unqualified(&normalize(single)),
+            _ => Err(not_supported(
+                "multi-part identifiers with more than two parts",
+            )),
+        },
         other => Err(not_supported(&format!("the expression {other}"))),
     }
 }
 
-fn bind_function(function: ast::Function, input: &Schema) -> EngineResult<Expr> {
+fn bind_function(function: ast::Function, input: &BindScope) -> EngineResult<Expr> {
     let (name, args) = unpack_function(function)?;
     if let Some(func) = aggregate_func(&name) {
         return Ok(Expr::Aggregate(Box::new(bind_aggregate(
@@ -140,19 +147,6 @@ fn unpack_function(function: ast::Function) -> EngineResult<(String, Vec<ast::Fu
     Ok((name, args))
 }
 
-fn bind_column(ident: &Ident, input: &Schema) -> EngineResult<Expr> {
-    let name = normalize(ident);
-    let index = input
-        .fields()
-        .iter()
-        .position(|f| *f.name() == name)
-        .ok_or_else(|| EngineError::Bind(format!("column {name} does not exist")))?;
-    Ok(Expr::Column {
-        index,
-        name: input.field(index).name().clone(),
-    })
-}
-
 fn bind_literal(value: ast::Value) -> EngineResult<Expr> {
     match value {
         ast::Value::Number(s, _) => {
@@ -191,7 +185,7 @@ fn bind_binary(
     left: ast::Expr,
     op: ast::BinaryOperator,
     right: ast::Expr,
-    input: &Schema,
+    input: &BindScope,
 ) -> EngineResult<Expr> {
     use ast::BinaryOperator::{Minus, Plus};
     let (left, op, right) = match (left, op, right) {
@@ -226,14 +220,14 @@ fn bind_binary(
     };
     let (left, right) = match op {
         BinaryOp::And | BinaryOp::Or => {
-            require_boolean(&left, input, &op.to_string())?;
-            require_boolean(&right, input, &op.to_string())?;
+            require_boolean(&left, input.schema(), &op.to_string())?;
+            require_boolean(&right, input.schema(), &op.to_string())?;
             (left, right)
         }
         BinaryOp::Add | BinaryOp::Subtract | BinaryOp::Multiply => {
-            coerce_arithmetic(op, left, right, input)?
+            coerce_arithmetic(op, left, right, input.schema())?
         }
-        _ => coerce_pair(left, right, input)?,
+        _ => coerce_pair(left, right, input.schema())?,
     };
     Ok(Expr::Binary {
         left: Box::new(left),
@@ -242,7 +236,7 @@ fn bind_binary(
     })
 }
 
-fn bind_is_null(expr: ast::Expr, negated: bool, input: &Schema) -> EngineResult<Expr> {
+fn bind_is_null(expr: ast::Expr, negated: bool, input: &BindScope) -> EngineResult<Expr> {
     Ok(Expr::IsNull {
         expr: Box::new(bind_expr(expr, input)?),
         negated,
@@ -254,14 +248,14 @@ fn bind_between(
     negated: bool,
     low: ast::Expr,
     high: ast::Expr,
-    input: &Schema,
+    input: &BindScope,
 ) -> EngineResult<Expr> {
     let operands = vec![
         bind_expr(expr, input)?,
         bind_expr(low, input)?,
         bind_expr(high, input)?,
     ];
-    let [expr, low, high] = <[Expr; 3]>::try_from(coerce_operands(operands, input)?)
+    let [expr, low, high] = <[Expr; 3]>::try_from(coerce_operands(operands, input.schema())?)
         .expect("coerce_operands keeps the expression count");
     let (low_op, join_op, high_op) = if negated {
         (BinaryOp::Lt, BinaryOp::Or, BinaryOp::Gt)

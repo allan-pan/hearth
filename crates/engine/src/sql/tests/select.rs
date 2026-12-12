@@ -71,7 +71,7 @@ fn unsupported_from_items_are_rejected() {
         ("select 1", "without FROM"),
         ("select id from people, people", "more than one table"),
         ("select id from people join people on true", "JOIN"),
-        ("select id from people p", "alias"),
+        ("select id from people as p(a, b)", "column alias"),
         ("select id from myschema.people", "qualified"),
         (
             "select id from (select id from people)",
@@ -104,4 +104,45 @@ fn only_a_single_query_statement_is_accepted() {
             .contains("2 statements")
     );
     assert!(not_supported_message("delete from people").contains("other than SELECT"));
+}
+
+#[test]
+fn table_aliases_and_qualified_columns_bind_in_select_where_and_group_by() {
+    assert_eq!(
+        plan_text("SELECT p.name, p.id FROM people p WHERE p.id > 1"),
+        concat!(
+            "Project: #1 name, #0 id\n",
+            "  Filter: #0 id > 1\n",
+            "    Scan: people\n",
+        )
+    );
+    assert_eq!(
+        plan_text("SELECT P.name, SUM(P.id) FROM people AS p GROUP BY P.name"),
+        concat!(
+            "Project: #0 name, #1 SUM(#0 id) AS SUM(P.id)\n",
+            "  Aggregate: group by [#1 name], aggregates [SUM(#0 id)]\n",
+            "    Scan: people\n",
+        )
+    );
+    assert_eq!(
+        plan_text("SELECT people.name FROM people WHERE people.id = 1"),
+        concat!(
+            "Project: #1 name\n",
+            "  Filter: #0 id = 1\n",
+            "    Scan: people\n",
+        )
+    );
+    assert_eq!(
+        plan_text(r#"SELECT "P".name FROM people AS "P""#),
+        "Project: #1 name\n  Scan: people\n"
+    );
+}
+
+#[test]
+fn qualified_column_errors_and_three_part_identifiers() {
+    assert!(bind_error_message("SELECT people.id FROM people p").contains("people"));
+    assert!(bind_error_message("SELECT q.id FROM people p").contains("q"));
+    assert!(bind_error_message("SELECT p.missing FROM people p").contains("missing"));
+    assert!(bind_error_message(r#"SELECT p.id FROM people AS "P""#).contains("p"));
+    assert!(not_supported_message("SELECT db.p.id FROM people p").contains("more than two"));
 }

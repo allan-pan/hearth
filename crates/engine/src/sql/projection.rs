@@ -1,21 +1,20 @@
-use arrow::datatypes::Schema;
 use sqlparser::ast::{SelectItem, WildcardAdditionalOptions};
 
 use super::bind_expr::bind_expr;
-use super::{normalize, not_supported, reject_present};
+use super::{BindScope, normalize, not_supported, reject_present};
 use crate::error::EngineResult;
 use crate::expr::Expr;
 
 pub(super) fn bind_projection(
     projection: Vec<SelectItem>,
-    schema: &Schema,
+    scope: &BindScope,
 ) -> EngineResult<Vec<(Expr, String)>> {
     let mut exprs = Vec::with_capacity(projection.len());
     for item in projection {
         match item {
             SelectItem::UnnamedExpr(expr) => {
                 let text = expr.to_string();
-                let expr = bind_expr(expr, schema)?;
+                let expr = bind_expr(expr, scope)?;
                 let name = match &expr {
                     Expr::Column { name, .. } => name.clone(),
                     _ => text,
@@ -23,11 +22,11 @@ pub(super) fn bind_projection(
                 exprs.push((expr, name));
             }
             SelectItem::ExprWithAlias { expr, alias } => {
-                exprs.push((bind_expr(expr, schema)?, normalize(&alias)));
+                exprs.push((bind_expr(expr, scope)?, normalize(&alias)));
             }
             SelectItem::Wildcard(options) => {
                 check_wildcard_options(options)?;
-                for (index, field) in schema.fields().iter().enumerate() {
+                for (index, field) in scope.schema().fields().iter().enumerate() {
                     let column = Expr::Column {
                         index,
                         name: field.name().clone(),

@@ -304,6 +304,17 @@ fn time_bucket_binds_shorthand_and_sql_intervals_and_groups() {
             lit(ScalarValue::TimestampNanos(0))
         )
     );
+    assert_eq!(
+        ticks_predicate("time_bucket(INTERVAL '1 minute', ts) = timestamp '1970-01-01 00:00:00'"),
+        binary(
+            Expr::TimeBucket {
+                interval: PositiveNanos::new(60_000_000_000).unwrap(),
+                expr: Box::new(ticks_ts()),
+            },
+            BinaryOp::Eq,
+            lit(ScalarValue::TimestampNanos(0))
+        )
+    );
     // Date32 column coerces to Timestamp(Nanosecond, None) inside time_bucket.
     assert_eq!(
         orders_predicate("time_bucket('1d', shipdate) = timestamp '1994-01-01 00:00:00'"),

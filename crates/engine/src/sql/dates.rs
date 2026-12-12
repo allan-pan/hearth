@@ -1,9 +1,9 @@
-use arrow::datatypes::{Date32Type, IntervalDayTimeType, Schema};
+use arrow::datatypes::{Date32Type, IntervalDayTimeType};
 use sqlparser::ast::{self, DateTimeField};
 
 use super::bind_expr::bind_expr;
 use super::coerce::coerce_to;
-use super::not_supported;
+use super::{BindScope, not_supported};
 use crate::error::{EngineError, EngineResult};
 use crate::expr::{Expr, Interval, PositiveNanos, ScalarValue};
 use crate::types::{TIMESTAMP_NANOS, is_timestamp_nanos};
@@ -25,10 +25,10 @@ pub(super) fn bind_interval(
     target_expr: ast::Expr,
     subtract: bool,
     interval: ast::Interval,
-    input: &Schema,
+    input: &BindScope,
 ) -> EngineResult<Expr> {
     let target = bind_expr(target_expr, input)?;
-    if is_timestamp_nanos(&target.data_type(input)) {
+    if is_timestamp_nanos(&target.data_type(input.schema())) {
         let interval = to_timestamp_interval(parse_sql_interval(&interval, subtract)?)?;
         return Ok(Expr::AddInterval {
             expr: Box::new(target),
@@ -59,7 +59,10 @@ pub(super) fn bind_interval(
     Ok(Expr::Literal(ScalarValue::Date32(days)))
 }
 
-pub(super) fn bind_time_bucket(args: Vec<ast::FunctionArg>, input: &Schema) -> EngineResult<Expr> {
+pub(super) fn bind_time_bucket(
+    args: Vec<ast::FunctionArg>,
+    input: &BindScope,
+) -> EngineResult<Expr> {
     let Ok([interval_arg, ts_arg]) = <[ast::FunctionArg; 2]>::try_from(args) else {
         return Err(EngineError::Bind(
             "time_bucket takes exactly two arguments".to_string(),
@@ -79,7 +82,7 @@ pub(super) fn bind_time_bucket(args: Vec<ast::FunctionArg>, input: &Schema) -> E
     let ts = coerce_to(
         bind_expr(ts_expr, input)?,
         &TIMESTAMP_NANOS,
-        input,
+        input.schema(),
         "time_bucket",
     )?;
     Ok(Expr::TimeBucket {
@@ -115,6 +118,78 @@ fn parse_bucket_interval(expr: ast::Expr) -> EngineResult<PositiveNanos> {
     })
 }
 
+#[derive(Clone, Copy)]
+enum IntervalUnit {
+    Nanosecond,
+    Microsecond,
+    Millisecond,
+    Second,
+    Minute,
+    Hour,
+    Day,
+    Month,
+    Year,
+}
+
+impl IntervalUnit {
+    fn from_field(field: &DateTimeField) -> Option<Self> {
+        match field {
+            DateTimeField::Nanosecond | DateTimeField::Nanoseconds => Some(Self::Nanosecond),
+            DateTimeField::Microsecond | DateTimeField::Microseconds => Some(Self::Microsecond),
+            DateTimeField::Millisecond | DateTimeField::Milliseconds => Some(Self::Millisecond),
+            DateTimeField::Second | DateTimeField::Seconds => Some(Self::Second),
+            DateTimeField::Minute | DateTimeField::Minutes => Some(Self::Minute),
+            DateTimeField::Hour | DateTimeField::Hours => Some(Self::Hour),
+            DateTimeField::Day | DateTimeField::Days => Some(Self::Day),
+            DateTimeField::Month | DateTimeField::Months => Some(Self::Month),
+            DateTimeField::Year | DateTimeField::Years => Some(Self::Year),
+            _ => None,
+        }
+    }
+
+    fn from_shorthand(unit: &str) -> Option<Self> {
+        match unit {
+            "ns" => Some(Self::Nanosecond),
+            "us" => Some(Self::Microsecond),
+            "ms" => Some(Self::Millisecond),
+            "s" => Some(Self::Second),
+            "m" => Some(Self::Minute),
+            "h" => Some(Self::Hour),
+            "d" => Some(Self::Day),
+            _ => None,
+        }
+    }
+
+    fn from_sql_name(unit: &str) -> Option<Self> {
+        let lower = unit.to_ascii_lowercase();
+        Self::from_shorthand(&lower).or(match lower.as_str() {
+            "nanosecond" | "nanoseconds" => Some(Self::Nanosecond),
+            "microsecond" | "microseconds" => Some(Self::Microsecond),
+            "millisecond" | "milliseconds" => Some(Self::Millisecond),
+            "second" | "seconds" => Some(Self::Second),
+            "minute" | "minutes" => Some(Self::Minute),
+            "hour" | "hours" => Some(Self::Hour),
+            "day" | "days" => Some(Self::Day),
+            "month" | "months" => Some(Self::Month),
+            "year" | "years" => Some(Self::Year),
+            _ => None,
+        })
+    }
+
+    fn nanos(self) -> Option<i64> {
+        match self {
+            Self::Nanosecond => Some(1),
+            Self::Microsecond => Some(NANOS_PER_MICRO),
+            Self::Millisecond => Some(NANOS_PER_MILLI),
+            Self::Second => Some(NANOS_PER_SECOND),
+            Self::Minute => Some(NANOS_PER_MINUTE),
+            Self::Hour => Some(NANOS_PER_HOUR),
+            Self::Day => Some(NANOS_PER_DAY),
+            Self::Month | Self::Year => None,
+        }
+    }
+}
+
 fn parse_duration_shorthand(text: &str) -> EngineResult<i64> {
     let invalid = || {
         EngineError::Bind(format!(
@@ -128,16 +203,9 @@ fn parse_duration_shorthand(text: &str) -> EngineResult<i64> {
     if digits.is_empty() {
         return Err(invalid());
     }
-    let scale = match unit {
-        "ns" => 1,
-        "us" => NANOS_PER_MICRO,
-        "ms" => NANOS_PER_MILLI,
-        "s" => NANOS_PER_SECOND,
-        "m" => NANOS_PER_MINUTE,
-        "h" => NANOS_PER_HOUR,
-        "d" => NANOS_PER_DAY,
-        _ => return Err(invalid()),
-    };
+    let scale = IntervalUnit::from_shorthand(unit)
+        .and_then(IntervalUnit::nanos)
+        .ok_or_else(invalid)?;
     let amount = digits.parse::<i64>().map_err(|_| invalid())?;
     amount
         .checked_mul(scale)
@@ -169,43 +237,56 @@ fn parse_sql_interval(interval: &ast::Interval, subtract: bool) -> EngineResult<
     {
         return Err(unsupported());
     }
-    let amount = match value.as_ref() {
-        ast::Expr::Value(ast::ValueWithSpan {
-            value: ast::Value::SingleQuotedString(text) | ast::Value::Number(text, _),
-            ..
-        }) => text.trim().parse::<i64>().ok(),
-        _ => None,
-    }
-    .ok_or_else(unsupported)?;
+    let (amount, unit) = match (value.as_ref(), leading_field) {
+        (
+            ast::Expr::Value(ast::ValueWithSpan {
+                value: ast::Value::SingleQuotedString(text) | ast::Value::Number(text, _),
+                ..
+            }),
+            Some(field),
+        ) => (
+            text.trim().parse::<i64>().map_err(|_| unsupported())?,
+            IntervalUnit::from_field(field).ok_or_else(unsupported)?,
+        ),
+        (
+            ast::Expr::Value(ast::ValueWithSpan {
+                value: ast::Value::SingleQuotedString(text),
+                ..
+            }),
+            None,
+        ) => parse_quoted_interval(text).ok_or_else(unsupported)?,
+        _ => return Err(unsupported()),
+    };
     let amount = if subtract {
         amount.checked_neg().ok_or_else(overflow)?
     } else {
         amount
     };
-    let scaled_nanos = |unit_nanos: i64| {
-        amount
-            .checked_mul(unit_nanos)
-            .map(SqlInterval::SubDayNanos)
-            .ok_or_else(overflow)
-    };
-    match leading_field.as_ref().ok_or_else(unsupported)? {
-        DateTimeField::Nanosecond | DateTimeField::Nanoseconds => scaled_nanos(1),
-        DateTimeField::Microsecond | DateTimeField::Microseconds => scaled_nanos(NANOS_PER_MICRO),
-        DateTimeField::Millisecond | DateTimeField::Milliseconds => scaled_nanos(NANOS_PER_MILLI),
-        DateTimeField::Second | DateTimeField::Seconds => scaled_nanos(NANOS_PER_SECOND),
-        DateTimeField::Minute | DateTimeField::Minutes => scaled_nanos(NANOS_PER_MINUTE),
-        DateTimeField::Hour | DateTimeField::Hours => scaled_nanos(NANOS_PER_HOUR),
-        DateTimeField::Day | DateTimeField::Days => i32::try_from(amount)
+    match unit {
+        IntervalUnit::Day => i32::try_from(amount)
             .map(SqlInterval::Days)
             .map_err(|_| overflow()),
-        DateTimeField::Month | DateTimeField::Months => i32::try_from(amount)
+        IntervalUnit::Month => i32::try_from(amount)
             .map(SqlInterval::Months)
             .map_err(|_| overflow()),
-        DateTimeField::Year | DateTimeField::Years => amount
+        IntervalUnit::Year => amount
             .checked_mul(12)
             .and_then(|m| i32::try_from(m).ok())
             .map(SqlInterval::Months)
             .ok_or_else(overflow),
-        _ => Err(unsupported()),
+        sub_day => amount
+            .checked_mul(sub_day.nanos().expect("sub-day unit has nanos"))
+            .map(SqlInterval::SubDayNanos)
+            .ok_or_else(overflow),
     }
+}
+
+fn parse_quoted_interval(text: &str) -> Option<(i64, IntervalUnit)> {
+    let mut parts = text.split_whitespace();
+    let amount = parts.next()?.parse::<i64>().ok()?;
+    let unit = IntervalUnit::from_sql_name(parts.next()?)?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((amount, unit))
 }

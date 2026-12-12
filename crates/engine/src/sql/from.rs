@@ -1,6 +1,6 @@
-use sqlparser::ast::{ObjectName, ObjectNamePart, TableFactor, TableWithJoins};
+use sqlparser::ast::{ObjectName, ObjectNamePart, TableAlias, TableFactor, TableWithJoins};
 
-use super::{normalize, not_supported, reject_present};
+use super::{BindScope, normalize, not_supported, reject_present};
 use crate::catalog::Catalog;
 use crate::error::{EngineError, EngineResult};
 use crate::logical::LogicalPlan;
@@ -8,7 +8,7 @@ use crate::logical::LogicalPlan;
 pub(super) fn bind_from(
     from: Vec<TableWithJoins>,
     catalog: &dyn Catalog,
-) -> EngineResult<LogicalPlan> {
+) -> EngineResult<(LogicalPlan, BindScope)> {
     let count = from.len();
     let Ok([TableWithJoins { relation, joins }]) = <[TableWithJoins; 1]>::try_from(from) else {
         return Err(match count {
@@ -37,7 +37,6 @@ pub(super) fn bind_from(
         return Err(not_supported("FROM items other than a table name"));
     };
     let unsupported = [
-        ("table aliases", alias.is_some()),
         ("table functions", args.is_some()),
         ("table hints", !with_hints.is_empty()),
         ("time travel (FOR SYSTEM_TIME)", version.is_some()),
@@ -49,16 +48,34 @@ pub(super) fn bind_from(
         ("ONLY / table inheritance", inheritance.is_some()),
     ];
     reject_present(&unsupported)?;
-
     let table = table_name(name)?;
+    let qualifier = match alias {
+        Some(TableAlias {
+            explicit: _,
+            name,
+            columns,
+            at,
+        }) => {
+            reject_present(&[
+                ("table column aliases", !columns.is_empty()),
+                ("AT aliases", at.is_some()),
+            ])?;
+            normalize(&name)
+        }
+        None => table.clone(),
+    };
     let snapshot = catalog
         .table(&table)
         .ok_or_else(|| EngineError::Bind(format!("table {table} does not exist")))?;
-    Ok(LogicalPlan::Scan {
-        table,
-        snapshot,
-        projection: None,
-    })
+    let schema = snapshot.schema.clone();
+    Ok((
+        LogicalPlan::Scan {
+            table,
+            snapshot,
+            projection: None,
+        },
+        BindScope::from_table(schema, qualifier),
+    ))
 }
 
 fn table_name(name: ObjectName) -> EngineResult<String> {

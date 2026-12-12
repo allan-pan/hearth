@@ -1,13 +1,12 @@
 use crate::error::{EngineError, EngineResult};
 use crate::expr::{Expr, SortKey};
-use crate::sql::{bind_expr, not_supported, reject_aggregates};
-use arrow::datatypes::Schema;
+use crate::sql::{BindScope, bind_expr, not_supported, reject_aggregates};
 use sqlparser::ast;
 
 pub(super) fn bind_order_by(
     order_by: ast::OrderBy,
-    output: &Schema,
-    projected: &Schema,
+    output: &BindScope,
+    projected: &BindScope,
 ) -> EngineResult<Vec<SortKey>> {
     let ast::OrderBy { kind, interpolate } = order_by;
     if interpolate.is_some() {
@@ -23,7 +22,11 @@ pub(super) fn bind_order_by(
         .collect()
 }
 
-fn sort_key(item: ast::OrderByExpr, output: &Schema, projected: &Schema) -> EngineResult<SortKey> {
+fn sort_key(
+    item: ast::OrderByExpr,
+    output: &BindScope,
+    projected: &BindScope,
+) -> EngineResult<SortKey> {
     let ast::OrderByExpr {
         expr,
         options: ast::OrderByOptions { sort, nulls_first },
@@ -48,15 +51,15 @@ fn sort_key(item: ast::OrderByExpr, output: &Schema, projected: &Schema) -> Engi
     })
 }
 
-fn order_expr(expr: ast::Expr, output: &Schema, projected: &Schema) -> EngineResult<Expr> {
+fn order_expr(expr: ast::Expr, output: &BindScope, projected: &BindScope) -> EngineResult<Expr> {
     match expr {
         ast::Expr::Value(ast::ValueWithSpan {
             value: ast::Value::Number(n, _),
             ..
         }) => match n.parse::<usize>() {
-            Ok(pos) if (1..=output.fields().len()).contains(&pos) => Ok(Expr::Column {
+            Ok(pos) if (1..=output.schema().fields().len()).contains(&pos) => Ok(Expr::Column {
                 index: pos - 1,
-                name: output.field(pos - 1).name().clone(),
+                name: output.schema().field(pos - 1).name().clone(),
             }),
             _ => Err(EngineError::Bind(format!(
                 "ORDER BY position must be a positive integer within range, got {n}"
