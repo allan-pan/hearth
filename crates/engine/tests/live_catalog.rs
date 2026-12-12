@@ -34,7 +34,7 @@ fn tick_spec() -> TableSpec {
 }
 
 fn make_tick_batch(schema: &SchemaRef, start_id: i64, count: usize) -> RecordBatch {
-    let base_ts: i64 = 1_700_000_000_000_000_000;
+    let base_ts: i64 = 1_700_000_040_000_000_000;
     let symbols: Vec<&str> = (0..count)
         .map(|i| match (start_id as usize + i) % 4 {
             0 => "AAPL",
