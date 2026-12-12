@@ -69,17 +69,6 @@ impl LogicalPlan {
         }
     }
 
-    pub fn input(&self) -> Option<&LogicalPlan> {
-        match self {
-            LogicalPlan::Scan { .. } => None,
-            LogicalPlan::Project { input, .. }
-            | LogicalPlan::Filter { input, .. }
-            | LogicalPlan::Aggregate { input, .. }
-            | LogicalPlan::Sort { input, .. }
-            | LogicalPlan::Limit { input, .. } => Some(input),
-        }
-    }
-
     pub fn map_children(self, mut f: impl FnMut(LogicalPlan) -> LogicalPlan) -> LogicalPlan {
         match self {
             LogicalPlan::Scan { .. } => self,

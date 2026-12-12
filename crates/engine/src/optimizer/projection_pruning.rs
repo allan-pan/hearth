@@ -2,7 +2,8 @@
 
 use std::collections::BTreeSet;
 
-use arrow::datatypes::{DataType, Schema};
+use arrow::datatypes::{DataType, Schema, SchemaRef};
+use storage::table::Snapshot;
 
 use crate::error::EngineResult;
 use crate::expr::Expr;
@@ -24,64 +25,30 @@ impl Rule for ProjectionPruning {
 enum OutputChange {
     None,
     Reindexed(Vec<usize>),
-    Renamed,
+    Renamed(SchemaRef),
 }
 
 fn prune(plan: LogicalPlan, required: Option<BTreeSet<usize>>) -> (LogicalPlan, OutputChange) {
-    if let LogicalPlan::Scan { .. } = &plan {
-        return prune_scan(plan, required);
+    match plan {
+        LogicalPlan::Scan {
+            table,
+            snapshot,
+            projection,
+        } => prune_scan(table, snapshot, projection, required),
+        plan @ (LogicalPlan::Project { .. }
+        | LogicalPlan::Filter { .. }
+        | LogicalPlan::Aggregate { .. }
+        | LogicalPlan::Sort { .. }
+        | LogicalPlan::Limit { .. }) => prune_unary(plan, required),
     }
-
-    let resets_schema = matches!(
-        plan,
-        LogicalPlan::Project { .. } | LogicalPlan::Aggregate { .. }
-    );
-    let mut child_required = if resets_schema {
-        Some(BTreeSet::new())
-    } else {
-        required
-    };
-    if let Some(ref mut cols) = child_required {
-        plan.visit_exprs(|expr| expr.collect_columns(cols));
-    }
-
-    let mut child_change = OutputChange::None;
-    let plan = plan.map_children(|child| {
-        let (pruned, change) = prune(child, child_required.take());
-        child_change = change;
-        pruned
-    });
-
-    let plan = match &child_change {
-        OutputChange::None => plan,
-        OutputChange::Reindexed(kept) => plan.map_exprs(|expr| remap_expr(expr, kept)),
-        OutputChange::Renamed => {
-            let input_schema = plan
-                .input()
-                .expect("non-scan logical plan has an input")
-                .schema();
-            plan.map_exprs(|expr| refresh_names(expr, &input_schema))
-        }
-    };
-
-    let out_change = match (&plan, child_change) {
-        (LogicalPlan::Project { .. }, _) => OutputChange::None,
-        (LogicalPlan::Aggregate { .. }, OutputChange::None) => OutputChange::None,
-        (LogicalPlan::Aggregate { .. }, _) => OutputChange::Renamed,
-        (_, change) => change,
-    };
-    (plan, out_change)
 }
 
-fn prune_scan(plan: LogicalPlan, required: Option<BTreeSet<usize>>) -> (LogicalPlan, OutputChange) {
-    let LogicalPlan::Scan {
-        table,
-        snapshot,
-        projection,
-    } = plan
-    else {
-        unreachable!("prune_scan called on non-Scan plan");
-    };
+fn prune_scan(
+    table: String,
+    snapshot: Snapshot,
+    projection: Option<Vec<usize>>,
+    required: Option<BTreeSet<usize>>,
+) -> (LogicalPlan, OutputChange) {
     let Some(mut required) = required else {
         return (
             LogicalPlan::Scan {
@@ -127,6 +94,49 @@ fn prune_scan(plan: LogicalPlan, required: Option<BTreeSet<usize>>) -> (LogicalP
         },
         OutputChange::Reindexed(kept),
     )
+}
+
+fn prune_unary(
+    plan: LogicalPlan,
+    required: Option<BTreeSet<usize>>,
+) -> (LogicalPlan, OutputChange) {
+    let resets_schema = matches!(
+        plan,
+        LogicalPlan::Project { .. } | LogicalPlan::Aggregate { .. }
+    );
+    let mut child_required = if resets_schema {
+        Some(BTreeSet::new())
+    } else {
+        required
+    };
+
+    if let Some(ref mut cols) = child_required {
+        plan.visit_exprs(|expr| expr.collect_columns(cols));
+    }
+
+    let mut child_change = OutputChange::None;
+    let plan = plan.map_children(|child| {
+        let (pruned, change) = prune(child, child_required.take());
+        child_change = change;
+        pruned
+    });
+
+    let plan = match &child_change {
+        OutputChange::None => plan,
+        OutputChange::Reindexed(kept) => plan.map_exprs(|expr| remap_expr(expr, kept)),
+        OutputChange::Renamed(input_schema) => {
+            plan.map_exprs(|expr| refresh_names(expr, input_schema))
+        }
+    };
+
+    let out_change = match (&plan, child_change) {
+        (LogicalPlan::Project { .. }, _) | (LogicalPlan::Aggregate { .. }, OutputChange::None) => {
+            OutputChange::None
+        }
+        (LogicalPlan::Aggregate { .. }, _) => OutputChange::Renamed(plan.schema()),
+        (_, change) => change,
+    };
+    (plan, out_change)
 }
 
 fn remap_expr(expr: Expr, kept: &[usize]) -> Expr {
