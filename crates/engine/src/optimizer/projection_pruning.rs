@@ -6,7 +6,7 @@ use arrow::datatypes::{DataType, Schema, SchemaRef};
 use storage::table::Snapshot;
 
 use crate::error::EngineResult;
-use crate::expr::Expr;
+use crate::expr::{AggExpr, Expr, SortKey};
 use crate::logical::LogicalPlan;
 use crate::optimizer::Rule;
 
@@ -40,6 +40,10 @@ fn prune(plan: LogicalPlan, required: Option<BTreeSet<usize>>) -> (LogicalPlan, 
         | LogicalPlan::Aggregate { .. }
         | LogicalPlan::Sort { .. }
         | LogicalPlan::Limit { .. }) => prune_unary(plan, required),
+        plan @ LogicalPlan::AsofJoin(_) => (
+            plan.map_children(|child| prune(child, None).0),
+            OutputChange::None,
+        ),
     }
 }
 
@@ -111,7 +115,7 @@ fn prune_unary(
     };
 
     if let Some(ref mut cols) = child_required {
-        plan.visit_exprs(|expr| expr.collect_columns(cols));
+        visit_unary_exprs(&plan, |expr| expr.collect_columns(cols));
     }
 
     let mut child_change = OutputChange::None;
@@ -123,9 +127,9 @@ fn prune_unary(
 
     let plan = match &child_change {
         OutputChange::None => plan,
-        OutputChange::Reindexed(kept) => plan.map_exprs(|expr| remap_expr(expr, kept)),
+        OutputChange::Reindexed(kept) => map_unary_exprs(plan, |expr| remap_expr(expr, kept)),
         OutputChange::Renamed(input_schema) => {
-            plan.map_exprs(|expr| refresh_names(expr, input_schema))
+            map_unary_exprs(plan, |expr| refresh_names(expr, input_schema))
         }
     };
 
@@ -137,6 +141,88 @@ fn prune_unary(
         (_, change) => change,
     };
     (plan, out_change)
+}
+
+fn visit_unary_exprs(plan: &LogicalPlan, mut f: impl FnMut(&Expr)) {
+    match plan {
+        LogicalPlan::Filter { predicate, .. } => f(predicate),
+        LogicalPlan::Project { exprs, .. } => {
+            for (expr, _) in exprs {
+                f(expr);
+            }
+        }
+        LogicalPlan::Aggregate {
+            group_by,
+            aggregates,
+            ..
+        } => {
+            for expr in group_by {
+                f(expr);
+            }
+            for agg in aggregates {
+                if let AggExpr::Call { expr, .. } = agg {
+                    f(expr);
+                }
+            }
+        }
+        LogicalPlan::Sort { keys, .. } => {
+            for key in keys {
+                f(&key.expr);
+            }
+        }
+        LogicalPlan::Limit { .. } => {}
+        LogicalPlan::Scan { .. } | LogicalPlan::AsofJoin(_) => {
+            unreachable!("visit_unary_exprs only handles unary plans")
+        }
+    }
+}
+
+fn map_unary_exprs(plan: LogicalPlan, mut f: impl FnMut(Expr) -> Expr) -> LogicalPlan {
+    match plan {
+        LogicalPlan::Filter { input, predicate } => LogicalPlan::Filter {
+            input,
+            predicate: f(predicate),
+        },
+        LogicalPlan::Project { input, exprs } => LogicalPlan::Project {
+            input,
+            exprs: exprs
+                .into_iter()
+                .map(|(expr, alias)| (f(expr), alias))
+                .collect(),
+        },
+        LogicalPlan::Aggregate {
+            input,
+            group_by,
+            aggregates,
+        } => LogicalPlan::Aggregate {
+            input,
+            group_by: group_by.into_iter().map(&mut f).collect(),
+            aggregates: aggregates
+                .into_iter()
+                .map(|agg| match agg {
+                    AggExpr::CountAll => AggExpr::CountAll,
+                    AggExpr::Call { func, expr } => AggExpr::Call {
+                        func,
+                        expr: f(expr),
+                    },
+                })
+                .collect(),
+        },
+        LogicalPlan::Sort { input, keys } => LogicalPlan::Sort {
+            input,
+            keys: keys
+                .into_iter()
+                .map(|key| SortKey {
+                    expr: f(key.expr),
+                    ..key
+                })
+                .collect(),
+        },
+        LogicalPlan::Limit { .. } => plan,
+        LogicalPlan::Scan { .. } | LogicalPlan::AsofJoin(_) => {
+            unreachable!("map_unary_exprs only handles unary plans")
+        }
+    }
 }
 
 fn remap_expr(expr: Expr, kept: &[usize]) -> Expr {
@@ -455,6 +541,40 @@ mod tests {
                 "  Aggregate: group by [], aggregates [SUM(#1 l_extendedprice * #2 l_discount)]\n",
                 "    Filter: #3 l_shipdate >= date '1994-01-01' AND #0 l_quantity < 24.00\n",
                 "      Scan: lineitem [l_quantity, l_extendedprice, l_discount, l_shipdate]\n",
+            )
+        );
+    }
+
+    #[test]
+    fn asof_join_is_a_barrier_that_still_prunes_projects_inside_children() {
+        use crate::logical::{AsofJoin, AsofJoinType, AsofMatchOp};
+
+        let left = LogicalPlan::Project {
+            input: Box::new(scan_items()),
+            exprs: vec![(col(1, "id"), "id".into())],
+        };
+        let right = scan_items();
+        let join = LogicalPlan::AsofJoin(Box::new(AsofJoin {
+            left,
+            right,
+            join_type: AsofJoinType::Inner,
+            eq_keys: Vec::new(),
+            match_op: AsofMatchOp::GtEq,
+            left_timestamp: col(0, "id"),
+            right_timestamp: col(1, "id"),
+        }));
+        let plan = LogicalPlan::Project {
+            input: Box::new(join),
+            exprs: vec![(col(0, "id"), "id".into())],
+        };
+        assert_eq!(
+            optimize(plan).to_string(),
+            concat!(
+                "Project: #0 id\n",
+                "  AsofJoin: INNER, match (#0 id >= #1 id), on []\n",
+                "    Project: #0 id\n",
+                "      Scan: items [id]\n",
+                "    Scan: items\n",
             )
         );
     }

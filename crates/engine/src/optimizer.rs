@@ -70,7 +70,8 @@ fn schema_origin(mut plan: &LogicalPlan) -> &LogicalPlan {
             | LogicalPlan::Limit { input, .. } => plan = input,
             LogicalPlan::Scan { .. }
             | LogicalPlan::Project { .. }
-            | LogicalPlan::Aggregate { .. } => return plan,
+            | LogicalPlan::Aggregate { .. }
+            | LogicalPlan::AsofJoin(_) => return plan,
         }
     }
 }

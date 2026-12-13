@@ -7,7 +7,7 @@ use arrow::datatypes::SchemaRef;
 use storage::runtime::StorageRuntime;
 use storage::scan::Projection;
 
-use crate::error::EngineResult;
+use crate::error::{EngineError, EngineResult};
 use crate::exec::{
     AggregateSink, CollectSink, FilterOp, LimitOp, PhysicalOperator, PhysicalSink, PhysicalSource,
     Pipeline, ProjectOp, ScanSource, SlotId, SlotSource, SortSink, TopNSink,
@@ -191,6 +191,9 @@ impl PipelineBuilder {
                 let sink = SortSink::new(keys.clone(), schema.clone())?;
                 Ok(self.break_pipeline(partial, PhysicalSink::Sort(sink), schema))
             }
+            LogicalPlan::AsofJoin(_) => Err(EngineError::NotSupported(
+                "ASOF JOIN execution is not supported yet".to_string(),
+            )),
         }
     }
 }

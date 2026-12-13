@@ -36,6 +36,22 @@ pub enum LogicalPlan {
         skip: usize,
         fetch: Option<usize>,
     },
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "constructed by ASOF JOIN binder")
+    )]
+    AsofJoin(Box<AsofJoin>),
+}
+
+#[derive(Debug, Clone)]
+pub struct AsofJoin {
+    pub left: LogicalPlan,
+    pub right: LogicalPlan,
+    pub match_op: AsofMatchOp,
+    pub eq_keys: Vec<(Expr, Expr)>,
+    pub join_type: AsofJoinType,
+    pub left_timestamp: Expr,
+    pub right_timestamp: Expr,
 }
 
 impl LogicalPlan {
@@ -66,6 +82,9 @@ impl LogicalPlan {
             } => aggregate_schema(&input.schema(), group_by, aggregates),
             LogicalPlan::Sort { input, .. } => input.schema(),
             LogicalPlan::Limit { input, .. } => input.schema(),
+            LogicalPlan::AsofJoin(join) => {
+                asof_join_schema(&join.left.schema(), &join.right.schema(), join.join_type)
+            }
         }
     }
 
@@ -98,82 +117,11 @@ impl LogicalPlan {
                 skip,
                 fetch,
             },
-        }
-    }
-
-    pub fn visit_exprs(&self, mut f: impl FnMut(&Expr)) {
-        match self {
-            LogicalPlan::Scan { .. } | LogicalPlan::Limit { .. } => {}
-            LogicalPlan::Filter { predicate, .. } => f(predicate),
-            LogicalPlan::Project { exprs, .. } => {
-                for (expr, _) in exprs {
-                    f(expr);
-                }
+            LogicalPlan::AsofJoin(mut join) => {
+                join.left = f(join.left);
+                join.right = f(join.right);
+                LogicalPlan::AsofJoin(join)
             }
-            LogicalPlan::Aggregate {
-                group_by,
-                aggregates,
-                ..
-            } => {
-                for expr in group_by {
-                    f(expr);
-                }
-                for agg in aggregates {
-                    if let AggExpr::Call { expr, .. } = agg {
-                        f(expr);
-                    }
-                }
-            }
-            LogicalPlan::Sort { keys, .. } => {
-                for key in keys {
-                    f(&key.expr);
-                }
-            }
-        }
-    }
-
-    pub fn map_exprs(self, mut f: impl FnMut(Expr) -> Expr) -> LogicalPlan {
-        match self {
-            LogicalPlan::Scan { .. } | LogicalPlan::Limit { .. } => self,
-            LogicalPlan::Filter { input, predicate } => LogicalPlan::Filter {
-                input,
-                predicate: f(predicate),
-            },
-            LogicalPlan::Project { input, exprs } => LogicalPlan::Project {
-                input,
-                exprs: exprs
-                    .into_iter()
-                    .map(|(expr, alias)| (f(expr), alias))
-                    .collect(),
-            },
-            LogicalPlan::Aggregate {
-                input,
-                group_by,
-                aggregates,
-            } => LogicalPlan::Aggregate {
-                input,
-                group_by: group_by.into_iter().map(&mut f).collect(),
-                aggregates: aggregates
-                    .into_iter()
-                    .map(|agg| match agg {
-                        AggExpr::CountAll => AggExpr::CountAll,
-                        AggExpr::Call { func, expr } => AggExpr::Call {
-                            func,
-                            expr: f(expr),
-                        },
-                    })
-                    .collect(),
-            },
-            LogicalPlan::Sort { input, keys } => LogicalPlan::Sort {
-                input,
-                keys: keys
-                    .into_iter()
-                    .map(|key| SortKey {
-                        expr: f(key.expr),
-                        ..key
-                    })
-                    .collect(),
-            },
         }
     }
 
@@ -230,8 +178,84 @@ impl LogicalPlan {
                 }
                 input.fmt_indented(f, depth + 1)
             }
+            LogicalPlan::AsofJoin(join) => {
+                write!(
+                    f,
+                    "AsofJoin: {}, match ({} {} {}), on [",
+                    join.join_type, join.left_timestamp, join.match_op, join.right_timestamp
+                )?;
+                fmt_joined(f, &join.eq_keys, |f, (left_expr, right_expr)| {
+                    write!(f, "{left_expr} = {right_expr}")
+                })?;
+                writeln!(f, "]")?;
+                join.left.fmt_indented(f, depth + 1)?;
+                join.right.fmt_indented(f, depth + 1)
+            }
         }
     }
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "constructed by ASOF JOIN binder")
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AsofJoinType {
+    Left,
+    Inner,
+}
+
+impl fmt::Display for AsofJoinType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AsofJoinType::Left => write!(f, "LEFT"),
+            AsofJoinType::Inner => write!(f, "INNER"),
+        }
+    }
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "constructed by ASOF JOIN binder")
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AsofMatchOp {
+    GtEq,
+    Gt,
+    LtEq,
+    Lt,
+}
+
+impl fmt::Display for AsofMatchOp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AsofMatchOp::GtEq => write!(f, ">="),
+            AsofMatchOp::Gt => write!(f, ">"),
+            AsofMatchOp::LtEq => write!(f, "<="),
+            AsofMatchOp::Lt => write!(f, "<"),
+        }
+    }
+}
+
+pub fn asof_join_schema(
+    left_schema: &Schema,
+    right_schema: &Schema,
+    join_type: AsofJoinType,
+) -> SchemaRef {
+    let right_fields = right_schema.fields().iter().map(|f| {
+        if join_type == AsofJoinType::Left {
+            Arc::new(f.as_ref().clone().with_nullable(true))
+        } else {
+            f.clone()
+        }
+    });
+    let fields: Vec<_> = left_schema
+        .fields()
+        .iter()
+        .cloned()
+        .chain(right_fields)
+        .collect();
+    Arc::new(Schema::new(fields))
 }
 
 pub fn project_schema(input: &Schema, exprs: &[(Expr, String)]) -> SchemaRef {
@@ -550,5 +574,76 @@ mod tests {
         let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
         assert_eq!(names, ["name"]);
         assert_eq!(plan.to_string(), "Scan: people [name]\n");
+    }
+
+    fn quotes() -> LogicalPlan {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("ts", DataType::Int64, false),
+            Field::new("bid", DataType::Int64, false),
+        ]));
+        LogicalPlan::Scan {
+            table: "quotes".into(),
+            snapshot: Snapshot::empty(schema),
+            projection: None,
+        }
+    }
+
+    #[test]
+    fn asof_join_schema_marks_right_nullable_only_for_left_join() {
+        let left_join = LogicalPlan::AsofJoin(Box::new(AsofJoin {
+            left: people(),
+            right: quotes(),
+            join_type: AsofJoinType::Left,
+            eq_keys: vec![(column(0, "id"), column(1, "bid"))],
+            match_op: AsofMatchOp::GtEq,
+            left_timestamp: column(0, "id"),
+            right_timestamp: column(0, "ts"),
+        }));
+        assert_eq!(
+            left_join.schema().fields().to_vec(),
+            [
+                Arc::new(Field::new("id", DataType::Int64, false)),
+                Arc::new(Field::new("name", DataType::Utf8View, true)),
+                Arc::new(Field::new("ts", DataType::Int64, true)),
+                Arc::new(Field::new("bid", DataType::Int64, true)),
+            ]
+        );
+        assert_eq!(
+            left_join.to_string(),
+            concat!(
+                "AsofJoin: LEFT, match (#0 id >= #0 ts), on [#0 id = #1 bid]\n",
+                "  Scan: people\n",
+                "  Scan: quotes\n",
+            )
+        );
+
+        let inner_join = LogicalPlan::AsofJoin(Box::new(AsofJoin {
+            left: people(),
+            right: quotes(),
+            join_type: AsofJoinType::Inner,
+            eq_keys: Vec::new(),
+            match_op: AsofMatchOp::Lt,
+            left_timestamp: column(0, "id"),
+            right_timestamp: column(0, "ts"),
+        }));
+        assert_eq!(
+            inner_join.schema().fields().to_vec(),
+            [
+                Arc::new(Field::new("id", DataType::Int64, false)),
+                Arc::new(Field::new("name", DataType::Utf8View, true)),
+                Arc::new(Field::new("ts", DataType::Int64, false)),
+                Arc::new(Field::new("bid", DataType::Int64, false)),
+            ]
+        );
+        assert_eq!(
+            inner_join.to_string(),
+            concat!(
+                "AsofJoin: INNER, match (#0 id < #0 ts), on []\n",
+                "  Scan: people\n",
+                "  Scan: quotes\n",
+            )
+        );
+        assert_eq!(AsofMatchOp::Gt.to_string(), ">");
+        assert_eq!(AsofMatchOp::LtEq.to_string(), "<=");
     }
 }

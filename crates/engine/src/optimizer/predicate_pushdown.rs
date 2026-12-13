@@ -41,12 +41,13 @@ fn push_down(plan: LogicalPlan, pending: Vec<Expr>) -> LogicalPlan {
                 exprs,
             }
         }
-        LogicalPlan::Limit { .. } | LogicalPlan::Aggregate { .. } | LogicalPlan::Scan { .. } => {
-            wrap_filter(
-                plan.map_children(|child| push_down(child, Vec::new())),
-                pending,
-            )
-        }
+        LogicalPlan::Limit { .. }
+        | LogicalPlan::Aggregate { .. }
+        | LogicalPlan::Scan { .. }
+        | LogicalPlan::AsofJoin(_) => wrap_filter(
+            plan.map_children(|child| push_down(child, Vec::new())),
+            pending,
+        ),
     }
 }
 
@@ -395,6 +396,67 @@ mod tests {
                 "  Aggregate: group by [#0 id], aggregates [SUM(#1 qty)]\n",
                 "    Project: #0 id, #2 qty\n",
                 "      Filter: #2 qty > 0\n",
+                "        Scan: orders\n",
+            )
+        );
+    }
+
+    #[test]
+    fn asof_join_is_a_barrier_that_still_pushes_predicates_inside_children() {
+        use crate::logical::{AsofJoin, AsofJoinType, AsofMatchOp};
+
+        let left = LogicalPlan::Filter {
+            input: Box::new(LogicalPlan::Project {
+                input: Box::new(scan_orders()),
+                exprs: vec![(col(0, "id"), "id".into()), (col(2, "qty"), "qty".into())],
+            }),
+            predicate: bin(
+                col(1, "qty"),
+                BinaryOp::Gt,
+                Expr::Literal(ScalarValue::Int64(0)),
+            ),
+        };
+        let right = LogicalPlan::Filter {
+            input: Box::new(LogicalPlan::Project {
+                input: Box::new(scan_orders()),
+                exprs: vec![
+                    (col(0, "id"), "id".into()),
+                    (col(1, "price"), "price".into()),
+                ],
+            }),
+            predicate: bin(
+                col(1, "price"),
+                BinaryOp::Gt,
+                Expr::Literal(ScalarValue::Int64(10)),
+            ),
+        };
+        let join = LogicalPlan::AsofJoin(Box::new(AsofJoin {
+            left,
+            right,
+            join_type: AsofJoinType::Left,
+            eq_keys: Vec::new(),
+            match_op: AsofMatchOp::GtEq,
+            left_timestamp: col(0, "id"),
+            right_timestamp: col(0, "id"),
+        }));
+        let plan = LogicalPlan::Filter {
+            input: Box::new(join),
+            predicate: bin(
+                col(0, "id"),
+                BinaryOp::Gt,
+                Expr::Literal(ScalarValue::Int64(5)),
+            ),
+        };
+        assert_eq!(
+            optimize(plan).to_string(),
+            concat!(
+                "Filter: #0 id > 5\n",
+                "  AsofJoin: LEFT, match (#0 id >= #0 id), on []\n",
+                "    Project: #0 id, #2 qty\n",
+                "      Filter: #2 qty > 0\n",
+                "        Scan: orders\n",
+                "    Project: #0 id, #1 price\n",
+                "      Filter: #1 price > 10\n",
                 "        Scan: orders\n",
             )
         );

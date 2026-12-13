@@ -101,6 +101,25 @@ fn fold_plan(plan: LogicalPlan) -> LogicalPlan {
             skip,
             fetch,
         },
+        LogicalPlan::AsofJoin(mut join) => {
+            join.left = fold_plan(join.left);
+            join.right = fold_plan(join.right);
+            let left_schema = join.left.schema();
+            let right_schema = join.right.schema();
+            join.eq_keys = join
+                .eq_keys
+                .into_iter()
+                .map(|(l, r)| {
+                    (
+                        fold_expr(l, &left_schema, false),
+                        fold_expr(r, &right_schema, false),
+                    )
+                })
+                .collect();
+            join.left_timestamp = fold_expr(join.left_timestamp, &left_schema, false);
+            join.right_timestamp = fold_expr(join.right_timestamp, &right_schema, false);
+            LogicalPlan::AsofJoin(join)
+        }
     }
 }
 
@@ -478,6 +497,99 @@ mod tests {
         assert_eq!(
             out.to_string(),
             "Project: #0 SUM(#0 qty + 3) AS total\n  Filter: #0 SUM(#0 qty + 3) > 0\n    Aggregate: group by [], aggregates [SUM(#0 qty + 3)]\n      Scan: orders\n"
+        );
+    }
+
+    #[test]
+    fn folds_constants_in_asof_join_expressions_and_children() {
+        use crate::logical::{AsofJoin, AsofJoinType, AsofMatchOp};
+
+        let left = LogicalPlan::Filter {
+            input: Box::new(scan(
+                "trades",
+                vec![
+                    Field::new("ts", DataType::Int64, false),
+                    Field::new("sym", DataType::Int64, false),
+                ],
+            )),
+            predicate: bin(
+                Expr::Literal(ScalarValue::Int64(1)),
+                BinaryOp::Eq,
+                Expr::Literal(ScalarValue::Int64(1)),
+            ),
+        };
+        let right = LogicalPlan::Filter {
+            input: Box::new(scan(
+                "quotes",
+                vec![
+                    Field::new("bid", DataType::Int64, false),
+                    Field::new("sym", DataType::Int64, false),
+                    Field::new("ts", DataType::Int64, false),
+                ],
+            )),
+            predicate: bin(
+                col(0, "bid"),
+                BinaryOp::Gt,
+                bin(
+                    Expr::Literal(ScalarValue::Int64(2)),
+                    BinaryOp::Add,
+                    Expr::Literal(ScalarValue::Int64(3)),
+                ),
+            ),
+        };
+        let plan = LogicalPlan::AsofJoin(Box::new(AsofJoin {
+            left,
+            right,
+            join_type: AsofJoinType::Left,
+            eq_keys: vec![(
+                bin(
+                    col(1, "sym"),
+                    BinaryOp::Add,
+                    bin(
+                        Expr::Literal(ScalarValue::Int64(1)),
+                        BinaryOp::Add,
+                        Expr::Literal(ScalarValue::Int64(2)),
+                    ),
+                ),
+                bin(
+                    col(1, "sym"),
+                    BinaryOp::Add,
+                    bin(
+                        Expr::Literal(ScalarValue::Int64(4)),
+                        BinaryOp::Add,
+                        Expr::Literal(ScalarValue::Int64(5)),
+                    ),
+                ),
+            )],
+            match_op: AsofMatchOp::GtEq,
+            left_timestamp: bin(
+                col(0, "ts"),
+                BinaryOp::Add,
+                bin(
+                    Expr::Literal(ScalarValue::Int64(10)),
+                    BinaryOp::Add,
+                    Expr::Literal(ScalarValue::Int64(20)),
+                ),
+            ),
+            right_timestamp: bin(
+                col(2, "ts"),
+                BinaryOp::Subtract,
+                bin(
+                    Expr::Literal(ScalarValue::Int64(6)),
+                    BinaryOp::Subtract,
+                    Expr::Literal(ScalarValue::Int64(1)),
+                ),
+            ),
+        }));
+        let out = optimize(plan);
+        assert_eq!(
+            out.to_string(),
+            concat!(
+                "AsofJoin: LEFT, match (#0 ts + 30 >= #2 ts - 5), on [#1 sym + 3 = #1 sym + 9]\n",
+                "  Scan: trades\n",
+                "  Filter: #0 bid > 5\n",
+                "    Scan: quotes\n",
+            )
         );
     }
 }
