@@ -6,7 +6,6 @@ use sqlparser::ast;
 pub(super) fn bind_order_by(
     order_by: ast::OrderBy,
     output: &BindScope,
-    projected: &BindScope,
 ) -> EngineResult<Vec<SortKey>> {
     let ast::OrderBy { kind, interpolate } = order_by;
     if interpolate.is_some() {
@@ -18,15 +17,11 @@ pub(super) fn bind_order_by(
     };
     items
         .into_iter()
-        .map(|item| sort_key(item, output, projected))
+        .map(|item| sort_key(item, output))
         .collect()
 }
 
-fn sort_key(
-    item: ast::OrderByExpr,
-    output: &BindScope,
-    projected: &BindScope,
-) -> EngineResult<SortKey> {
+fn sort_key(item: ast::OrderByExpr, output: &BindScope) -> EngineResult<SortKey> {
     let ast::OrderByExpr {
         expr,
         options: ast::OrderByOptions { sort, nulls_first },
@@ -43,7 +38,7 @@ fn sort_key(
         Some(ast::OrderBySort::Desc) => false,
         Some(ast::OrderBySort::Using(_)) => return Err(not_supported("ORDER BY ... USING")),
     };
-    let expr = order_expr(expr, output, projected)?;
+    let expr = order_expr(expr, output)?;
     Ok(SortKey {
         expr,
         ascending,
@@ -51,7 +46,7 @@ fn sort_key(
     })
 }
 
-fn order_expr(expr: ast::Expr, output: &BindScope, projected: &BindScope) -> EngineResult<Expr> {
+fn order_expr(expr: ast::Expr, output: &BindScope) -> EngineResult<Expr> {
     match expr {
         ast::Expr::Value(ast::ValueWithSpan {
             value: ast::Value::Number(n, _),
@@ -65,19 +60,11 @@ fn order_expr(expr: ast::Expr, output: &BindScope, projected: &BindScope) -> Eng
                 "ORDER BY position must be a positive integer within range, got {n}"
             ))),
         },
-        _ => match bind_expr(expr.clone(), output) {
-            Ok(bound_expr) => {
-                reject_aggregates(&bound_expr, "ORDER BY")?;
-                Ok(bound_expr)
-            }
-            Err(error)
-                if !matches!(&error, EngineError::Bind(msg) if msg.contains("ambiguous"))
-                    && bind_expr(expr, projected).is_ok() =>
-            {
-                Err(not_supported("ORDER BY a column that is not selected"))
-            }
-            Err(error) => Err(error),
-        },
+        _ => {
+            let bound_expr = bind_expr(expr, output)?;
+            reject_aggregates(&bound_expr, "ORDER BY")?;
+            Ok(bound_expr)
+        }
     }
 }
 

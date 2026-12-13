@@ -89,6 +89,9 @@ fn order_by_rejects_ambiguous_output_columns() {
         "{aliased:?}"
     );
 
+    // A type error on a shadowed output alias must report a Bind error, not "not selected".
+    bind_error_message("select name as id from people order by id + 1");
+
     assert_eq!(
         first_line("select id, id from people order by 1"),
         "Sort: #0 id ASC NULLS LAST"
@@ -111,6 +114,7 @@ fn unqualified_lookup_rejects_ambiguous_columns_across_qualifiers() {
             Some("q".to_string()),
             Some("q".to_string()),
         ],
+        unselected: None,
     };
     let err = scope.resolve_unqualified("ts").unwrap_err();
     assert!(

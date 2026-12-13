@@ -26,6 +26,7 @@ use projection::bind_projection;
 pub(super) struct BindScope {
     schema: SchemaRef,
     qualifiers: Vec<Option<String>>,
+    unselected: Option<SchemaRef>,
 }
 
 impl BindScope {
@@ -34,19 +35,45 @@ impl BindScope {
         Self {
             schema,
             qualifiers: vec![Some(qualifier); len],
+            unselected: None,
         }
     }
 
-    pub(super) fn unqualified(schema: SchemaRef) -> Self {
-        let len = schema.fields().len();
+    pub(super) fn order_by(output: SchemaRef, input: SchemaRef) -> Self {
+        let len = output.fields().len();
         Self {
-            schema,
+            schema: output,
             qualifiers: vec![None; len],
+            unselected: Some(input),
         }
     }
 
     pub(super) fn schema(&self) -> &Schema {
         &self.schema
+    }
+
+    fn resolve_unique(
+        &self,
+        predicate: impl Fn(usize, &str) -> bool,
+        missing: impl FnOnce() -> EngineError,
+        ambiguous_name: &str,
+    ) -> EngineResult<Expr> {
+        let mut matches = self
+            .schema
+            .fields()
+            .iter()
+            .enumerate()
+            .filter(|(i, f)| predicate(*i, f.name()));
+        match (matches.next(), matches.next()) {
+            (None, _) => Err(missing()),
+            (Some((index, field)), None) => Ok(Expr::Column {
+                index,
+                name: field.name().clone(),
+            }),
+            (Some(_), Some(_)) => Err(EngineError::Bind(format!(
+                "ambiguous column {ambiguous_name}"
+            ))),
+        }
     }
 
     pub(super) fn resolve_qualified(&self, qualifier: &str, name: &str) -> EngineResult<Expr> {
@@ -59,36 +86,29 @@ impl BindScope {
                 "table qualifier {qualifier} not found in scope"
             )));
         }
-        let (index, field) = self
-            .schema
-            .fields()
-            .iter()
-            .enumerate()
-            .find(|(i, f)| self.qualifiers[*i].as_deref() == Some(qualifier) && f.name() == name)
-            .ok_or_else(|| {
-                EngineError::Bind(format!("column {qualifier}.{name} does not exist"))
-            })?;
-        Ok(Expr::Column {
-            index,
-            name: field.name().clone(),
-        })
+        self.resolve_unique(
+            |i, field_name| self.qualifiers[i].as_deref() == Some(qualifier) && field_name == name,
+            || EngineError::Bind(format!("column {qualifier}.{name} does not exist")),
+            &format!("{qualifier}.{name}"),
+        )
     }
 
     pub(super) fn resolve_unqualified(&self, name: &str) -> EngineResult<Expr> {
-        let mut matches = self
-            .schema
-            .fields()
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| f.name() == name);
-        match (matches.next(), matches.next()) {
-            (None, _) => Err(EngineError::Bind(format!("column {name} does not exist"))),
-            (Some((index, field)), None) => Ok(Expr::Column {
-                index,
-                name: field.name().clone(),
-            }),
-            (Some(_), Some(_)) => Err(EngineError::Bind(format!("ambiguous column {name}"))),
-        }
+        self.resolve_unique(
+            |_, field_name| field_name == name,
+            || {
+                if self
+                    .unselected
+                    .as_ref()
+                    .is_some_and(|schema| schema.fields().iter().any(|f| f.name() == name))
+                {
+                    not_supported("ORDER BY a column that is not selected")
+                } else {
+                    EngineError::Bind(format!("column {name} does not exist"))
+                }
+            },
+            name,
+        )
     }
 
     pub(super) fn expand_qualified(&self, qualifier: &str) -> EngineResult<Vec<(Expr, String)>> {
@@ -166,9 +186,8 @@ fn bind_query(query: Query, catalog: &dyn Catalog) -> EngineResult<LogicalPlan> 
         exprs,
     };
     if let Some(order_by) = order_by {
-        let output_scope = BindScope::unqualified(plan.schema());
-        let input_scope = BindScope::unqualified(input_schema);
-        let keys = bind_order_by(order_by, &output_scope, &input_scope)?;
+        let output_scope = BindScope::order_by(plan.schema(), input_schema);
+        let keys = bind_order_by(order_by, &output_scope)?;
         plan = LogicalPlan::Sort {
             input: Box::new(plan),
             keys,
