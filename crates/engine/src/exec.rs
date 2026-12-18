@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use arrow::record_batch::RecordBatch;
 
@@ -11,8 +11,11 @@ use crate::error::{EngineError, EngineResult};
 use crate::physical::PhysicalPlan;
 
 mod aggregate;
+#[cfg_attr(not(test), expect(dead_code, reason = "not wired in physical planner"))]
+mod asof;
 mod eval;
 mod filter;
+mod hash_table;
 mod limit;
 mod pool;
 mod project;
@@ -23,6 +26,7 @@ mod sort;
 mod tests;
 
 pub use aggregate::AggregateSink;
+pub use asof::AsofIndex;
 pub use eval::evaluate_constant;
 pub use filter::FilterOp;
 pub use limit::LimitOp;
@@ -38,6 +42,14 @@ const DEFAULT_BATCH_SIZE: usize = 8_192;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SlotId(pub usize);
 
+impl SlotId {
+    pub fn get<'a>(self, slots: &'a [SlotValue]) -> EngineResult<&'a SlotValue> {
+        slots
+            .get(self.0)
+            .ok_or_else(|| EngineError::Execution(format!("slot {self} is out of bounds")))
+    }
+}
+
 impl fmt::Display for SlotId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "P{}", self.0 + 1)
@@ -46,6 +58,47 @@ impl fmt::Display for SlotId {
 
 pub enum SlotValue {
     Batches(Vec<RecordBatch>),
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "not produced by any operator yet")
+    )]
+    AsofIndex(Arc<AsofIndex>),
+}
+
+impl SlotValue {
+    pub fn as_batches(&self) -> EngineResult<&[RecordBatch]> {
+        match self {
+            Self::Batches(batches) => Ok(batches),
+            Self::AsofIndex(_) => Err(EngineError::Execution(
+                "expected Batches in slot, found AsofIndex".to_string(),
+            )),
+        }
+    }
+
+    pub fn into_batches(self) -> EngineResult<Vec<RecordBatch>> {
+        match self {
+            Self::Batches(batches) => Ok(batches),
+            Self::AsofIndex(_) => Err(EngineError::Execution(
+                "expected Batches in slot, found AsofIndex".to_string(),
+            )),
+        }
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "AsofProbeOp is wired into PhysicalOperator in next slice"
+        )
+    )]
+    pub fn as_asof_index(&self) -> EngineResult<&Arc<AsofIndex>> {
+        match self {
+            Self::AsofIndex(index) => Ok(index),
+            Self::Batches(_) => Err(EngineError::Execution(
+                "expected AsofIndex in slot, found Batches".to_string(),
+            )),
+        }
+    }
 }
 
 pub struct SlotSource {
@@ -79,10 +132,7 @@ impl Source for SlotSource {
     type Local = ();
 
     fn init_global(&self, slots: &[SlotValue]) -> EngineResult<Self::Global> {
-        let slot = slots.get(self.slot.0).ok_or_else(|| {
-            EngineError::Execution(format!("slot {} is out of bounds", self.slot))
-        })?;
-        let SlotValue::Batches(batches) = slot;
+        let batches = self.slot.get(slots)?.as_batches()?;
         let mut slices = Vec::new();
         for batch in batches {
             let mut offset = 0;
@@ -410,7 +460,7 @@ impl Executor {
             completed.push(run(pipeline, &completed, pool)?);
         }
         let last_pool = self.pool_for(last, rest);
-        let SlotValue::Batches(batches) = run(last, &completed, last_pool)?;
+        let batches = run(last, &completed, last_pool)?.into_batches()?;
         Ok(QueryResult {
             schema: plan.schema,
             batches,

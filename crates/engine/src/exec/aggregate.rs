@@ -7,14 +7,13 @@ use arrow::record_batch::RecordBatch;
 
 use crate::error::{EngineError, EngineResult};
 use crate::exec::eval::{self, ColumnarValue};
+use crate::exec::hash_table::{self, GroupConverter, GroupTable};
 use crate::exec::{Sink, SinkResult};
 use crate::expr::{AggExpr, Expr};
 
 pub mod accumulator;
-pub mod table;
 
 use accumulator::Accumulator;
-use table::{GroupConverter, GroupTable};
 
 pub struct AggregateSink {
     grouping: Grouping,
@@ -67,7 +66,7 @@ impl AggregateSink {
                 .iter()
                 .map(|expr| expr.data_type(&input_schema))
                 .collect();
-            let converter = table::build_converter(&key_types)?;
+            let converter = hash_table::build_converter(&key_types)?;
             Grouping::Hash {
                 group_by,
                 converter,

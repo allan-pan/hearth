@@ -16,6 +16,11 @@ struct Entry {
     group_id: u32,
 }
 
+enum ProbeResult {
+    Found(u32),
+    Vacant { index: usize, psl: usize },
+}
+
 pub type GroupConverter = Arc<RowConverter>;
 
 pub fn build_converter(key_types: &[DataType]) -> EngineResult<GroupConverter> {
@@ -64,8 +69,12 @@ impl GroupTable {
         self.len() == 0
     }
 
+    pub fn convert_columns(&self, key_arrays: &[ArrayRef]) -> EngineResult<Rows> {
+        Ok(self.converter.convert_columns(key_arrays)?)
+    }
+
     pub fn group_ids(&mut self, key_arrays: &[ArrayRef], out: &mut Vec<u32>) -> EngineResult<()> {
-        let rows = self.converter.convert_columns(key_arrays)?;
+        let rows = self.convert_columns(key_arrays)?;
         out.clear();
         out.reserve(rows.num_rows());
         for row in rows.iter() {
@@ -95,27 +104,40 @@ impl GroupTable {
         Ok(self.converter.convert_rows(self.keys.iter())?)
     }
 
-    fn insert_or_get(&mut self, row: Row<'_>) -> u32 {
-        let bytes = row.as_ref();
-        let hash = rapidhash_v3(bytes);
+    fn probe(&self, bytes: &[u8], hash: u64) -> ProbeResult {
         let mask = self.slots.len() - 1;
         let mut index = (hash as usize) & mask;
         let mut psl = 0;
 
         loop {
             let entry = self.slots[index];
-            if entry.group_id == EMPTY {
-                break;
+            if entry.group_id == EMPTY || psl > probe_distance(index, entry.hash, mask) {
+                return ProbeResult::Vacant { index, psl };
             }
             if entry.hash == hash && self.keys.row(entry.group_id as usize).as_ref() == bytes {
-                return entry.group_id;
-            }
-            if psl > probe_distance(index, entry.hash, mask) {
-                break;
+                return ProbeResult::Found(entry.group_id);
             }
             index = (index + 1) & mask;
             psl += 1;
         }
+    }
+
+    #[cfg_attr(not(test), expect(dead_code, reason = "not wired yet"))]
+    pub fn get(&self, row: Row<'_>) -> Option<u32> {
+        let bytes = row.as_ref();
+        match self.probe(bytes, rapidhash_v3(bytes)) {
+            ProbeResult::Found(id) => Some(id),
+            ProbeResult::Vacant { .. } => None,
+        }
+    }
+
+    pub fn insert_or_get(&mut self, row: Row<'_>) -> u32 {
+        let bytes = row.as_ref();
+        let hash = rapidhash_v3(bytes);
+        let (mut index, mut psl) = match self.probe(bytes, hash) {
+            ProbeResult::Found(id) => return id,
+            ProbeResult::Vacant { index, psl } => (index, psl),
+        };
 
         if (self.len() + 1) * 4 > self.slots.len() * 3 {
             self.grow();
@@ -477,5 +499,31 @@ mod tests {
         let mut recheck = Vec::new();
         table.group_ids(&[batch], &mut recheck).unwrap();
         assert_eq!(recheck, ids);
+    }
+
+    #[test]
+    fn get_finds_inserted_keys_and_returns_none_for_missing_after_resizes() {
+        let mut table = GroupTable::new(&[DataType::Int64, DataType::Utf8View]).unwrap();
+        let ints: ArrayRef = Arc::new(Int64Array::from_iter_values(0..500_i64));
+        let strs: ArrayRef = Arc::new(StringViewArray::from_iter_values(
+            (0..500).map(|i| format!("sym_{i}")),
+        ));
+        let rows = table.convert_columns(&[ints, strs]).unwrap();
+        for (expected, row) in rows.iter().enumerate() {
+            assert_eq!(table.insert_or_get(row), expected as u32);
+        }
+
+        // Every inserted key is found with its exact dense ID.
+        for (expected, row) in rows.iter().enumerate() {
+            assert_eq!(table.get(row), Some(expected as u32));
+        }
+
+        // Missing keys (both unseen integers and mismatched pairs) return None.
+        let miss_ints: ArrayRef = Arc::new(Int64Array::from(vec![500, 0, -1]));
+        let miss_strs: ArrayRef = Arc::new(StringViewArray::from(vec!["sym_500", "sym_1", "x"]));
+        let miss_rows = table.convert_columns(&[miss_ints, miss_strs]).unwrap();
+        for row in miss_rows.iter() {
+            assert_eq!(table.get(row), None);
+        }
     }
 }

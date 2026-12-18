@@ -322,7 +322,7 @@ fn run_empty_pipeline_returns_empty_batches() {
         operators: Vec::new(),
         sink: PhysicalSink::Collect(CollectSink),
     };
-    let SlotValue::Batches(batches) = run(&pipeline, &[], None).unwrap();
+    let batches = run(&pipeline, &[], None).unwrap().into_batches().unwrap();
     assert!(batches.is_empty());
 }
 
@@ -376,7 +376,7 @@ fn run_scan_pipeline_filters_projects_and_collects() {
         sink: PhysicalSink::Collect(CollectSink),
     };
 
-    let SlotValue::Batches(batches) = run(&pipeline, &[], None).unwrap();
+    let batches = run(&pipeline, &[], None).unwrap().into_batches().unwrap();
     assert_eq!(collect_values(&batches), vec![6, 8]);
     assert_eq!(batches[0].schema(), projected_schema);
 }
@@ -633,10 +633,7 @@ impl Operator for SlotReadingOp {
     type Local = ();
 
     fn init_global(&self, slots: &[SlotValue]) -> EngineResult<Self::Global> {
-        let slot = slots
-            .get(self.slot.0)
-            .ok_or_else(|| EngineError::Execution(format!("missing slot P{}", self.slot.0 + 1)))?;
-        let SlotValue::Batches(batches) = slot;
+        let batches = self.slot.get(slots)?.as_batches()?;
         Ok(batches.iter().map(RecordBatch::num_rows).sum())
     }
 
