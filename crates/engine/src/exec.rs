@@ -38,6 +38,12 @@ const DEFAULT_BATCH_SIZE: usize = 8_192;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SlotId(pub usize);
 
+impl fmt::Display for SlotId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "P{}", self.0 + 1)
+    }
+}
+
 pub enum SlotValue {
     Batches(Vec<RecordBatch>),
 }
@@ -73,7 +79,10 @@ impl Source for SlotSource {
     type Local = ();
 
     fn init_global(&self, slots: &[SlotValue]) -> EngineResult<Self::Global> {
-        let SlotValue::Batches(batches) = &slots[self.slot.0];
+        let slot = slots.get(self.slot.0).ok_or_else(|| {
+            EngineError::Execution(format!("slot {} is out of bounds", self.slot))
+        })?;
+        let SlotValue::Batches(batches) = slot;
         let mut slices = Vec::new();
         for batch in batches {
             let mut offset = 0;
@@ -122,11 +131,11 @@ impl Operator for PhysicalOperator {
     type Global = OperatorGlobal;
     type Local = ();
 
-    fn init_global(&self) -> Self::Global {
-        match self {
+    fn init_global(&self, _slots: &[SlotValue]) -> EngineResult<Self::Global> {
+        Ok(match self {
             Self::Filter(_) | Self::Project(_) => OperatorGlobal::Stateless,
             Self::Limit(op) => OperatorGlobal::Limit(op.init_global()),
-        }
+        })
     }
 
     fn init_local(&self, _global: &Self::Global) -> Self::Local {}
@@ -183,7 +192,7 @@ pub trait Operator: Sync {
     type Global: Sync;
     type Local;
 
-    fn init_global(&self) -> Self::Global;
+    fn init_global(&self, slots: &[SlotValue]) -> EngineResult<Self::Global>;
     fn init_local(&self, global: &Self::Global) -> Self::Local;
     fn execute(
         &self,
@@ -250,6 +259,23 @@ pub struct Pipeline {
     pub sink: PhysicalSink,
 }
 
+impl PhysicalSource {
+    fn read_slot(&self) -> Option<SlotId> {
+        match self {
+            Self::Slot(source) => Some(source.slot),
+            Self::Scan(_) | Self::Empty => None,
+        }
+    }
+}
+
+impl PhysicalOperator {
+    fn read_slot(&self) -> Option<SlotId> {
+        match self {
+            Self::Filter(_) | Self::Project(_) | Self::Limit(_) => None,
+        }
+    }
+}
+
 impl PhysicalSink {
     pub fn produces_ordered(&self) -> bool {
         match self {
@@ -260,6 +286,14 @@ impl PhysicalSink {
 }
 
 impl Pipeline {
+    fn read_slots(&self) -> impl Iterator<Item = SlotId> + '_ {
+        self.source.read_slot().into_iter().chain(
+            self.operators
+                .iter()
+                .filter_map(PhysicalOperator::read_slot),
+        )
+    }
+
     pub fn is_parallelizable(&self, upstream: &[Pipeline]) -> bool {
         match &self.source {
             PhysicalSource::Scan(_) => true,
@@ -274,7 +308,7 @@ impl fmt::Display for PhysicalSource {
         match self {
             Self::Scan(scan) => write!(f, "{scan}"),
             Self::Empty => write!(f, "Empty"),
-            Self::Slot(source) => write!(f, "SlotSource(P{})", source.slot.0 + 1),
+            Self::Slot(source) => write!(f, "SlotSource({})", source.slot),
         }
     }
 }
@@ -360,6 +394,16 @@ impl Executor {
                 "final pipeline must end in CollectSink".to_string(),
             ));
         }
+        for (idx, pipeline) in plan.pipelines.iter().enumerate() {
+            for slot in pipeline.read_slots() {
+                if slot.0 >= idx {
+                    return Err(EngineError::Execution(format!(
+                        "pipeline {} reads slot {slot} before it has been produced",
+                        SlotId(idx),
+                    )));
+                }
+            }
+        }
         let mut completed = Vec::with_capacity(rest.len());
         for (i, pipeline) in rest.iter().enumerate() {
             let pool = self.pool_for(pipeline, &plan.pipelines[..i]);
@@ -414,8 +458,11 @@ pub fn drive<S: Source, O: Operator, K: Sink>(
     slots: &[SlotValue],
     pool: Option<&WorkerPool>,
 ) -> EngineResult<K::Output> {
+    let op_globals: Vec<O::Global> = operators
+        .iter()
+        .map(|op| op.init_global(slots))
+        .collect::<EngineResult<_>>()?;
     let source_global = source.init_global(slots)?;
-    let op_globals: Vec<O::Global> = operators.iter().map(Operator::init_global).collect();
     let mut sink_global = sink.init_global();
     let stopped = AtomicBool::new(false);
 

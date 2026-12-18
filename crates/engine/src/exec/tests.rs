@@ -84,7 +84,9 @@ impl Operator for TestOp {
     type Global = ();
     type Local = TestOpLocal;
 
-    fn init_global(&self) {}
+    fn init_global(&self, _slots: &[SlotValue]) -> EngineResult<()> {
+        Ok(())
+    }
     fn init_local(&self, _global: &()) -> TestOpLocal {
         match self {
             Self::Repeat(_) => TestOpLocal::Repeat { emitted: 0 },
@@ -620,4 +622,170 @@ fn drive_parallel_error_cancels_source_and_skips_combine_and_finalize() {
     assert!(cancelled.load(Ordering::Acquire));
     assert!(!combined.load(Ordering::SeqCst));
     assert!(!finalized.load(Ordering::SeqCst));
+}
+
+struct SlotReadingOp {
+    slot: SlotId,
+}
+
+impl Operator for SlotReadingOp {
+    type Global = usize;
+    type Local = ();
+
+    fn init_global(&self, slots: &[SlotValue]) -> EngineResult<Self::Global> {
+        let slot = slots
+            .get(self.slot.0)
+            .ok_or_else(|| EngineError::Execution(format!("missing slot P{}", self.slot.0 + 1)))?;
+        let SlotValue::Batches(batches) = slot;
+        Ok(batches.iter().map(RecordBatch::num_rows).sum())
+    }
+
+    fn init_local(&self, _global: &Self::Global) -> Self::Local {}
+
+    fn execute(
+        &self,
+        global: &Self::Global,
+        _local: &mut Self::Local,
+        input: &RecordBatch,
+    ) -> EngineResult<OperatorResult> {
+        let values = input
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .values();
+        let shifted: Vec<i64> = values.iter().map(|v| v + *global as i64).collect();
+        Ok(OperatorResult::NeedMoreInput(Some(int_batch(&shifted))))
+    }
+}
+
+#[test]
+fn drive_passes_slots_to_operator_init_global_and_propagates_errors() {
+    let (source, _) = CountingSource::new(vec![int_batch(&[10, 20])]);
+    let slots = [SlotValue::Batches(vec![int_batch(&[1, 2, 3])])];
+    let ops = [SlotReadingOp { slot: SlotId(0) }];
+    let out = drive(&source, &ops, &CollectSink, &slots, None).unwrap();
+    assert_eq!(collect_values(&out), vec![13, 23]);
+
+    let (source, pulls) = CountingSource::new(vec![int_batch(&[10])]);
+    let combined = Arc::new(AtomicBool::new(false));
+    let finalized = Arc::new(AtomicBool::new(false));
+    let sink = TrackingSink {
+        combined: combined.clone(),
+        finalized: finalized.clone(),
+    };
+    let bad_ops = [SlotReadingOp { slot: SlotId(1) }];
+    let err = drive(&source, &bad_ops, &sink, &slots, None).unwrap_err();
+    assert!(matches!(err, EngineError::Execution(msg) if msg.contains("P2")));
+    assert_eq!(pulls.load(Ordering::SeqCst), 0);
+    assert!(!combined.load(Ordering::SeqCst));
+    assert!(!finalized.load(Ordering::SeqCst));
+}
+
+#[test]
+fn slot_source_returns_execution_error_when_slot_is_out_of_bounds() {
+    let source = SlotSource::new(SlotId(2));
+    let err = source.init_global(&[]).err().expect("expected error");
+    assert!(matches!(err, EngineError::Execution(msg) if msg.contains("P3")));
+}
+
+#[test]
+fn executor_validates_pipeline_dag_topological_order_upfront() {
+    let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+    let executor = Executor::new(2);
+
+    // Self-referential slot: P1 reads P1.
+    let self_ref = PhysicalPlan {
+        schema: schema.clone(),
+        pipelines: vec![Pipeline {
+            source: PhysicalSource::Slot(SlotSource::new(SlotId(0))),
+            operators: Vec::new(),
+            sink: PhysicalSink::Collect(CollectSink),
+        }],
+    };
+    let err = executor
+        .execute(self_ref)
+        .err()
+        .expect("expected DAG error");
+    assert!(
+        matches!(err, EngineError::Execution(ref msg) if msg.contains("P1")),
+        "{err:?}"
+    );
+    assert!(!executor.has_pool());
+
+    // Forward reference: P1 reads P2 before P2 has run.
+    let forward_ref = PhysicalPlan {
+        schema: schema.clone(),
+        pipelines: vec![
+            Pipeline {
+                source: PhysicalSource::Slot(SlotSource::new(SlotId(1))),
+                operators: Vec::new(),
+                sink: PhysicalSink::Collect(CollectSink),
+            },
+            Pipeline {
+                source: PhysicalSource::Empty,
+                operators: Vec::new(),
+                sink: PhysicalSink::Collect(CollectSink),
+            },
+        ],
+    };
+    let err = executor
+        .execute(forward_ref)
+        .err()
+        .expect("expected DAG error");
+    assert!(
+        matches!(err, EngineError::Execution(ref msg) if msg.contains("P1") && msg.contains("P2")),
+        "{err:?}"
+    );
+    assert!(!executor.has_pool());
+
+    // Invalid slot on a later pipeline (P3) must fail before parallelizable P2 spins up WorkerPool.
+    let late_invalid = PhysicalPlan {
+        schema: schema.clone(),
+        pipelines: vec![
+            Pipeline {
+                source: PhysicalSource::Empty,
+                operators: Vec::new(),
+                sink: PhysicalSink::Collect(CollectSink),
+            },
+            Pipeline {
+                source: PhysicalSource::Slot(SlotSource::new(SlotId(0))),
+                operators: Vec::new(),
+                sink: PhysicalSink::Collect(CollectSink),
+            },
+            Pipeline {
+                source: PhysicalSource::Slot(SlotSource::new(SlotId(2))),
+                operators: Vec::new(),
+                sink: PhysicalSink::Collect(CollectSink),
+            },
+        ],
+    };
+    let err = executor
+        .execute(late_invalid)
+        .err()
+        .expect("expected DAG error");
+    assert!(
+        matches!(err, EngineError::Execution(ref msg) if msg.contains("P3")),
+        "{err:?}"
+    );
+    assert!(!executor.has_pool());
+
+    // Valid topological order: P2 reads P1.
+    let valid = PhysicalPlan {
+        schema,
+        pipelines: vec![
+            Pipeline {
+                source: PhysicalSource::Empty,
+                operators: Vec::new(),
+                sink: PhysicalSink::Collect(CollectSink),
+            },
+            Pipeline {
+                source: PhysicalSource::Slot(SlotSource::new(SlotId(0))),
+                operators: Vec::new(),
+                sink: PhysicalSink::Collect(CollectSink),
+            },
+        ],
+    };
+    let result = executor.execute(valid).unwrap();
+    assert!(result.batches.is_empty());
 }
