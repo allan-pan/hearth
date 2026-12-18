@@ -122,7 +122,6 @@ impl GroupTable {
         }
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "not wired yet"))]
     pub fn get(&self, row: Row<'_>) -> Option<u32> {
         let bytes = row.as_ref();
         match self.probe(bytes, rapidhash_v3(bytes)) {

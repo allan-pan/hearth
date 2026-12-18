@@ -14,7 +14,7 @@ use arrow::record_batch::RecordBatch;
 use crate::error::{EngineError, EngineResult};
 use crate::exec::eval;
 use crate::exec::hash_table::{self, GroupConverter, GroupTable};
-use crate::exec::{Operator, OperatorResult, Sink, SinkResult, SlotId, SlotValue};
+use crate::exec::{OperatorResult, Sink, SinkResult, SlotId, SlotValue};
 use crate::expr::Expr;
 use crate::logical::{AsofJoinType, AsofMatchOp, asof_join_schema};
 use crate::types::{is_asof_match_type, is_timestamp_nanos};
@@ -82,6 +82,25 @@ impl Partition {
     }
 }
 
+fn validate_asof_types(
+    probe_ts: &DataType,
+    index_ts: &DataType,
+    probe_keys: &[DataType],
+    index_keys: &[DataType],
+) -> EngineResult<()> {
+    if probe_ts != index_ts {
+        return Err(EngineError::Execution(format!(
+            "ASOF probe timestamp type {probe_ts} does not match index timestamp type {index_ts}"
+        )));
+    }
+    if probe_keys != index_keys {
+        return Err(EngineError::Execution(format!(
+            "ASOF probe key types {probe_keys:?} do not match index key types {index_keys:?}"
+        )));
+    }
+    Ok(())
+}
+
 impl AsofIndex {
     fn is_empty(&self) -> bool {
         self.partitions.is_empty()
@@ -95,18 +114,7 @@ impl AsofIndex {
         join_type: AsofJoinType,
         output_schema: &SchemaRef,
     ) -> EngineResult<()> {
-        if self.ts_type != *ts_type {
-            return Err(EngineError::Execution(format!(
-                "ASOF probe timestamp type {ts_type} does not match index timestamp type {}",
-                self.ts_type
-            )));
-        }
-        if self.key_types != key_types {
-            return Err(EngineError::Execution(format!(
-                "ASOF probe key types {key_types:?} do not match index key types {:?}",
-                self.key_types
-            )));
-        }
+        validate_asof_types(ts_type, &self.ts_type, key_types, &self.key_types)?;
         let expected_output = asof_join_schema(left_schema, &self.right_batch.schema(), join_type);
         if expected_output != *output_schema {
             return Err(EngineError::Execution(
@@ -361,13 +369,17 @@ impl AsofProbeOp {
             output_schema,
         })
     }
-}
 
-impl Operator for AsofProbeOp {
-    type Global = Arc<AsofIndex>;
-    type Local = ();
+    pub fn validate_against_build(&self, build: &AsofBuildSink) -> EngineResult<()> {
+        validate_asof_types(
+            &self.ts_type,
+            &build.ts_type,
+            &self.key_types,
+            &build.key_types,
+        )
+    }
 
-    fn init_global(&self, slots: &[SlotValue]) -> EngineResult<Self::Global> {
+    pub fn init_global(&self, slots: &[SlotValue]) -> EngineResult<Arc<AsofIndex>> {
         let index = self.build_slot.get(slots)?.as_asof_index()?;
         index.validate_probe(
             &self.ts_type,
@@ -379,12 +391,9 @@ impl Operator for AsofProbeOp {
         Ok(Arc::clone(index))
     }
 
-    fn init_local(&self, _global: &Self::Global) -> Self::Local {}
-
-    fn execute(
+    pub fn execute(
         &self,
-        index: &Self::Global,
-        _local: &mut Self::Local,
+        index: &AsofIndex,
         probe_batch: &RecordBatch,
     ) -> EngineResult<OperatorResult> {
         let num_rows = probe_batch.num_rows();

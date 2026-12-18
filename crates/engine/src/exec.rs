@@ -11,7 +11,6 @@ use crate::error::{EngineError, EngineResult};
 use crate::physical::PhysicalPlan;
 
 mod aggregate;
-#[cfg_attr(not(test), expect(dead_code, reason = "not wired in physical planner"))]
 mod asof;
 mod eval;
 mod filter;
@@ -26,7 +25,7 @@ mod sort;
 mod tests;
 
 pub use aggregate::AggregateSink;
-pub use asof::AsofIndex;
+pub use asof::{AsofBuildSink, AsofIndex, AsofProbeOp};
 pub use eval::evaluate_constant;
 pub use filter::FilterOp;
 pub use limit::LimitOp;
@@ -43,7 +42,7 @@ const DEFAULT_BATCH_SIZE: usize = 8_192;
 pub struct SlotId(pub usize);
 
 impl SlotId {
-    pub fn get<'a>(self, slots: &'a [SlotValue]) -> EngineResult<&'a SlotValue> {
+    pub fn get(self, slots: &[SlotValue]) -> EngineResult<&SlotValue> {
         slots
             .get(self.0)
             .ok_or_else(|| EngineError::Execution(format!("slot {self} is out of bounds")))
@@ -58,10 +57,6 @@ impl fmt::Display for SlotId {
 
 pub enum SlotValue {
     Batches(Vec<RecordBatch>),
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "not produced by any operator yet")
-    )]
     AsofIndex(Arc<AsofIndex>),
 }
 
@@ -84,13 +79,6 @@ impl SlotValue {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "AsofProbeOp is wired into PhysicalOperator in next slice"
-        )
-    )]
     pub fn as_asof_index(&self) -> EngineResult<&Arc<AsofIndex>> {
         match self {
             Self::AsofIndex(index) => Ok(index),
@@ -170,21 +158,24 @@ pub enum PhysicalOperator {
     Filter(FilterOp),
     Project(ProjectOp),
     Limit(LimitOp),
+    AsofProbe(AsofProbeOp),
 }
 
 pub enum OperatorGlobal {
     Stateless,
     Limit(limit::LimitGlobal),
+    AsofProbe(Arc<AsofIndex>),
 }
 
 impl Operator for PhysicalOperator {
     type Global = OperatorGlobal;
     type Local = ();
 
-    fn init_global(&self, _slots: &[SlotValue]) -> EngineResult<Self::Global> {
+    fn init_global(&self, slots: &[SlotValue]) -> EngineResult<Self::Global> {
         Ok(match self {
             Self::Filter(_) | Self::Project(_) => OperatorGlobal::Stateless,
             Self::Limit(op) => OperatorGlobal::Limit(op.init_global()),
+            Self::AsofProbe(op) => OperatorGlobal::AsofProbe(op.init_global(slots)?),
         })
     }
 
@@ -200,6 +191,7 @@ impl Operator for PhysicalOperator {
             (Self::Filter(op), OperatorGlobal::Stateless) => op.execute(input),
             (Self::Project(op), OperatorGlobal::Stateless) => op.execute(input),
             (Self::Limit(_), OperatorGlobal::Limit(state)) => Ok(state.execute(input)),
+            (Self::AsofProbe(op), OperatorGlobal::AsofProbe(index)) => op.execute(index, input),
             _ => unreachable!("operator and global state always match"),
         }
     }
@@ -301,6 +293,7 @@ pub enum PhysicalSink {
     Aggregate(AggregateSink),
     Sort(SortSink),
     TopN(TopNSink),
+    AsofBuild(AsofBuildSink),
 }
 
 pub struct Pipeline {
@@ -322,6 +315,7 @@ impl PhysicalOperator {
     fn read_slot(&self) -> Option<SlotId> {
         match self {
             Self::Filter(_) | Self::Project(_) | Self::Limit(_) => None,
+            Self::AsofProbe(op) => Some(op.build_slot),
         }
     }
 }
@@ -330,7 +324,7 @@ impl PhysicalSink {
     pub fn produces_ordered(&self) -> bool {
         match self {
             Self::Sort(_) | Self::TopN(_) => true,
-            Self::Collect(_) | Self::Aggregate(_) => false,
+            Self::Collect(_) | Self::Aggregate(_) | Self::AsofBuild(_) => false,
         }
     }
 }
@@ -389,6 +383,7 @@ impl fmt::Display for PhysicalOperator {
                     None => write!(f, "all"),
                 }
             }
+            Self::AsofProbe(op) => write!(f, "{op}"),
         }
     }
 }
@@ -400,6 +395,7 @@ impl fmt::Display for PhysicalSink {
             Self::Aggregate(sink) => write!(f, "{sink}"),
             Self::Sort(sink) => write!(f, "{sink}"),
             Self::TopN(sink) => write!(f, "{sink}"),
+            Self::AsofBuild(sink) => write!(f, "{sink}"),
         }
     }
 }
@@ -492,13 +488,19 @@ fn run_sink<S: Source>(
     pool: Option<&WorkerPool>,
 ) -> EngineResult<SlotValue> {
     let ops = &pipeline.operators;
-    let batches = match &pipeline.sink {
-        PhysicalSink::Collect(sink) => drive(source, ops, sink, slots, pool)?,
-        PhysicalSink::Aggregate(sink) => drive(source, ops, sink, slots, pool)?,
-        PhysicalSink::Sort(sink) => drive(source, ops, sink, slots, pool)?,
-        PhysicalSink::TopN(sink) => drive(source, ops, sink, slots, pool)?,
-    };
-    Ok(SlotValue::Batches(batches))
+    match &pipeline.sink {
+        PhysicalSink::Collect(sink) => {
+            Ok(SlotValue::Batches(drive(source, ops, sink, slots, pool)?))
+        }
+        PhysicalSink::Aggregate(sink) => {
+            Ok(SlotValue::Batches(drive(source, ops, sink, slots, pool)?))
+        }
+        PhysicalSink::Sort(sink) => Ok(SlotValue::Batches(drive(source, ops, sink, slots, pool)?)),
+        PhysicalSink::TopN(sink) => Ok(SlotValue::Batches(drive(source, ops, sink, slots, pool)?)),
+        PhysicalSink::AsofBuild(sink) => {
+            Ok(SlotValue::AsofIndex(drive(source, ops, sink, slots, pool)?))
+        }
+    }
 }
 
 pub fn drive<S: Source, O: Operator, K: Sink>(

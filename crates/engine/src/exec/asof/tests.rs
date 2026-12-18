@@ -5,7 +5,7 @@ use arrow::datatypes::{Field, Schema};
 
 use super::*;
 use crate::exec::pool::WorkerPool;
-use crate::exec::{CollectSink, SlotSource, drive};
+use crate::exec::{CollectSink, PhysicalOperator, SlotSource, drive};
 use crate::logical::asof_join_schema;
 use crate::types::TIMESTAMP_NANOS;
 
@@ -65,7 +65,7 @@ fn run_asof(
 
     let build_sink = AsofBuildSink::new(right_schema, col(0, "ts"), right_keys).unwrap();
     let build_slots = [SlotValue::Batches(right_batches)];
-    let index = drive::<_, AsofProbeOp, _>(
+    let index = drive::<_, PhysicalOperator, _>(
         &SlotSource::new(SlotId(0)),
         &[],
         &build_sink,
@@ -90,7 +90,7 @@ fn run_asof(
     ];
     let out = drive(
         &SlotSource::new(SlotId(0)),
-        &[probe_op],
+        &[PhysicalOperator::AsofProbe(probe_op)],
         &CollectSink,
         &probe_slots,
         pool,
@@ -332,7 +332,7 @@ fn multi_column_on_keys_and_int32_date32_timestamps() {
 
     let keys = vec![col(1, "sym"), col(2, "venue")];
     let build = AsofBuildSink::new(right_schema, col(0, "d"), keys.clone()).unwrap();
-    let index = drive::<_, AsofProbeOp, _>(
+    let index = drive::<_, PhysicalOperator, _>(
         &SlotSource::new(SlotId(0)),
         &[],
         &build,
@@ -352,7 +352,7 @@ fn multi_column_on_keys_and_int32_date32_timestamps() {
     .unwrap();
     let out = drive(
         &SlotSource::new(SlotId(0)),
-        &[probe],
+        &[PhysicalOperator::AsofProbe(probe)],
         &CollectSink,
         &[
             SlotValue::Batches(vec![left_batch]),
@@ -425,7 +425,7 @@ fn init_global_rejects_slot_value_and_schema_mismatches_even_when_empty() {
 
     // Build an empty index with Timestamp(ns) + [Utf8View].
     let build = AsofBuildSink::new(right_schema, col(0, "ts"), vec![col(1, "symbol")]).unwrap();
-    let empty_index = drive::<_, AsofProbeOp, _>(
+    let empty_index = drive::<_, PhysicalOperator, _>(
         &SlotSource::new(SlotId(0)),
         &[],
         &build,

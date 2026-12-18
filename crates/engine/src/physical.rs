@@ -7,12 +7,13 @@ use arrow::datatypes::SchemaRef;
 use storage::runtime::StorageRuntime;
 use storage::scan::Projection;
 
-use crate::error::{EngineError, EngineResult};
+use crate::error::EngineResult;
 use crate::exec::{
-    AggregateSink, CollectSink, FilterOp, LimitOp, PhysicalOperator, PhysicalSink, PhysicalSource,
-    Pipeline, ProjectOp, ScanSource, SlotId, SlotSource, SortSink, TopNSink,
+    AggregateSink, AsofBuildSink, AsofProbeOp, CollectSink, FilterOp, LimitOp, PhysicalOperator,
+    PhysicalSink, PhysicalSource, Pipeline, ProjectOp, ScanSource, SlotId, SlotSource, SortSink,
+    TopNSink,
 };
-use crate::logical::{LogicalPlan, aggregate_schema, project_schema};
+use crate::logical::{LogicalPlan, aggregate_schema, asof_join_schema, project_schema};
 
 mod pushdown;
 
@@ -191,9 +192,39 @@ impl PipelineBuilder {
                 let sink = SortSink::new(keys.clone(), schema.clone())?;
                 Ok(self.break_pipeline(partial, PhysicalSink::Sort(sink), schema))
             }
-            LogicalPlan::AsofJoin(_) => Err(EngineError::NotSupported(
-                "ASOF JOIN execution is not supported yet".to_string(),
-            )),
+            LogicalPlan::AsofJoin(join) => {
+                let mut left_partial = self.build(&join.left)?;
+                let right_partial = self.build(&join.right)?;
+                let right_schema = right_partial.schema.clone();
+                let (left_keys, right_keys): (Vec<_>, Vec<_>) =
+                    join.eq_keys.iter().cloned().unzip();
+                let build_sink = AsofBuildSink::new(
+                    right_schema.clone(),
+                    join.right_timestamp.clone(),
+                    right_keys,
+                )?;
+                let output_schema =
+                    asof_join_schema(&left_partial.schema, &right_schema, join.join_type);
+                let build_slot = SlotId(self.pipelines.len());
+                let probe_op = AsofProbeOp::new(
+                    build_slot,
+                    join.join_type,
+                    join.match_op,
+                    join.left_timestamp.clone(),
+                    left_keys,
+                    left_partial.schema,
+                    output_schema.clone(),
+                )?;
+                probe_op.validate_against_build(&build_sink)?;
+
+                let sealed_slot = self.seal(right_partial, PhysicalSink::AsofBuild(build_sink));
+                debug_assert_eq!(sealed_slot, build_slot);
+                left_partial
+                    .operators
+                    .push(PhysicalOperator::AsofProbe(probe_op));
+                left_partial.schema = output_schema;
+                Ok(left_partial)
+            }
         }
     }
 }
@@ -231,11 +262,15 @@ mod tests {
         catalog
     }
 
-    fn plan_sql(query: &str) -> EngineResult<PhysicalPlan> {
+    fn plan_sql_with(query: &str, catalog: &MemoryCatalog) -> EngineResult<PhysicalPlan> {
         let statements = Parser::parse_sql(&GenericDialect {}, query)?;
-        let logical = sql::bind(statements, &catalog())?;
+        let logical = sql::bind(statements, catalog)?;
         let runtime = Arc::new(StorageRuntime::new(1, 1).unwrap());
         plan(&logical, runtime)
+    }
+
+    fn plan_sql(query: &str) -> EngineResult<PhysicalPlan> {
+        plan_sql_with(query, &catalog())
     }
 
     #[test]
@@ -487,5 +522,149 @@ mod tests {
         let grouped = plan_sql("SELECT name, COUNT(*) FROM people GROUP BY name").unwrap();
         assert!(grouped.pipelines[0].is_parallelizable(&[]));
         assert!(grouped.pipelines[1].is_parallelizable(&grouped.pipelines[..1]));
+    }
+
+    fn market_catalog() -> MemoryCatalog {
+        let mut catalog = MemoryCatalog::new();
+        let trades = Arc::new(Schema::new(vec![
+            Field::new("ts", crate::types::TIMESTAMP_NANOS, false),
+            Field::new("symbol", DataType::Utf8View, false),
+            Field::new("price", DataType::Int64, false),
+        ]));
+        let quotes = Arc::new(Schema::new(vec![
+            Field::new("ts", crate::types::TIMESTAMP_NANOS, false),
+            Field::new("symbol", DataType::Utf8View, false),
+            Field::new("bid", DataType::Int64, false),
+        ]));
+        let fx = Arc::new(Schema::new(vec![
+            Field::new("ts", crate::types::TIMESTAMP_NANOS, false),
+            Field::new("rate", DataType::Int64, false),
+        ]));
+        catalog.register("trades", Snapshot::empty(trades));
+        catalog.register("quotes", Snapshot::empty(quotes));
+        catalog.register("fx", Snapshot::empty(fx));
+        catalog
+    }
+
+    #[test]
+    fn plans_asof_join_and_chained_asof_join_in_topological_order() {
+        let market = market_catalog();
+        let two_way = plan_sql_with(
+            "SELECT t.price, q.bid FROM trades t ASOF JOIN quotes q \
+             MATCH_CONDITION (t.ts >= q.ts) ON t.symbol = q.symbol",
+            &market,
+        )
+        .unwrap();
+        assert_eq!(
+            two_way.to_string(),
+            concat!(
+                "P1: Scan(quotes) → AsofBuildSink: ts=#0 ts, keys=[#1 symbol]\n",
+                "P2: Scan(trades) → AsofProbe: LEFT, build=P1, ts=#0 ts, op=>=, keys=[#1 symbol] → Project: #2 price, #5 bid → CollectSink"
+            )
+        );
+        assert!(two_way.pipelines[0].is_parallelizable(&[]));
+        assert!(two_way.pipelines[1].is_parallelizable(&two_way.pipelines[..1]));
+
+        let three_way = plan_sql_with(
+            "SELECT t.price, q.bid, f.rate \
+             FROM trades t \
+             ASOF JOIN quotes q MATCH_CONDITION (t.ts >= q.ts) ON t.symbol = q.symbol \
+             ASOF JOIN fx f MATCH_CONDITION (t.ts >= f.ts)",
+            &market,
+        )
+        .unwrap();
+        assert_eq!(
+            three_way.to_string(),
+            concat!(
+                "P1: Scan(quotes) → AsofBuildSink: ts=#0 ts, keys=[#1 symbol]\n",
+                "P2: Scan(fx) → AsofBuildSink: ts=#0 ts, keys=[]\n",
+                "P3: Scan(trades) → AsofProbe: LEFT, build=P1, ts=#0 ts, op=>=, keys=[#1 symbol] → AsofProbe: LEFT, build=P2, ts=#0 ts, op=>=, keys=[] → Project: #2 price, #5 bid, #7 rate → CollectSink"
+            )
+        );
+
+        let limit_zero = plan_sql_with(
+            "SELECT t.price, q.bid FROM trades t ASOF JOIN quotes q MATCH_CONDITION (t.ts >= q.ts) LIMIT 0",
+            &market,
+        )
+        .unwrap();
+        assert_eq!(limit_zero.to_string(), "P1: Empty → CollectSink");
+    }
+
+    #[test]
+    fn physical_planner_rejects_mismatched_asof_build_and_probe_types() {
+        use crate::error::EngineError;
+        use crate::expr::Expr;
+        use crate::logical::{AsofJoin, AsofJoinType, AsofMatchOp};
+
+        let runtime = Arc::new(StorageRuntime::new(1, 1).unwrap());
+        let left = LogicalPlan::Scan {
+            table: "left".into(),
+            snapshot: Snapshot::empty(Arc::new(Schema::new(vec![
+                Field::new("ts", DataType::Date32, false),
+                Field::new("sym", DataType::Utf8View, false),
+            ]))),
+            projection: None,
+        };
+        let right = LogicalPlan::Scan {
+            table: "right".into(),
+            snapshot: Snapshot::empty(Arc::new(Schema::new(vec![
+                Field::new("ts", crate::types::TIMESTAMP_NANOS, false),
+                Field::new("sym", DataType::Int64, false),
+            ]))),
+            projection: None,
+        };
+
+        let ts_mismatch = LogicalPlan::AsofJoin(Box::new(AsofJoin {
+            left: left.clone(),
+            right: right.clone(),
+            join_type: AsofJoinType::Left,
+            match_op: AsofMatchOp::GtEq,
+            eq_keys: Vec::new(),
+            left_timestamp: Expr::Column {
+                index: 0,
+                name: "ts".into(),
+            },
+            right_timestamp: Expr::Column {
+                index: 0,
+                name: "ts".into(),
+            },
+        }));
+        let err = plan(&ts_mismatch, runtime.clone()).err().unwrap();
+        assert!(matches!(err, EngineError::Execution(msg) if msg.contains("timestamp type")));
+
+        let left_ns = LogicalPlan::Scan {
+            table: "left".into(),
+            snapshot: Snapshot::empty(Arc::new(Schema::new(vec![
+                Field::new("ts", crate::types::TIMESTAMP_NANOS, false),
+                Field::new("sym", DataType::Utf8View, false),
+            ]))),
+            projection: None,
+        };
+        let key_mismatch = LogicalPlan::AsofJoin(Box::new(AsofJoin {
+            left: left_ns,
+            right,
+            join_type: AsofJoinType::Left,
+            match_op: AsofMatchOp::GtEq,
+            eq_keys: vec![(
+                Expr::Column {
+                    index: 1,
+                    name: "sym".into(),
+                },
+                Expr::Column {
+                    index: 1,
+                    name: "sym".into(),
+                },
+            )],
+            left_timestamp: Expr::Column {
+                index: 0,
+                name: "ts".into(),
+            },
+            right_timestamp: Expr::Column {
+                index: 0,
+                name: "ts".into(),
+            },
+        }));
+        let err = plan(&key_mismatch, runtime).err().unwrap();
+        assert!(matches!(err, EngineError::Execution(msg) if msg.contains("key types")));
     }
 }

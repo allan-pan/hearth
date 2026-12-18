@@ -767,6 +767,50 @@ fn executor_validates_pipeline_dag_topological_order_upfront() {
     );
     assert!(!executor.has_pool());
 
+    // Operator-level forward slot reference (AsofProbe on P1 referencing P2) must fail upfront
+    // before WorkerPool is initialized.
+    let probe_schema = Arc::new(Schema::new(vec![
+        Field::new("ts", DataType::Int64, false),
+        Field::new("ts", DataType::Int64, true),
+    ]));
+    let probe = AsofProbeOp::new(
+        SlotId(1),
+        crate::logical::AsofJoinType::Left,
+        crate::logical::AsofMatchOp::GtEq,
+        crate::expr::Expr::Column {
+            index: 0,
+            name: "ts".into(),
+        },
+        Vec::new(),
+        Arc::new(Schema::new(vec![Field::new("ts", DataType::Int64, false)])),
+        probe_schema.clone(),
+    )
+    .unwrap();
+    let bad_probe_plan = PhysicalPlan {
+        schema: probe_schema,
+        pipelines: vec![
+            Pipeline {
+                source: PhysicalSource::Empty,
+                operators: vec![PhysicalOperator::AsofProbe(probe)],
+                sink: PhysicalSink::Collect(CollectSink),
+            },
+            Pipeline {
+                source: PhysicalSource::Empty,
+                operators: Vec::new(),
+                sink: PhysicalSink::Collect(CollectSink),
+            },
+        ],
+    };
+    let err = executor
+        .execute(bad_probe_plan)
+        .err()
+        .expect("expected operator DAG error");
+    assert!(
+        matches!(err, EngineError::Execution(ref msg) if msg.contains("P1") && msg.contains("P2")),
+        "{err:?}"
+    );
+    assert!(!executor.has_pool());
+
     // Valid topological order: P2 reads P1.
     let valid = PhysicalPlan {
         schema,
