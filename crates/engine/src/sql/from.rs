@@ -1,9 +1,16 @@
-use sqlparser::ast::{ObjectName, ObjectNamePart, TableAlias, TableFactor, TableWithJoins};
+use sqlparser::ast::{
+    self, Join, JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, TableAlias, TableFactor,
+    TableWithJoins,
+};
 
+use super::aggregate::reject_aggregates;
+use super::bind_expr::bind_expr;
 use super::{BindScope, normalize, not_supported, reject_present};
 use crate::catalog::Catalog;
 use crate::error::{EngineError, EngineResult};
-use crate::logical::LogicalPlan;
+use crate::expr::{BinaryOp, Expr};
+use crate::logical::{AsofJoin, AsofJoinType, AsofMatchOp, LogicalPlan};
+use crate::types::is_asof_match_type;
 
 pub(super) fn bind_from(
     from: Vec<TableWithJoins>,
@@ -16,10 +23,18 @@ pub(super) fn bind_from(
             _ => not_supported("more than one table in FROM"),
         });
     };
-    if !joins.is_empty() {
-        return Err(not_supported("JOIN"));
-    }
 
+    let (mut plan, mut scope) = bind_table_factor(relation, catalog)?;
+    for join in joins {
+        (plan, scope) = bind_join(plan, scope, join, catalog)?;
+    }
+    Ok((plan, scope))
+}
+
+fn bind_table_factor(
+    relation: TableFactor,
+    catalog: &dyn Catalog,
+) -> EngineResult<(LogicalPlan, BindScope)> {
     let TableFactor::Table {
         name,
         alias,
@@ -76,6 +91,180 @@ pub(super) fn bind_from(
         },
         BindScope::from_table(schema, qualifier),
     ))
+}
+
+fn bind_join(
+    left: LogicalPlan,
+    left_scope: BindScope,
+    join: Join,
+    catalog: &dyn Catalog,
+) -> EngineResult<(LogicalPlan, BindScope)> {
+    let Join {
+        relation,
+        global,
+        join_operator,
+    } = join;
+    if global {
+        return Err(not_supported("GLOBAL JOIN"));
+    }
+    let JoinOperator::AsOf {
+        match_condition,
+        constraint,
+    } = join_operator
+    else {
+        return Err(not_supported("JOIN other than ASOF JOIN"));
+    };
+
+    let (right, right_scope) = bind_table_factor(relation, catalog)?;
+    let join_type = AsofJoinType::Left;
+    let left_len = left_scope.schema().fields().len();
+    let combined_scope = left_scope.join(right_scope, join_type == AsofJoinType::Left)?;
+
+    let (match_op, left_timestamp, right_timestamp) =
+        bind_match_condition(match_condition, &combined_scope, left_len)?;
+    let eq_keys = bind_join_constraint(constraint, &combined_scope, left_len)?;
+
+    let plan = LogicalPlan::AsofJoin(Box::new(AsofJoin {
+        left,
+        right,
+        match_op,
+        eq_keys,
+        join_type,
+        left_timestamp,
+        right_timestamp,
+    }));
+    Ok((plan, combined_scope))
+}
+
+fn bind_match_condition(
+    expr: ast::Expr,
+    combined_scope: &BindScope,
+    left_len: usize,
+) -> EngineResult<(AsofMatchOp, Expr, Expr)> {
+    let bound = bind_expr(expr, combined_scope)?;
+    reject_aggregates(&bound, "ASOF JOIN MATCH_CONDITION")?;
+
+    let Expr::Binary { left, op, right } = bound else {
+        return Err(EngineError::Bind(
+            "ASOF JOIN MATCH_CONDITION must be a single >, >=, <, or <= comparison".to_string(),
+        ));
+    };
+    let Some(match_op) = AsofMatchOp::from_binary_op(op) else {
+        return Err(EngineError::Bind(format!(
+            "ASOF JOIN MATCH_CONDITION must use >, >=, <, or <=, got {op}"
+        )));
+    };
+
+    let ts_type = left.data_type(combined_scope.schema());
+    let pair = orient_pair(*left, *right, left_len, "ASOF JOIN MATCH_CONDITION")?;
+    let match_op = if pair.swapped {
+        match_op.flip()
+    } else {
+        match_op
+    };
+
+    if !is_asof_match_type(&ts_type) {
+        return Err(EngineError::Bind(format!(
+            "ASOF JOIN MATCH_CONDITION requires a timestamp, integer, or date type, got {ts_type}"
+        )));
+    }
+    Ok((match_op, pair.left, pair.right))
+}
+
+fn bind_join_constraint(
+    constraint: JoinConstraint,
+    combined_scope: &BindScope,
+    left_len: usize,
+) -> EngineResult<Vec<(Expr, Expr)>> {
+    match constraint {
+        JoinConstraint::None => Ok(Vec::new()),
+        JoinConstraint::On(expr) => {
+            let bound = bind_expr(expr, combined_scope)?;
+            reject_aggregates(&bound, "ASOF JOIN ON")?;
+
+            let mut conjuncts = Vec::new();
+            bound.split_conjuncts(&mut conjuncts);
+            conjuncts
+                .into_iter()
+                .map(|conjunct| {
+                    let Expr::Binary {
+                        left,
+                        op: BinaryOp::Eq,
+                        right,
+                    } = conjunct
+                    else {
+                        return Err(EngineError::Bind(format!(
+                            "ASOF JOIN ON only supports equality comparisons combined with AND, got {conjunct}"
+                        )));
+                    };
+                    let pair = orient_pair(*left, *right, left_len, "ASOF JOIN ON")?;
+                    Ok((pair.left, pair.right))
+                })
+                .collect()
+        }
+        JoinConstraint::Using(_) | JoinConstraint::UsingAlias(..) => {
+            Err(not_supported("JOIN ... USING"))
+        }
+        JoinConstraint::Natural => Err(not_supported("NATURAL JOIN")),
+    }
+}
+
+enum SidedExpr {
+    Left(Expr),
+    Right(Expr),
+}
+
+struct OrientedPair {
+    left: Expr,
+    right: Expr,
+    swapped: bool,
+}
+
+fn orient_pair(lhs: Expr, rhs: Expr, left_len: usize, clause: &str) -> EngineResult<OrientedPair> {
+    match (
+        classify_and_rebase(lhs, left_len, clause)?,
+        classify_and_rebase(rhs, left_len, clause)?,
+    ) {
+        (SidedExpr::Left(left), SidedExpr::Right(right)) => Ok(OrientedPair {
+            left,
+            right,
+            swapped: false,
+        }),
+        (SidedExpr::Right(right), SidedExpr::Left(left)) => Ok(OrientedPair {
+            left,
+            right,
+            swapped: true,
+        }),
+        _ => Err(EngineError::Bind(format!(
+            "{clause} must compare a left-side expression with a right-side expression"
+        ))),
+    }
+}
+
+fn classify_and_rebase(expr: Expr, left_len: usize, clause: &str) -> EngineResult<SidedExpr> {
+    let (mut has_left, mut has_right) = (false, false);
+    expr.visit_columns(|index| {
+        if index < left_len {
+            has_left = true;
+        } else {
+            has_right = true;
+        }
+    });
+    match (has_left, has_right) {
+        (false, false) => Err(EngineError::Bind(format!(
+            "{clause} operand {expr} must reference a table column"
+        ))),
+        (true, false) => Ok(SidedExpr::Left(expr)),
+        (false, true) => Ok(SidedExpr::Right(expr.map_columns(|index, name| {
+            Expr::Column {
+                index: index - left_len,
+                name,
+            }
+        }))),
+        (true, true) => Err(EngineError::Bind(format!(
+            "{clause} operand {expr} cannot reference both sides of the join"
+        ))),
+    }
 }
 
 fn table_name(name: ObjectName) -> EngineResult<String> {

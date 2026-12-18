@@ -11,6 +11,7 @@ use crate::expr::{BinaryOp, Expr, ScalarValue};
 
 mod aggregate;
 mod arithmetic;
+mod asof;
 mod coerce;
 mod dates;
 mod order;
@@ -62,18 +63,26 @@ fn plan_text(sql: &str) -> String {
     bind_sql(sql).unwrap().to_string()
 }
 
-fn not_supported_message(sql: &str) -> String {
-    match bind_sql(sql) {
+fn expect_not_supported(sql: &str, result: EngineResult<LogicalPlan>) -> String {
+    match result {
         Err(EngineError::NotSupported(msg)) => msg,
         other => panic!("expected NotSupported for {sql:?}, got {other:?}"),
     }
 }
 
-fn bind_error_message(sql: &str) -> String {
-    match bind_sql(sql) {
+fn expect_bind_error(sql: &str, result: EngineResult<LogicalPlan>) -> String {
+    match result {
         Err(EngineError::Bind(msg)) => msg,
         other => panic!("expected a Bind error for {sql:?}, got {other:?}"),
     }
+}
+
+fn not_supported_message(sql: &str) -> String {
+    expect_not_supported(sql, bind_sql(sql))
+}
+
+fn bind_error_message(sql: &str) -> String {
+    expect_bind_error(sql, bind_sql(sql))
 }
 
 fn filter_text(predicate: &str) -> String {

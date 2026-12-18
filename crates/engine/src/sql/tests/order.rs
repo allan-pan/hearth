@@ -100,22 +100,21 @@ fn order_by_rejects_ambiguous_output_columns() {
 
 #[test]
 fn unqualified_lookup_rejects_ambiguous_columns_across_qualifiers() {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("ts", DataType::Int64, false),
-        Field::new("price", DataType::Int64, false),
-        Field::new("ts", DataType::Int64, false),
-        Field::new("bid", DataType::Int64, false),
-    ]));
-    let scope = BindScope {
-        schema,
-        qualifiers: vec![
-            Some("t".to_string()),
-            Some("t".to_string()),
-            Some("q".to_string()),
-            Some("q".to_string()),
-        ],
-        unselected: None,
-    };
+    let left = BindScope::from_table(
+        Arc::new(Schema::new(vec![
+            Field::new("ts", DataType::Int64, false),
+            Field::new("price", DataType::Int64, false),
+        ])),
+        "t".into(),
+    );
+    let right = BindScope::from_table(
+        Arc::new(Schema::new(vec![
+            Field::new("ts", DataType::Int64, false),
+            Field::new("bid", DataType::Int64, false),
+        ])),
+        "q".into(),
+    );
+    let scope = left.join(right, false).unwrap();
     let err = scope.resolve_unqualified("ts").unwrap_err();
     assert!(
         matches!(err, EngineError::Bind(ref msg) if msg.contains("ambiguous") && msg.contains("ts")),

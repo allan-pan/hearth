@@ -1,4 +1,7 @@
 //! Binds sqlparser's AST into a `LogicalPlan`.
+use std::ops::Range;
+use std::sync::Arc;
+
 use arrow::datatypes::{Schema, SchemaRef};
 use sqlparser::ast::{GroupByExpr, Ident, Query, Select, SelectFlavor, SetExpr, Statement};
 
@@ -25,7 +28,7 @@ use projection::bind_projection;
 
 pub(super) struct BindScope {
     schema: SchemaRef,
-    qualifiers: Vec<Option<String>>,
+    relations: Vec<(String, Range<usize>)>,
     unselected: Option<SchemaRef>,
 }
 
@@ -34,16 +37,15 @@ impl BindScope {
         let len = schema.fields().len();
         Self {
             schema,
-            qualifiers: vec![Some(qualifier); len],
+            relations: vec![(qualifier, 0..len)],
             unselected: None,
         }
     }
 
     pub(super) fn order_by(output: SchemaRef, input: SchemaRef) -> Self {
-        let len = output.fields().len();
         Self {
             schema: output,
-            qualifiers: vec![None; len],
+            relations: Vec::new(),
             unselected: Some(input),
         }
     }
@@ -52,18 +54,64 @@ impl BindScope {
         &self.schema
     }
 
-    fn resolve_unique(
-        &self,
-        predicate: impl Fn(usize, &str) -> bool,
-        missing: impl FnOnce() -> EngineError,
-        ambiguous_name: &str,
-    ) -> EngineResult<Expr> {
-        let mut matches = self
+    fn relation_range(&self, qualifier: &str) -> Option<Range<usize>> {
+        self.relations
+            .iter()
+            .find(|(q, _)| q == qualifier)
+            .map(|(_, range)| range.clone())
+    }
+
+    pub(super) fn join(
+        mut self,
+        right: BindScope,
+        right_nullable: bool,
+    ) -> EngineResult<BindScope> {
+        for (qualifier, _) in &right.relations {
+            if self.relation_range(qualifier).is_some() {
+                return Err(EngineError::Bind(format!(
+                    "duplicate table or alias {qualifier} in FROM"
+                )));
+            }
+        }
+        let left_len = self.schema.fields().len();
+        let right_fields = right.schema.fields().iter().map(|f| {
+            if right_nullable {
+                Arc::new(f.as_ref().clone().with_nullable(true))
+            } else {
+                f.clone()
+            }
+        });
+        let fields: Vec<_> = self
             .schema
             .fields()
             .iter()
-            .enumerate()
-            .filter(|(i, f)| predicate(*i, f.name()));
+            .cloned()
+            .chain(right_fields)
+            .collect();
+        self.relations.extend(
+            right
+                .relations
+                .into_iter()
+                .map(|(q, range)| (q, (range.start + left_len)..(range.end + left_len))),
+        );
+        Ok(BindScope {
+            schema: Arc::new(Schema::new(fields)),
+            relations: self.relations,
+            unselected: None,
+        })
+    }
+
+    fn resolve_unique(
+        &self,
+        range: Range<usize>,
+        name: &str,
+        missing: impl FnOnce() -> EngineError,
+        ambiguous_name: &str,
+    ) -> EngineResult<Expr> {
+        let mut matches = range.filter_map(|index| {
+            let field = self.schema.field(index);
+            (field.name() == name).then_some((index, field))
+        });
         match (matches.next(), matches.next()) {
             (None, _) => Err(missing()),
             (Some((index, field)), None) => Ok(Expr::Column {
@@ -77,17 +125,14 @@ impl BindScope {
     }
 
     pub(super) fn resolve_qualified(&self, qualifier: &str, name: &str) -> EngineResult<Expr> {
-        if !self
-            .qualifiers
-            .iter()
-            .any(|q| q.as_deref() == Some(qualifier))
-        {
+        let Some(range) = self.relation_range(qualifier) else {
             return Err(EngineError::Bind(format!(
                 "table qualifier {qualifier} not found in scope"
             )));
-        }
+        };
         self.resolve_unique(
-            |i, field_name| self.qualifiers[i].as_deref() == Some(qualifier) && field_name == name,
+            range,
+            name,
             || EngineError::Bind(format!("column {qualifier}.{name} does not exist")),
             &format!("{qualifier}.{name}"),
         )
@@ -95,7 +140,8 @@ impl BindScope {
 
     pub(super) fn resolve_unqualified(&self, name: &str) -> EngineResult<Expr> {
         self.resolve_unique(
-            |_, field_name| field_name == name,
+            0..self.schema.fields().len(),
+            name,
             || {
                 if self
                     .unselected
@@ -112,28 +158,23 @@ impl BindScope {
     }
 
     pub(super) fn expand_qualified(&self, qualifier: &str) -> EngineResult<Vec<(Expr, String)>> {
-        let result: Vec<(Expr, String)> = self
-            .schema
-            .fields()
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| self.qualifiers[*i].as_deref() == Some(qualifier))
-            .map(|(index, field)| {
-                (
-                    Expr::Column {
-                        index,
-                        name: field.name().clone(),
-                    },
-                    field.name().clone(),
-                )
-            })
-            .collect();
-        if result.is_empty() {
+        let Some(range) = self.relation_range(qualifier) else {
             return Err(EngineError::Bind(format!(
                 "table qualifier {qualifier} not found in scope"
             )));
-        }
-        Ok(result)
+        };
+        Ok(range
+            .map(|index| {
+                let name = self.schema.field(index).name().clone();
+                (
+                    Expr::Column {
+                        index,
+                        name: name.clone(),
+                    },
+                    name,
+                )
+            })
+            .collect())
     }
 }
 

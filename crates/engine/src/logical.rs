@@ -5,7 +5,7 @@ use std::sync::Arc;
 use arrow::datatypes::{Field, Schema, SchemaRef};
 use storage::table::Snapshot;
 
-use crate::expr::{AggExpr, Expr, SortKey};
+use crate::expr::{AggExpr, BinaryOp, Expr, SortKey};
 
 #[derive(Debug, Clone)]
 pub enum LogicalPlan {
@@ -36,10 +36,6 @@ pub enum LogicalPlan {
         skip: usize,
         fetch: Option<usize>,
     },
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "constructed by ASOF JOIN binder")
-    )]
     AsofJoin(Box<AsofJoin>),
 }
 
@@ -195,13 +191,13 @@ impl LogicalPlan {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "constructed by ASOF JOIN binder")
-)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AsofJoinType {
     Left,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "sqlparser 0.64 only parses ASOF JOIN (left)")
+    )]
     Inner,
 }
 
@@ -214,16 +210,33 @@ impl fmt::Display for AsofJoinType {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "constructed by ASOF JOIN binder")
-)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AsofMatchOp {
     GtEq,
     Gt,
     LtEq,
     Lt,
+}
+
+impl AsofMatchOp {
+    pub fn from_binary_op(op: BinaryOp) -> Option<Self> {
+        match op {
+            BinaryOp::GtEq => Some(Self::GtEq),
+            BinaryOp::Gt => Some(Self::Gt),
+            BinaryOp::LtEq => Some(Self::LtEq),
+            BinaryOp::Lt => Some(Self::Lt),
+            _ => None,
+        }
+    }
+
+    pub fn flip(self) -> Self {
+        match self {
+            Self::GtEq => Self::LtEq,
+            Self::Gt => Self::Lt,
+            Self::LtEq => Self::GtEq,
+            Self::Lt => Self::Gt,
+        }
+    }
 }
 
 impl fmt::Display for AsofMatchOp {

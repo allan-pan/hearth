@@ -9,6 +9,14 @@ pub fn is_timestamp_nanos(data_type: &DataType) -> bool {
     *data_type == TIMESTAMP_NANOS
 }
 
+pub fn is_asof_match_type(data_type: &DataType) -> bool {
+    is_timestamp_nanos(data_type)
+        || matches!(
+            data_type,
+            DataType::Int32 | DataType::Int64 | DataType::Date32
+        )
+}
+
 pub fn is_numeric(data_type: &DataType) -> bool {
     matches!(
         data_type,
@@ -262,6 +270,23 @@ mod tests {
             DataType::Timestamp(TimeUnit::Microsecond, None),
             None,
         );
+    }
+
+    #[test]
+    fn asof_match_types_accept_only_nanos_integers_and_date32() {
+        for dt in [TIMESTAMP_NANOS, Int64, Int32, Date32] {
+            assert!(is_asof_match_type(&dt), "expected {dt} to be supported");
+        }
+        for dt in [
+            Float64,
+            Decimal128(15, 2),
+            Boolean,
+            Utf8View,
+            DataType::Timestamp(TimeUnit::Microsecond, None),
+            DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+        ] {
+            assert!(!is_asof_match_type(&dt), "expected {dt} to be rejected");
+        }
     }
 
     #[test]
