@@ -115,7 +115,11 @@ fn prune_unary(
     };
 
     if let Some(ref mut cols) = child_required {
-        visit_unary_exprs(&plan, |expr| expr.collect_columns(cols));
+        visit_unary_exprs(&plan, |expr| {
+            expr.visit_columns(|i| {
+                cols.insert(i);
+            });
+        });
     }
 
     let mut child_change = OutputChange::None;
@@ -226,25 +230,19 @@ fn map_unary_exprs(plan: LogicalPlan, mut f: impl FnMut(Expr) -> Expr) -> Logica
 }
 
 fn remap_expr(expr: Expr, kept: &[usize]) -> Expr {
-    match expr {
-        Expr::Column { index, name } => Expr::Column {
-            index: kept
-                .binary_search(&index)
-                .expect("referenced column must be kept"),
-            name,
-        },
-        other => other.map_children(|child| remap_expr(child, kept)),
-    }
+    expr.map_columns(|index, name| Expr::Column {
+        index: kept
+            .binary_search(&index)
+            .expect("referenced column must be kept"),
+        name,
+    })
 }
 
 fn refresh_names(expr: Expr, input_schema: &Schema) -> Expr {
-    match expr {
-        Expr::Column { index, .. } => Expr::Column {
-            index,
-            name: input_schema.field(index).name().clone(),
-        },
-        other => other.map_children(|child| refresh_names(child, input_schema)),
-    }
+    expr.map_columns(|index, _| Expr::Column {
+        index,
+        name: input_schema.field(index).name().clone(),
+    })
 }
 
 fn fallback_position(schema: &Schema, projection: Option<&[usize]>, num_cols: usize) -> usize {

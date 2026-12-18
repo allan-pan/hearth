@@ -1,5 +1,4 @@
 //! Bound, typed expressions and constants.
-use std::collections::BTreeSet;
 use std::fmt;
 
 use arrow::datatypes::{DataType, Schema};
@@ -251,11 +250,38 @@ impl Expr {
         !self.any_child(|child| !f(child))
     }
 
-    pub fn collect_columns(&self, out: &mut BTreeSet<usize>) {
-        if let Expr::Column { index, .. } = self {
-            out.insert(*index);
-        } else {
-            self.for_each_child(|child| child.collect_columns(out));
+    pub fn visit_columns(&self, mut f: impl FnMut(usize)) {
+        fn walk(expr: &Expr, f: &mut impl FnMut(usize)) {
+            if let Expr::Column { index, .. } = expr {
+                f(*index);
+            } else {
+                expr.for_each_child(|child| walk(child, f));
+            }
+        }
+        walk(self, &mut f);
+    }
+
+    pub fn map_columns(self, mut f: impl FnMut(usize, String) -> Expr) -> Expr {
+        fn walk(expr: Expr, f: &mut impl FnMut(usize, String) -> Expr) -> Expr {
+            match expr {
+                Expr::Column { index, name } => f(index, name),
+                other => other.map_children(|child| walk(child, f)),
+            }
+        }
+        walk(self, &mut f)
+    }
+
+    pub fn split_conjuncts(self, out: &mut Vec<Expr>) {
+        match self {
+            Expr::Binary {
+                left,
+                op: BinaryOp::And,
+                right,
+            } => {
+                left.split_conjuncts(out);
+                right.split_conjuncts(out);
+            }
+            other => out.push(other),
         }
     }
 

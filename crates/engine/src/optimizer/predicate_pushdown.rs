@@ -23,7 +23,7 @@ fn push_down(plan: LogicalPlan, pending: Vec<Expr>) -> LogicalPlan {
             let (infallible, fallible): (Vec<_>, Vec<_>) =
                 pending.into_iter().partition(Expr::is_infallible);
             let mut next = Vec::new();
-            split_conjuncts(predicate, &mut next);
+            predicate.split_conjuncts(&mut next);
             next.extend(infallible);
             wrap_filter(push_down(*input, next), fallible)
         }
@@ -51,20 +51,6 @@ fn push_down(plan: LogicalPlan, pending: Vec<Expr>) -> LogicalPlan {
     }
 }
 
-fn split_conjuncts(expr: Expr, out: &mut Vec<Expr>) {
-    match expr {
-        Expr::Binary {
-            left,
-            op: BinaryOp::And,
-            right,
-        } => {
-            split_conjuncts(*left, out);
-            split_conjuncts(*right, out);
-        }
-        _ => out.push(expr),
-    }
-}
-
 fn wrap_filter(input: LogicalPlan, conjuncts: Vec<Expr>) -> LogicalPlan {
     match conjuncts.into_iter().reduce(|left, right| Expr::Binary {
         left: Box::new(left),
@@ -80,10 +66,7 @@ fn wrap_filter(input: LogicalPlan, conjuncts: Vec<Expr>) -> LogicalPlan {
 }
 
 fn substitute(expr: Expr, project_exprs: &[(Expr, String)]) -> Expr {
-    match expr {
-        Expr::Column { index, .. } => project_exprs[index].0.clone(),
-        other => other.map_children(|child| substitute(child, project_exprs)),
-    }
+    expr.map_columns(|index, _| project_exprs[index].0.clone())
 }
 
 #[cfg(test)]
