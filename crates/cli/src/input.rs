@@ -2,6 +2,7 @@
 
 use crate::args::OutputFormat;
 use crate::error::{CliError, CliResult};
+use crate::timer::TimerMode;
 
 pub(crate) const META_HELP: &str = "\
 Commands:
@@ -10,6 +11,7 @@ Commands:
   .schema <table>            Show columns and sort key for a table
   .explain <sql>             Show bound, optimized, and physical plans
   .format <table|csv|json>   Switch output format
+  .timer <on|off>            Toggle query real/user/sys timing
   .reload                    Reload tables from the data directory
   .quit, .exit               Exit the session";
 
@@ -20,6 +22,7 @@ pub(crate) enum MetaCommand {
     Schema(String),
     Explain(String),
     Format(OutputFormat),
+    Timer(TimerMode),
     Reload,
     Quit,
 }
@@ -41,6 +44,7 @@ impl InputAction {
             Self::Meta(MetaCommand::Schema(table)) => Some(format!(".schema {table}")),
             Self::Meta(MetaCommand::Explain(sql)) => Some(format!(".explain {sql}")),
             Self::Meta(MetaCommand::Format(fmt)) => Some(format!(".format {fmt}")),
+            Self::Meta(MetaCommand::Timer(mode)) => Some(format!(".timer {mode}")),
         }
     }
 }
@@ -238,6 +242,9 @@ fn parse_meta_command(trimmed: &str) -> CliResult<MetaCommand> {
         ".format" => Ok(MetaCommand::Format(
             require_one_arg(rest, "usage: .format <table|csv|json>")?.parse()?,
         )),
+        ".timer" => Ok(MetaCommand::Timer(
+            require_one_arg(rest, "usage: .timer <on|off>")?.parse()?,
+        )),
         ".explain" => {
             if rest.is_empty() {
                 return Err(CliError::Recoverable("usage: .explain <sql>".to_owned()));
@@ -298,6 +305,14 @@ mod tests {
             vec![InputAction::Meta(MetaCommand::Format(OutputFormat::Json))]
         );
         assert_eq!(
+            buf.push_line(".timer on").unwrap(),
+            vec![InputAction::Meta(MetaCommand::Timer(TimerMode::On))]
+        );
+        assert_eq!(
+            buf.push_line(".timer OFF").unwrap(),
+            vec![InputAction::Meta(MetaCommand::Timer(TimerMode::Off))]
+        );
+        assert_eq!(
             buf.push_line(".reload").unwrap(),
             vec![InputAction::Meta(MetaCommand::Reload)]
         );
@@ -321,6 +336,9 @@ mod tests {
         assert!(buf.push_line(".schema a b").is_err());
         assert!(buf.push_line(".format").is_err());
         assert!(buf.push_line(".format xml").is_err());
+        assert!(buf.push_line(".timer").is_err());
+        assert!(buf.push_line(".timer maybe").is_err());
+        assert!(buf.push_line(".timer on off").is_err());
         assert!(buf.push_line(".explain   ").is_err());
     }
 
@@ -459,6 +477,14 @@ mod tests {
         assert_eq!(
             InputAction::Meta(MetaCommand::Format(OutputFormat::Csv)).history_entry(),
             Some(".format csv".to_owned())
+        );
+        assert_eq!(
+            InputAction::Meta(MetaCommand::Timer(TimerMode::On)).history_entry(),
+            Some(".timer on".to_owned())
+        );
+        assert_eq!(
+            InputAction::Meta(MetaCommand::Timer(TimerMode::Off)).history_entry(),
+            Some(".timer off".to_owned())
         );
         assert_eq!(InputAction::Meta(MetaCommand::Quit).history_entry(), None);
     }

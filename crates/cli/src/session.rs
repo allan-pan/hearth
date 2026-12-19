@@ -3,7 +3,6 @@
 use std::io::{BufRead, Write};
 use std::ops::ControlFlow;
 use std::sync::Arc;
-use std::time::Instant;
 
 use arrow::record_batch::RecordBatch;
 use engine::Engine;
@@ -14,6 +13,7 @@ use crate::catalog::DirCatalog;
 use crate::error::{CliError, CliResult};
 use crate::format::{format_result, format_schema, format_tables};
 use crate::input::{InputAction, META_HELP, MetaCommand, SqlBuffer};
+use crate::timer::{QueryTimer, QueryTiming, TimerMode};
 
 pub(crate) enum LineEvent {
     Line(String),
@@ -30,25 +30,38 @@ pub(crate) struct Session {
     catalog: Arc<DirCatalog>,
     engine: Engine,
     format: OutputFormat,
+    timer: TimerMode,
 }
 
 impl Session {
-    pub(crate) fn new(catalog: Arc<DirCatalog>, engine: Engine, format: OutputFormat) -> Self {
+    pub(crate) fn new(
+        catalog: Arc<DirCatalog>,
+        engine: Engine,
+        format: OutputFormat,
+        timer: TimerMode,
+    ) -> Self {
         Self {
             catalog,
             engine,
             format,
+            timer,
         }
     }
 
-    pub(crate) fn run_command(&mut self, sql: &str, out: &mut impl Write) -> CliResult<()> {
-        self.run_script(&mut sql.as_bytes(), out)
+    pub(crate) fn run_command(
+        &mut self,
+        sql: &str,
+        out: &mut impl Write,
+        err: &mut impl Write,
+    ) -> CliResult<()> {
+        self.run_script(&mut sql.as_bytes(), out, err)
     }
 
     pub(crate) fn run_script(
         &mut self,
         reader: &mut impl BufRead,
         out: &mut impl Write,
+        err: &mut impl Write,
     ) -> CliResult<()> {
         let mut buffer = SqlBuffer::new();
         let mut line = String::new();
@@ -61,7 +74,7 @@ impl Session {
             } else {
                 buffer.push_line(&line)?
             };
-            if let ControlFlow::Break(()) = self.execute_actions(actions, out, false)? {
+            if let ControlFlow::Break(()) = self.execute_actions(actions, out, err, false)? {
                 return Ok(());
             }
             if eof {
@@ -106,7 +119,7 @@ impl Session {
                         input.record_history(&entry);
                     }
                 }
-                self.execute_actions(actions, out, true)
+                self.execute_actions(actions, out, err, true)
             });
             match run_result {
                 Ok(ControlFlow::Continue(())) if eof => return Ok(()),
@@ -128,10 +141,11 @@ impl Session {
         &mut self,
         actions: Vec<InputAction>,
         out: &mut impl Write,
+        err: &mut impl Write,
         interactive: bool,
     ) -> CliResult<ControlFlow<()>> {
         for action in actions {
-            if let ControlFlow::Break(()) = self.execute_action(action, out, interactive)? {
+            if let ControlFlow::Break(()) = self.execute_action(action, out, err, interactive)? {
                 return Ok(ControlFlow::Break(()));
             }
         }
@@ -142,20 +156,11 @@ impl Session {
         &mut self,
         action: InputAction,
         out: &mut impl Write,
+        err: &mut impl Write,
         interactive: bool,
     ) -> CliResult<ControlFlow<()>> {
         match action {
-            InputAction::Sql(sql) => {
-                let start = Instant::now();
-                let result = self.engine.sql(&sql)?;
-                let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-                format_result(&result, self.format, out)?;
-                if interactive && self.format == OutputFormat::Table {
-                    let rows: usize = result.batches.iter().map(RecordBatch::num_rows).sum();
-                    let label = if rows == 1 { "row" } else { "rows" };
-                    writeln!(out, "({rows} {label} in {elapsed_ms:.2} ms)")?;
-                }
-            }
+            InputAction::Sql(sql) => self.execute_sql(&sql, out, err, interactive)?,
             InputAction::Meta(cmd) => match cmd {
                 MetaCommand::Help => writeln!(out, "{META_HELP}")?,
                 MetaCommand::Tables => {
@@ -179,6 +184,12 @@ impl Session {
                         writeln!(out, "output format set to {fmt}")?;
                     }
                 }
+                MetaCommand::Timer(mode) => {
+                    self.timer = mode;
+                    if interactive {
+                        writeln!(out, "timer set to {mode}")?;
+                    }
+                }
                 MetaCommand::Reload => {
                     let count = self.catalog.reload()?;
                     if interactive {
@@ -191,6 +202,47 @@ impl Session {
         }
         out.flush()?;
         Ok(ControlFlow::Continue(()))
+    }
+
+    fn execute_sql(
+        &self,
+        sql: &str,
+        out: &mut impl Write,
+        err: &mut impl Write,
+        interactive: bool,
+    ) -> CliResult<()> {
+        let show_row_footer = interactive && self.format == OutputFormat::Table;
+        let timer = QueryTimer::start(self.timer, show_row_footer);
+        let result = self.engine.sql(sql)?;
+        let timing = timer.elapsed();
+        format_result(&result, self.format, out)?;
+
+        let row_summary = || {
+            let rows: usize = result.batches.iter().map(RecordBatch::num_rows).sum();
+            (rows, if rows == 1 { "row" } else { "rows" })
+        };
+
+        match timing {
+            QueryTiming::None => {}
+            QueryTiming::Wall(real) => {
+                let (rows, label) = row_summary();
+                writeln!(
+                    out,
+                    "({rows} {label} in {:.2} ms)",
+                    real.as_secs_f64() * 1000.0
+                )?;
+            }
+            QueryTiming::Full(full) => {
+                if show_row_footer {
+                    let (rows, label) = row_summary();
+                    writeln!(out, "({rows} {label})")?;
+                }
+                out.flush()?;
+                writeln!(err, "{full}")?;
+                err.flush()?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -253,10 +305,14 @@ mod tests {
     }
 
     fn make_session(dir: &TempDir, format: OutputFormat) -> Session {
+        make_session_with_timer(dir, format, TimerMode::Off)
+    }
+
+    fn make_session_with_timer(dir: &TempDir, format: OutputFormat, timer: TimerMode) -> Session {
         let rt = Arc::new(StorageRuntime::new(1, 1).unwrap());
         let catalog = Arc::new(DirCatalog::open(dir.path().to_path_buf()).unwrap());
         let engine = Engine::new(rt, catalog.clone());
-        Session::new(catalog, engine, format)
+        Session::new(catalog, engine, format, timer)
     }
 
     struct MockLineInput {
@@ -295,32 +351,37 @@ mod tests {
         let mut session = make_session(&dir, OutputFormat::Csv);
 
         let mut out = Vec::new();
+        let mut err = Vec::new();
         session
-            .run_command("SELECT id, sym FROM ticks ORDER BY id", &mut out)
+            .run_command("SELECT id, sym FROM ticks ORDER BY id", &mut out, &mut err)
             .unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "id,sym\n1,AAPL\n2,\n3,MSFT\n"
         );
+        assert!(err.is_empty());
 
         let mut multi = Vec::new();
         session
             .run_command(
                 "SELECT count(*) AS n FROM ticks; SELECT id FROM ticks WHERE id = 3",
                 &mut multi,
+                &mut err,
             )
             .unwrap();
         assert_eq!(String::from_utf8(multi).unwrap(), "n\n3\nid\n3\n");
 
         let mut tables_out = Vec::new();
-        session.run_command(".tables", &mut tables_out).unwrap();
+        session
+            .run_command(".tables", &mut tables_out, &mut err)
+            .unwrap();
         let tables_text = String::from_utf8(tables_out).unwrap();
         assert!(tables_text.contains("ticks"));
         assert!(tables_text.contains("3"));
 
         let mut schema_out = Vec::new();
         session
-            .run_command(".schema ticks", &mut schema_out)
+            .run_command(".schema ticks", &mut schema_out, &mut err)
             .unwrap();
         let schema_text = String::from_utf8(schema_out).unwrap();
         assert!(schema_text.contains("id"));
@@ -328,9 +389,10 @@ mod tests {
 
         let mut explain_out = Vec::new();
         session
-            .run_command(".explain SELECT id FROM ticks", &mut explain_out)
+            .run_command(".explain SELECT id FROM ticks", &mut explain_out, &mut err)
             .unwrap();
         assert!(String::from_utf8(explain_out).unwrap().contains("Scan"));
+        assert!(err.is_empty());
     }
 
     #[test]
@@ -341,10 +403,12 @@ mod tests {
         let script = ".format csv\nSELECT id\nFROM ticks\nORDER BY id;\nSELECT * FROM missing;\nSELECT id FROM ticks;\n";
         let mut reader = Cursor::new(script.as_bytes());
         let mut out = Vec::new();
+        let mut err = Vec::new();
 
-        let res = session.run_script(&mut reader, &mut out);
+        let res = session.run_script(&mut reader, &mut out, &mut err);
         assert!(res.is_err());
         assert_eq!(String::from_utf8(out).unwrap(), "id\n1\n2\n3\n");
+        assert!(err.is_empty());
     }
 
     #[test]
@@ -392,7 +456,10 @@ mod tests {
         let mut session = make_session(&dir, OutputFormat::Table);
 
         let mut out = Vec::new();
-        session.run_command(".schema TICKS", &mut out).unwrap();
+        let mut err = Vec::new();
+        session
+            .run_command(".schema TICKS", &mut out, &mut err)
+            .unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("id"));
         assert!(text.contains("sym"));
@@ -404,10 +471,12 @@ mod tests {
         let mut session = make_session(&dir, OutputFormat::Csv);
 
         let mut out = Vec::new();
+        let mut err = Vec::new();
         session
             .run_command(
                 "SELECT id FROM ticks WHERE id = 1;\n.quit\n.bogus",
                 &mut out,
+                &mut err,
             )
             .unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "id\n1\n");
@@ -483,5 +552,70 @@ mod tests {
         );
         assert!(String::from_utf8(out).unwrap().contains("id\n1\n"));
         assert!(String::from_utf8(err).unwrap().contains("invalid utf-8"));
+    }
+
+    #[test]
+    fn timer_command_prints_real_user_sys_and_toggles_off() {
+        let dir = seed_store();
+        let mut session = make_session(&dir, OutputFormat::Table);
+        let mut input = MockLineInput::from_lines([
+            ".timer on",
+            "SELECT id FROM ticks WHERE id = 1;",
+            ".timer off",
+            "SELECT id FROM ticks WHERE id = 1;",
+        ]);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+
+        session
+            .run_interactive(&mut input, &mut out, &mut err)
+            .unwrap();
+
+        let out_text = String::from_utf8(out).unwrap();
+        let err_text = String::from_utf8(err).unwrap();
+        assert!(out_text.contains("timer set to on"));
+        assert!(out_text.contains("timer set to off"));
+        assert!(!out_text.contains("Run Time (s):"));
+        assert!(out_text.contains("(1 row)\n"));
+        assert!(out_text.contains("(1 row in "));
+        assert_eq!(err_text.matches("Run Time (s): real ").count(), 1);
+        #[cfg(unix)]
+        assert!(err_text.contains(" user ") && err_text.contains(" sys "));
+    }
+
+    #[test]
+    fn timer_writes_to_stderr_without_corrupting_csv_or_json_stdout() {
+        let dir = seed_store();
+
+        let mut csv_session = make_session_with_timer(&dir, OutputFormat::Csv, TimerMode::On);
+        let mut csv_out = Vec::new();
+        let mut csv_err = Vec::new();
+        csv_session
+            .run_command(
+                "SELECT id FROM ticks WHERE id = 1",
+                &mut csv_out,
+                &mut csv_err,
+            )
+            .unwrap();
+        assert_eq!(String::from_utf8(csv_out).unwrap(), "id\n1\n");
+        assert!(
+            String::from_utf8(csv_err)
+                .unwrap()
+                .starts_with("Run Time (s): real ")
+        );
+
+        let mut json_session = make_session_with_timer(&dir, OutputFormat::Json, TimerMode::On);
+        let mut reader = Cursor::new(b"SELECT id FROM ticks WHERE id = 1;\n".as_slice());
+        let mut json_out = Vec::new();
+        let mut json_err = Vec::new();
+        json_session
+            .run_script(&mut reader, &mut json_out, &mut json_err)
+            .unwrap();
+        assert_eq!(String::from_utf8(json_out).unwrap(), "{\"id\":1}\n");
+        assert!(
+            String::from_utf8(json_err)
+                .unwrap()
+                .starts_with("Run Time (s): real ")
+        );
     }
 }

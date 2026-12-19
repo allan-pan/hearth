@@ -669,6 +669,7 @@ version = "0.1.0"
 dependencies = [
  "arrow",
  "engine",
+ "libc",
  "rustyline",
  "storage",
  "tempfile",

@@ -5,6 +5,7 @@ mod error;
 mod format;
 mod input;
 mod session;
+mod timer;
 
 use std::io::{self, IsTerminal};
 use std::num::NonZeroUsize;
@@ -60,17 +61,19 @@ fn run(config: CliConfig) -> CliResult<()> {
     }
     .map_err(|e| CliError::Recoverable(format!("failed to initialize runtime: {e}")))?;
     let engine = Engine::new(Arc::new(runtime), catalog.clone());
-    let mut session = Session::new(catalog, engine, config.format);
+    let mut session = Session::new(catalog, engine, config.format, config.timer);
 
     match config.mode {
         RunMode::Command(sql) => {
             let mut out = io::stdout().lock();
-            session.run_command(&sql, &mut out)
+            let mut err = io::stderr().lock();
+            session.run_command(&sql, &mut out, &mut err)
         }
         RunMode::Script => {
             let mut stdin = io::stdin().lock();
             let mut out = io::stdout().lock();
-            session.run_script(&mut stdin, &mut out)
+            let mut err = io::stderr().lock();
+            session.run_script(&mut stdin, &mut out, &mut err)
         }
         RunMode::Interactive => {
             let mut input = RustylineInput::new()?;

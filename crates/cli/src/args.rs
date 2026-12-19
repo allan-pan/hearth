@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 use crate::error::{CliError, CliResult};
+use crate::timer::TimerMode;
 
 pub(crate) const USAGE: &str = "\
 Usage: hearth [OPTIONS] <DATA_DIR>
@@ -17,6 +18,7 @@ Options:
   -d, --data-dir <DIR>       Path to the TableStore data directory
   -c, --command <SQL>        Execute SQL or dot-command and exit
   -f, --format <FMT>         Output format: table, csv, json [default: table]
+      --timer                Print query real/user/sys timing after each query
       --threads <N>          CPU/query worker threads [default: available cores]
       --io-threads <N>       Storage I/O worker threads [default: 2]
   -h, --help                 Print help
@@ -66,6 +68,7 @@ pub(crate) struct CliConfig {
     pub(crate) data_dir: PathBuf,
     pub(crate) mode: RunMode,
     pub(crate) format: OutputFormat,
+    pub(crate) timer: TimerMode,
     pub(crate) io_threads: Option<NonZeroUsize>,
     pub(crate) cpu_threads: Option<NonZeroUsize>,
 }
@@ -89,6 +92,7 @@ where
     let mut data_dir: Option<PathBuf> = None;
     let mut command: Option<String> = None;
     let mut format = OutputFormat::Table;
+    let mut timer = TimerMode::Off;
     let mut io_threads: Option<NonZeroUsize> = None;
     let mut cpu_threads: Option<NonZeroUsize> = None;
     let mut positional_only = false;
@@ -121,6 +125,7 @@ where
             ("-d" | "--data-dir", _) => set_data_dir(&mut data_dir, next_or_inline()?)?,
             ("-c" | "--command", _) => set_command(&mut command, next_or_inline()?)?,
             ("-f" | "--format", _) => format = next_or_inline()?.parse()?,
+            ("--timer", None) => timer = TimerMode::On,
             ("--threads", _) => {
                 cpu_threads = Some(parse_non_zero_usize("--threads", &next_or_inline()?)?);
             }
@@ -150,6 +155,7 @@ where
         data_dir,
         mode,
         format,
+        timer,
         io_threads,
         cpu_threads,
     }))
@@ -204,6 +210,7 @@ mod tests {
                 data_dir: PathBuf::from("/tmp/data"),
                 mode: RunMode::Interactive,
                 format: OutputFormat::Table,
+                timer: TimerMode::Off,
                 io_threads: None,
                 cpu_threads: None,
             })
@@ -227,6 +234,7 @@ mod tests {
                 "-c",
                 "SELECT 1",
                 "--format=CSV",
+                "--timer",
                 "--threads=4",
                 "--io-threads",
                 "3",
@@ -240,6 +248,7 @@ mod tests {
                 data_dir: PathBuf::from("/var/hearth"),
                 mode: RunMode::Command("SELECT 1".to_owned()),
                 format: OutputFormat::Csv,
+                timer: TimerMode::On,
                 io_threads: NonZeroUsize::new(3),
                 cpu_threads: NonZeroUsize::new(4),
             })
@@ -282,5 +291,6 @@ mod tests {
     fn rejects_help_and_version_with_inline_values() {
         assert!(parse_args(["--help=foo"], false).is_err());
         assert!(parse_args(["--version=1"], true).is_err());
+        assert!(parse_args(["/a", "--timer=on"], true).is_err());
     }
 }
