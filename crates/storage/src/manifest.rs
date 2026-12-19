@@ -114,6 +114,12 @@ impl ManifestLog {
         Ok((ManifestLog { file }, recovered))
     }
 
+    pub(crate) fn read_only(dir: &Path) -> StorageResult<ManifestRecovered> {
+        let bytes = std::fs::read(dir.join(MANIFEST_FILENAME))?;
+        let (frames, _, _) = scan_frames(&bytes)?;
+        replay_frames(&frames, dir)
+    }
+
     pub(crate) fn append_add_file(&mut self, wal_lsn: u64, file: &TableFile) -> StorageResult<()> {
         let payload = encode_add_file(wal_lsn, file)?;
         self.write_frame(&payload)
@@ -852,5 +858,34 @@ mod tests {
             decode_record(&payload, Path::new(".")),
             Err(StorageError::Internal(_))
         ));
+    }
+
+    #[test]
+    fn read_only_recovers_valid_records_without_truncating_torn_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = sample_spec();
+        let mut log = ManifestLog::create(dir.path(), &spec).unwrap();
+        log.append_add_file(5, &sample_file(1, dir.path())).unwrap();
+        log.append_add_file(12, &sample_file(2, dir.path()))
+            .unwrap();
+        drop(log);
+
+        let path = dir.path().join(MANIFEST_FILENAME);
+        let valid_len = std::fs::metadata(&path).unwrap().len();
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(&[0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03])
+            .unwrap();
+        drop(file);
+        let torn_len = std::fs::metadata(&path).unwrap().len();
+        assert!(torn_len > valid_len);
+
+        let recovered = ManifestLog::read_only(dir.path()).unwrap();
+        assert_eq!(recovered.spec, spec);
+        assert_eq!(recovered.committed_lsn, 12);
+        assert_eq!(recovered.next_file_id, 3);
+        assert_eq!(recovered.files.len(), 2);
+        assert_eq!(recovered.files[0].id, 1);
+        assert_eq!(recovered.files[1].id, 2);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), torn_len);
     }
 }

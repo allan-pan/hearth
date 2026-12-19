@@ -75,12 +75,17 @@ impl StorageRuntime {
         })
     }
 
+    pub const DEFAULT_IO_THREADS: usize = 2;
+
+    pub fn default_cpu_threads() -> usize {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    }
+
     /// 2 I/O threads and 1 CPU thread per core (fallback: 1).
     pub fn with_defaults() -> std::io::Result<Self> {
-        let cores = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1);
-        Self::new(2, cores)
+        Self::new(Self::DEFAULT_IO_THREADS, Self::default_cpu_threads())
     }
 
     /// Session bound weakly to these pools; stops working once this runtime is dropped.

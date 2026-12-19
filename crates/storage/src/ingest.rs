@@ -355,6 +355,18 @@ impl TableWriter {
     }
 }
 
+pub(crate) fn load_table_readonly(dir: &Path) -> StorageResult<Snapshot> {
+    let manifest = ManifestLog::read_only(dir)?;
+    let wal = Wal::read_only(dir, manifest.committed_lsn)?;
+    Ok(Snapshot {
+        version: 0,
+        files: Arc::from(manifest.files),
+        schema: manifest.spec.schema().clone(),
+        sort_key: manifest.spec.sort_key_arc(),
+        mem_batches: Arc::from(wal.batches),
+    })
+}
+
 impl Drop for TableWriter {
     fn drop(&mut self) {
         {

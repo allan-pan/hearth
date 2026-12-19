@@ -36,76 +36,39 @@ pub(crate) struct Wal {
     closed: Vec<ClosedSegment>,
 }
 
+struct WalScan {
+    recovered: WalRecovered,
+    closed: Vec<ClosedSegment>,
+    max_segment_id: u64,
+    to_unlink: Vec<PathBuf>,
+    to_truncate: Option<(PathBuf, usize)>,
+}
+
 impl Wal {
     pub(crate) fn open(dir: &Path, committed_lsn: u64) -> StorageResult<(Self, WalRecovered)> {
-        let mut segments = Vec::new();
-        for entry in std::fs::read_dir(dir)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            if let Some(id) = name.to_str().and_then(parse_segment_id) {
-                segments.push((id, entry.path()));
-            }
-        }
-        segments.sort_by_key(|(id, _)| *id);
-
-        // Phase 1: validate and decode read-only before mutating any files on disk.
-        let mut batches = Vec::new();
-        let mut last_lsn = committed_lsn;
-        let mut closed = Vec::new();
-        let mut max_segment_id = 0u64;
-        let mut to_unlink = Vec::new();
-        let mut to_truncate: Option<(PathBuf, usize)> = None;
-
-        let total = segments.len();
-        for (index, (segment_id, path)) in segments.into_iter().enumerate() {
-            let is_last = index + 1 == total;
-            max_segment_id = max_segment_id.max(segment_id);
-
-            let bytes = std::fs::read(&path)?;
-            let scanned = scan_segment(&bytes, is_last)?;
-
-            let mut seg_max_lsn: Option<u64> = None;
-            for (lsn, payload) in scanned.frames {
-                seg_max_lsn = Some(seg_max_lsn.map_or(lsn, |m| m.max(lsn)));
-                last_lsn = last_lsn.max(lsn);
-                if lsn > committed_lsn {
-                    batches.push(decode_batch(payload)?);
-                }
-            }
-
-            match seg_max_lsn {
-                Some(max_lsn) if max_lsn > committed_lsn => {
-                    if let Some(valid_end) = scanned.truncate_to {
-                        to_truncate = Some((path, valid_end));
-                    }
-                    closed.push(ClosedSegment {
-                        id: segment_id,
-                        max_lsn,
-                    });
-                }
-                _ => {
-                    to_unlink.push(path);
-                }
-            }
-        }
+        let scan = scan_dir(dir, committed_lsn)?;
 
         // Phase 2: all segments validated; now apply truncation and obsolete-segment cleanup.
-        if let Some((path, valid_end)) = to_truncate {
+        if let Some((path, valid_end)) = scan.to_truncate {
             let file = OpenOptions::new().write(true).open(&path)?;
             file.set_len(valid_end as u64)?;
             file.sync_all()?;
         }
-        for path in to_unlink {
+        for path in scan.to_unlink {
             remove_if_exists(&path)?;
         }
 
         let wal = Wal {
             dir: dir.to_path_buf(),
             active: None,
-            next_segment_id: max_segment_id + 1,
-            closed,
+            next_segment_id: scan.max_segment_id + 1,
+            closed: scan.closed,
         };
-        Ok((wal, WalRecovered { batches, last_lsn }))
+        Ok((wal, scan.recovered))
+    }
+
+    pub(crate) fn read_only(dir: &Path, committed_lsn: u64) -> StorageResult<WalRecovered> {
+        Ok(scan_dir(dir, committed_lsn)?.recovered)
     }
 
     pub(crate) fn append(&mut self, lsn: u64, batch: &RecordBatch) -> StorageResult<()> {
@@ -171,6 +134,66 @@ impl Wal {
         }
         Ok(())
     }
+}
+
+fn scan_dir(dir: &Path, committed_lsn: u64) -> StorageResult<WalScan> {
+    let mut segments = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if let Some(id) = name.to_str().and_then(parse_segment_id) {
+            segments.push((id, entry.path()));
+        }
+    }
+    segments.sort_by_key(|(id, _)| *id);
+
+    let mut batches = Vec::new();
+    let mut last_lsn = committed_lsn;
+    let mut closed = Vec::new();
+    let mut max_segment_id = 0u64;
+    let mut to_unlink = Vec::new();
+    let mut to_truncate: Option<(PathBuf, usize)> = None;
+
+    let total = segments.len();
+    for (index, (segment_id, path)) in segments.into_iter().enumerate() {
+        let is_last = index + 1 == total;
+        max_segment_id = max_segment_id.max(segment_id);
+
+        let bytes = std::fs::read(&path)?;
+        let scanned = scan_segment(&bytes, is_last)?;
+
+        let mut seg_max_lsn: Option<u64> = None;
+        for (lsn, payload) in scanned.frames {
+            seg_max_lsn = Some(seg_max_lsn.map_or(lsn, |m| m.max(lsn)));
+            last_lsn = last_lsn.max(lsn);
+            if lsn > committed_lsn {
+                batches.push(decode_batch(payload)?);
+            }
+        }
+
+        match seg_max_lsn {
+            Some(max_lsn) if max_lsn > committed_lsn => {
+                if let Some(valid_end) = scanned.truncate_to {
+                    to_truncate = Some((path, valid_end));
+                }
+                closed.push(ClosedSegment {
+                    id: segment_id,
+                    max_lsn,
+                });
+            }
+            _ => {
+                to_unlink.push(path);
+            }
+        }
+    }
+
+    Ok(WalScan {
+        recovered: WalRecovered { batches, last_lsn },
+        closed,
+        max_segment_id,
+        to_unlink,
+        to_truncate,
+    })
 }
 
 fn remove_if_exists(path: &Path) -> StorageResult<()> {
@@ -503,5 +526,39 @@ mod tests {
 
         wal.append(3, &batch_with_ids(&[300])).unwrap();
         assert!(segment_path(dir.path(), 1_000_001).exists());
+    }
+
+    #[test]
+    fn read_only_recovers_unflushed_batches_without_mutating_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut wal, _) = Wal::open(dir.path(), 0).unwrap();
+
+        // Segment 1: obsolete once committed_lsn == 2.
+        wal.append(1, &batch_with_ids(&[10])).unwrap();
+        wal.append(2, &batch_with_ids(&[20])).unwrap();
+        wal.sync_data().unwrap();
+        wal.rotate();
+
+        // Segment 2: valid unflushed frames followed by torn trailing bytes.
+        wal.append(3, &batch_with_ids(&[30, 40])).unwrap();
+        wal.append(4, &batch_with_ids(&[50])).unwrap();
+        wal.sync_data().unwrap();
+        drop(wal);
+
+        let seg1 = segment_path(dir.path(), 1);
+        let seg2 = segment_path(dir.path(), 2);
+        let valid_len = std::fs::metadata(&seg2).unwrap().len();
+        let mut file = OpenOptions::new().append(true).open(&seg2).unwrap();
+        file.write_all(&[0xFA, 0xCE, 0xB0, 0x0C, 0x11, 0x22, 0x33])
+            .unwrap();
+        drop(file);
+        let torn_len = std::fs::metadata(&seg2).unwrap().len();
+        assert!(torn_len > valid_len);
+
+        let recovered = Wal::read_only(dir.path(), 2).unwrap();
+        assert_eq!(recovered.last_lsn, 4);
+        assert_eq!(int64_values(&recovered.batches), vec![30, 40, 50]);
+        assert!(seg1.exists());
+        assert_eq!(std::fs::metadata(&seg2).unwrap().len(), torn_len);
     }
 }

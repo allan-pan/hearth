@@ -74,6 +74,12 @@ impl Snapshot {
             mem_batches: Arc::new([]),
         }
     }
+
+    pub fn row_count(&self) -> u64 {
+        let file_rows: u64 = self.files.iter().map(|f| f.row_count).sum();
+        let mem_rows: u64 = self.mem_batches.iter().map(|b| b.num_rows() as u64).sum();
+        file_rows + mem_rows
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

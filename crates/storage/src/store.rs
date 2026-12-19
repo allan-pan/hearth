@@ -1,12 +1,12 @@
 //! Durable directory-backed multi-table store managing one [`TableWriter`] per table subdirectory.
 
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::error::{StorageError, StorageResult};
-use crate::ingest::{TableWriter, WriteConfig};
+use crate::ingest::{TableWriter, WriteConfig, load_table_readonly};
 use crate::manifest::ManifestLog;
 use crate::runtime::StorageRuntime;
 use crate::table::{Snapshot, TableSpec};
@@ -32,43 +32,13 @@ impl TableStore {
     ) -> StorageResult<Self> {
         std::fs::create_dir_all(&root_dir)?;
 
-        let mut stale_staging = Vec::new();
-        let mut discovered = Vec::new();
-        for entry in std::fs::read_dir(&root_dir)? {
-            let entry = entry?;
-            if !entry.file_type()?.is_dir() {
-                continue;
-            }
-            let path = entry.path();
-            let name = entry.file_name();
-            if let Some(s) = name.to_str()
-                && is_staging_dir_name(s)
-            {
-                stale_staging.push(path);
-                continue;
-            }
-            if !ManifestLog::exists_in(&path) {
-                continue;
-            }
-            let Some(table_name) = name.to_str() else {
-                return Err(StorageError::Internal(format!(
-                    "non-UTF-8 table directory name: {:?}",
-                    name
-                )));
-            };
-            if !is_valid_table_name(table_name) {
-                return Err(StorageError::Internal(format!(
-                    "invalid table directory name on disk: {table_name}"
-                )));
-            }
-            discovered.push((table_name.to_owned(), path));
-        }
+        let discovered = discover_entries(&root_dir)?;
 
-        for staging in stale_staging {
+        for staging in discovered.stale_staging {
             let _ = std::fs::remove_dir_all(staging);
         }
-        let mut tables = HashMap::with_capacity(discovered.len());
-        for (table_name, path) in discovered {
+        let mut tables = HashMap::with_capacity(discovered.tables.len());
+        for (table_name, path) in discovered.tables {
             let writer = TableWriter::open(runtime.clone(), path, config)?;
             tables.insert(table_name, Arc::new(writer));
         }
@@ -138,6 +108,62 @@ impl TableStore {
     pub fn snapshot(&self, name: &str) -> Option<Snapshot> {
         self.tables.read().unwrap().get(name).map(|w| w.snapshot())
     }
+}
+
+/// Loads read-only snapshots of every table in `root_dir` without modifying disk.
+///
+/// Assumes inactive directory: no concurrent [`TableWriter`] may flush and
+/// remove WAL segments between reading `manifest.log` and reading WAL files.
+pub fn load_readonly(root_dir: &Path) -> StorageResult<BTreeMap<String, Snapshot>> {
+    let discovered = discover_entries(root_dir)?;
+    let mut snapshots = BTreeMap::new();
+    for (table_name, path) in discovered.tables {
+        snapshots.insert(table_name, load_table_readonly(&path)?);
+    }
+    Ok(snapshots)
+}
+
+struct DiscoveredEntries {
+    tables: Vec<(String, PathBuf)>,
+    stale_staging: Vec<PathBuf>,
+}
+
+fn discover_entries(root_dir: &Path) -> StorageResult<DiscoveredEntries> {
+    let mut stale_staging = Vec::new();
+    let mut tables = Vec::new();
+    for entry in std::fs::read_dir(root_dir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let path = entry.path();
+        let name = entry.file_name();
+        if let Some(s) = name.to_str()
+            && is_staging_dir_name(s)
+        {
+            stale_staging.push(path);
+            continue;
+        }
+        if !ManifestLog::exists_in(&path) {
+            continue;
+        }
+        let Some(table_name) = name.to_str() else {
+            return Err(StorageError::Internal(format!(
+                "non-UTF-8 table directory name: {:?}",
+                name
+            )));
+        };
+        if !is_valid_table_name(table_name) {
+            return Err(StorageError::Internal(format!(
+                "invalid table directory name on disk: {table_name}"
+            )));
+        }
+        tables.push((table_name.to_owned(), path));
+    }
+    Ok(DiscoveredEntries {
+        tables,
+        stale_staging,
+    })
 }
 
 fn is_staging_dir_name(name: &str) -> bool {
@@ -284,5 +310,101 @@ mod tests {
             ),
             Err(StorageError::Internal(_))
         ));
+    }
+
+    #[test]
+    fn load_readonly_loads_flushed_files_and_unflushed_wal_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = Arc::new(StorageRuntime::new(1, 1).unwrap());
+        let spec = TableSpec::new(test_spec().schema().clone(), ["id"]).unwrap();
+
+        {
+            let store = TableStore::open(
+                rt,
+                dir.path().to_path_buf(),
+                write_config(SyncPolicy::EveryBatch, 100),
+            )
+            .unwrap();
+            let writer = store.create_table("events", spec.clone()).unwrap();
+            let flushed = RecordBatch::try_new(
+                spec.schema().clone(),
+                vec![Arc::new(Int64Array::from(vec![10, 20])) as ArrayRef],
+            )
+            .unwrap();
+            writer.append(flushed).unwrap();
+            writer.flush().unwrap();
+
+            let live = RecordBatch::try_new(
+                spec.schema().clone(),
+                vec![Arc::new(Int64Array::from(vec![30, 40, 50])) as ArrayRef],
+            )
+            .unwrap();
+            writer.append(live).unwrap();
+        }
+
+        let snapshots = load_readonly(dir.path()).unwrap();
+        assert_eq!(snapshots.len(), 1);
+        let snap = snapshots.get("events").unwrap();
+        assert_eq!(snap.version, 0);
+        assert_eq!(snap.schema, *spec.schema());
+        assert_eq!(snap.sort_key.as_ref(), ["id"]);
+        assert_eq!(snap.files.len(), 1);
+        assert_eq!(snap.files[0].row_count, 2);
+        assert_eq!(snap.mem_batches.len(), 1);
+        assert_eq!(snap.mem_batches[0].num_rows(), 3);
+    }
+
+    #[test]
+    fn load_readonly_does_not_create_missing_dir_or_mutate_stale_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("does_not_exist");
+        assert!(matches!(
+            load_readonly(&missing),
+            Err(StorageError::Io(ref e)) if e.kind() == std::io::ErrorKind::NotFound
+        ));
+        assert!(!missing.exists());
+
+        let file_path = dir.path().join("not_a_dir");
+        std::fs::write(&file_path, b"hello").unwrap();
+        assert!(matches!(
+            load_readonly(&file_path),
+            Err(StorageError::Io(_))
+        ));
+
+        let stale = dir.path().join(".create-aborted-99-0.tmp");
+        std::fs::create_dir(&stale).unwrap();
+        let snapshots = load_readonly(dir.path()).unwrap();
+        assert!(snapshots.is_empty());
+        assert!(stale.exists());
+    }
+
+    #[test]
+    fn load_readonly_works_for_sync_policy_none_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = Arc::new(StorageRuntime::new(1, 1).unwrap());
+        let spec = test_spec();
+
+        {
+            let store = TableStore::open(
+                rt,
+                dir.path().to_path_buf(),
+                write_config(SyncPolicy::None, 100),
+            )
+            .unwrap();
+            let writer = store.create_table("metrics", spec.clone()).unwrap();
+            let batch = RecordBatch::try_new(
+                spec.schema().clone(),
+                vec![Arc::new(Int64Array::from(vec![1, 2, 3, 4])) as ArrayRef],
+            )
+            .unwrap();
+            writer.append(batch).unwrap();
+            writer.flush().unwrap();
+        }
+
+        let snapshots = load_readonly(dir.path()).unwrap();
+        let snap = snapshots.get("metrics").unwrap();
+        assert_eq!(snap.files.len(), 1);
+        assert_eq!(snap.files[0].row_count, 4);
+        assert!(snap.mem_batches.is_empty());
     }
 }
