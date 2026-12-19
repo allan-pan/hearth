@@ -30,6 +30,21 @@ pub(crate) enum InputAction {
     Meta(MetaCommand),
 }
 
+impl InputAction {
+    pub(crate) fn history_entry(&self) -> Option<String> {
+        match self {
+            Self::Sql(sql) => Some(format!("{sql};")),
+            Self::Meta(MetaCommand::Quit) => None,
+            Self::Meta(MetaCommand::Help) => Some(".help".to_owned()),
+            Self::Meta(MetaCommand::Tables) => Some(".tables".to_owned()),
+            Self::Meta(MetaCommand::Reload) => Some(".reload".to_owned()),
+            Self::Meta(MetaCommand::Schema(table)) => Some(format!(".schema {table}")),
+            Self::Meta(MetaCommand::Explain(sql)) => Some(format!(".explain {sql}")),
+            Self::Meta(MetaCommand::Format(fmt)) => Some(format!(".format {fmt}")),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Quote {
     Single,
@@ -71,6 +86,11 @@ impl SqlBuffer {
         self.state == ScanState::Normal && self.buf.is_empty()
     }
 
+    pub(crate) fn clear(&mut self) {
+        self.buf.clear();
+        self.state = ScanState::Normal;
+    }
+
     pub(crate) fn push_line(&mut self, line: &str) -> CliResult<Vec<InputAction>> {
         if self.is_empty() {
             let trimmed = line.trim();
@@ -78,6 +98,11 @@ impl SqlBuffer {
                 return parse_meta_command(trimmed).map(|cmd| vec![InputAction::Meta(cmd)]);
             }
         }
+
+        let line = line
+            .strip_suffix("\r\n")
+            .or_else(|| line.strip_suffix('\n'))
+            .unwrap_or(line);
 
         let mut actions = Vec::new();
         let mut chars = line.chars().peekable();
@@ -157,7 +182,7 @@ impl SqlBuffer {
         if self.state == ScanState::LineComment {
             self.state = ScanState::Normal;
         }
-        if !self.buf.is_empty() && !self.buf.ends_with('\n') {
+        if !self.buf.is_empty() {
             self.buf.push('\n');
         }
 
@@ -400,5 +425,41 @@ mod tests {
             vec![InputAction::Sql("SELECT 1".to_owned())]
         );
         assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn preserves_blank_lines_inside_multiline_quoted_strings() {
+        for (l1, l2, l3) in [
+            ("SELECT 'hello", "", "world';"),
+            ("SELECT 'hello\n", "\n", "world';\n"),
+            ("SELECT 'hello\r\n", "\r\n", "world';\r\n"),
+        ] {
+            let mut buf = SqlBuffer::new();
+            assert!(buf.push_line(l1).unwrap().is_empty());
+            assert!(buf.push_line(l2).unwrap().is_empty());
+            let actions = buf.push_line(l3).unwrap();
+            assert_eq!(
+                actions,
+                vec![InputAction::Sql("SELECT 'hello\n\nworld'".to_owned())]
+            );
+            assert!(buf.is_empty());
+        }
+    }
+
+    #[test]
+    fn formats_canonical_history_entries_and_skips_quit() {
+        assert_eq!(
+            InputAction::Sql("SELECT 1".to_owned()).history_entry(),
+            Some("SELECT 1;".to_owned())
+        );
+        assert_eq!(
+            InputAction::Meta(MetaCommand::Schema("ticks".to_owned())).history_entry(),
+            Some(".schema ticks".to_owned())
+        );
+        assert_eq!(
+            InputAction::Meta(MetaCommand::Format(OutputFormat::Csv)).history_entry(),
+            Some(".format csv".to_owned())
+        );
+        assert_eq!(InputAction::Meta(MetaCommand::Quit).history_entry(), None);
     }
 }

@@ -1,5 +1,6 @@
 mod args;
 mod catalog;
+mod editor;
 mod error;
 mod format;
 mod input;
@@ -12,6 +13,7 @@ use std::sync::Arc;
 
 use args::{CliAction, CliConfig, RunMode, USAGE, parse_args, version_string};
 use catalog::DirCatalog;
+use editor::RustylineInput;
 use engine::Engine;
 use error::{CliError, CliResult};
 use session::Session;
@@ -60,17 +62,21 @@ fn run(config: CliConfig) -> CliResult<()> {
     let engine = Engine::new(Arc::new(runtime), catalog.clone());
     let mut session = Session::new(catalog, engine, config.format);
 
-    let mut out = io::stdout().lock();
     match config.mode {
-        RunMode::Command(sql) => session.run_command(&sql, &mut out),
+        RunMode::Command(sql) => {
+            let mut out = io::stdout().lock();
+            session.run_command(&sql, &mut out)
+        }
         RunMode::Script => {
             let mut stdin = io::stdin().lock();
-            session.run_reader(&mut stdin, &mut out, &mut io::sink(), false)
+            let mut out = io::stdout().lock();
+            session.run_script(&mut stdin, &mut out)
         }
         RunMode::Interactive => {
-            let mut stdin = io::stdin().lock();
-            let mut err = io::stderr().lock();
-            session.run_reader(&mut stdin, &mut out, &mut err, true)
+            let mut input = RustylineInput::new()?;
+            let mut out = io::stdout();
+            let mut err = io::stderr();
+            session.run_interactive(&mut input, &mut out, &mut err)
         }
     }
 }

@@ -11,6 +11,7 @@ path = "src/main.rs"
 storage = { path = "../storage" }
 engine = { path = "../engine" }
 arrow = "59"
+rustyline = "19.0.0"
 
 [dev-dependencies]
 tempfile = "3.27"
