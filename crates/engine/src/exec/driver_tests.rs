@@ -568,6 +568,14 @@ fn tight_in_memory_pipeline_yields_cooperatively_to_sibling_tasks() {
 
     let rt_pipeline = rt.clone();
     let seen_mid_pipeline = rt.handle().block_on(async move {
+        let (sibling_ready_tx, sibling_ready_rx) = oneshot::channel();
+        let sibling_task = tokio::spawn(async move {
+            let _ = sibling_ready_tx.send(());
+            started_rx.await.unwrap();
+            processed.load(Ordering::SeqCst)
+        });
+        sibling_ready_rx.await.unwrap();
+
         let pipeline_task = tokio::spawn(async move {
             drive_async::<_, PhysicalOperator, _>(
                 source,
@@ -580,10 +588,6 @@ fn tight_in_memory_pipeline_yields_cooperatively_to_sibling_tasks() {
             .await
             .unwrap()
             .len()
-        });
-        let sibling_task = tokio::spawn(async move {
-            started_rx.await.unwrap();
-            processed.load(Ordering::SeqCst)
         });
 
         let observed = sibling_task.await.unwrap();
