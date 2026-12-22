@@ -264,7 +264,7 @@ mod tests {
 
     fn seed_store() -> TempDir {
         let dir = tempfile::tempdir().unwrap();
-        let rt = Arc::new(StorageRuntime::new(1, 1).unwrap());
+        let rt = Arc::new(StorageRuntime::new(1).unwrap());
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),
             Field::new("sym", DataType::Utf8View, true),
@@ -309,7 +309,7 @@ mod tests {
     }
 
     fn make_session_with_timer(dir: &TempDir, format: OutputFormat, timer: TimerMode) -> Session {
-        let rt = Arc::new(StorageRuntime::new(1, 1).unwrap());
+        let rt = Arc::new(StorageRuntime::new(1).unwrap());
         let catalog = Arc::new(DirCatalog::open(dir.path().to_path_buf()).unwrap());
         let engine = Engine::new(rt, catalog.clone());
         Session::new(catalog, engine, format, timer)

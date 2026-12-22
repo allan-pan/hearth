@@ -21,7 +21,7 @@ struct ParallelDb {
 impl ParallelDb {
     fn from_batches(table: &str, schema: Arc<Schema>, batches: Vec<RecordBatch>) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let runtime = Arc::new(StorageRuntime::new(2, 4).unwrap());
+        let runtime = Arc::new(StorageRuntime::new(4).unwrap());
         let files = batches.into_iter().enumerate().map(|(index, batch)| {
             write_tablefile(&runtime, dir.path(), index as u64 + 1, batch).unwrap()
         });

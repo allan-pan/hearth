@@ -334,7 +334,7 @@ fn run_scan_pipeline_filters_projects_and_collects() {
 
     use crate::expr::{BinaryOp, Expr, ScalarValue};
 
-    let runtime = Arc::new(StorageRuntime::new(1, 1).unwrap());
+    let runtime = Arc::new(StorageRuntime::new(1).unwrap());
     let dir = tempfile::tempdir().unwrap();
     let batch = int_batch(&[1, 2, 3, 4, 5]);
     let schema = batch.schema();

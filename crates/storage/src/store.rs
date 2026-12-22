@@ -200,7 +200,7 @@ mod tests {
     #[test]
     fn rejects_invalid_and_duplicate_table_names() {
         let dir = tempfile::tempdir().unwrap();
-        let rt = Arc::new(StorageRuntime::new(1, 1).unwrap());
+        let rt = Arc::new(StorageRuntime::new(1).unwrap());
         let store = TableStore::open(
             rt,
             dir.path().to_path_buf(),
@@ -233,7 +233,7 @@ mod tests {
     #[test]
     fn create_table_refuses_to_hijack_existing_unrelated_directory() {
         let dir = tempfile::tempdir().unwrap();
-        let rt = Arc::new(StorageRuntime::new(1, 1).unwrap());
+        let rt = Arc::new(StorageRuntime::new(1).unwrap());
         let unrelated = dir.path().join("existing");
         std::fs::create_dir(&unrelated).unwrap();
         let sentinel = unrelated.join("keep.txt");
@@ -256,7 +256,7 @@ mod tests {
     #[test]
     fn open_sweeps_stale_staging_recovers_tables_and_rejects_invalid_dirs() {
         let dir = tempfile::tempdir().unwrap();
-        let rt = Arc::new(StorageRuntime::new(1, 1).unwrap());
+        let rt = Arc::new(StorageRuntime::new(1).unwrap());
         let spec = test_spec();
 
         {
@@ -315,7 +315,7 @@ mod tests {
     #[test]
     fn load_readonly_loads_flushed_files_and_unflushed_wal_batches() {
         let dir = tempfile::tempdir().unwrap();
-        let rt = Arc::new(StorageRuntime::new(1, 1).unwrap());
+        let rt = Arc::new(StorageRuntime::new(1).unwrap());
         let spec = TableSpec::new(test_spec().schema().clone(), ["id"]).unwrap();
 
         {
@@ -381,7 +381,7 @@ mod tests {
     #[test]
     fn load_readonly_works_for_sync_policy_none_tables() {
         let dir = tempfile::tempdir().unwrap();
-        let rt = Arc::new(StorageRuntime::new(1, 1).unwrap());
+        let rt = Arc::new(StorageRuntime::new(1).unwrap());
         let spec = test_spec();
 
         {

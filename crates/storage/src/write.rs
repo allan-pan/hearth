@@ -62,7 +62,7 @@ pub fn write_tablefile(
 
 fn write_vortex(runtime: &StorageRuntime, path: &Path, batch: RecordBatch) -> StorageResult<()> {
     let session = runtime.session();
-    runtime.io().block_on(async {
+    runtime.handle().block_on(async {
         let schema = batch.schema();
         let array = session.arrow().from_arrow_record_batch(batch, &schema)?;
         let mut file = tokio::fs::File::create_new(path).await?;
@@ -144,7 +144,7 @@ mod tests {
 
     #[test]
     fn writes_file_and_reports_size_and_rows() {
-        let rt = StorageRuntime::new(1, 1).unwrap();
+        let rt = StorageRuntime::new(1).unwrap();
         let dir = tempfile::tempdir().unwrap();
 
         let file = write_tablefile(&rt, dir.path(), 2, sample_batch()).unwrap();
@@ -160,7 +160,7 @@ mod tests {
 
     #[test]
     fn refuses_to_replace_an_existing_file_and_cleans_up() {
-        let rt = StorageRuntime::new(1, 1).unwrap();
+        let rt = StorageRuntime::new(1).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let first = write_tablefile(&rt, dir.path(), 1, sample_batch()).unwrap();
 

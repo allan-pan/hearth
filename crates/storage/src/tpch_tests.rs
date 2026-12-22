@@ -300,7 +300,7 @@ fn tpch_lineitem_timing() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
-    let rt = Arc::new(StorageRuntime::new(2, cpu).unwrap());
+    let rt = Arc::new(StorageRuntime::new(cpu).unwrap());
 
     let all_columns: Vec<String> = snap
         .schema

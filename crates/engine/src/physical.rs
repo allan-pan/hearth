@@ -265,7 +265,7 @@ mod tests {
     fn plan_sql_with(query: &str, catalog: &MemoryCatalog) -> EngineResult<PhysicalPlan> {
         let statements = Parser::parse_sql(&GenericDialect {}, query)?;
         let logical = sql::bind(statements, catalog)?;
-        let runtime = Arc::new(StorageRuntime::new(1, 1).unwrap());
+        let runtime = Arc::new(StorageRuntime::new(1).unwrap());
         plan(&logical, runtime)
     }
 
@@ -450,7 +450,7 @@ mod tests {
 
     #[test]
     fn projected_scan_narrows_scan_source_and_physical_schema() {
-        let runtime = Arc::new(StorageRuntime::new(1, 1).unwrap());
+        let runtime = Arc::new(StorageRuntime::new(1).unwrap());
         let snapshot = Snapshot::empty(Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),
             Field::new("name", DataType::Utf8View, true),
@@ -596,7 +596,7 @@ mod tests {
         use crate::expr::Expr;
         use crate::logical::{AsofJoin, AsofJoinType, AsofMatchOp};
 
-        let runtime = Arc::new(StorageRuntime::new(1, 1).unwrap());
+        let runtime = Arc::new(StorageRuntime::new(1).unwrap());
         let left = LogicalPlan::Scan {
             table: "left".into(),
             snapshot: Snapshot::empty(Arc::new(Schema::new(vec![

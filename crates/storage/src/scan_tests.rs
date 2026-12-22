@@ -45,7 +45,7 @@ fn people() -> TestTable {
 }
 
 fn scan_batches(snap: &Snapshot, column: &str, predicate: &Predicate) -> stream::BatchStream {
-    let rt = Arc::new(StorageRuntime::new(1, 2).unwrap());
+    let rt = Arc::new(StorageRuntime::new(2).unwrap());
     stream::scan(&rt, snap, &Projection::new([column]), predicate, None).unwrap()
 }
 
@@ -220,7 +220,7 @@ fn out_of_range_literal_is_plan_error() {
     let x = Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef;
     let t = write_table(schema, vec![vec![x]]);
 
-    let rt = Arc::new(StorageRuntime::new(1, 1).unwrap());
+    let rt = Arc::new(StorageRuntime::new(1).unwrap());
     let p = Predicate::compare("x", CmpOp::Gt, 5_000_000_000i64);
     match stream::scan(&rt, &t.snapshot, &Projection::new(["x"]), &p, None) {
         Err(StorageError::Plan(_)) => {}

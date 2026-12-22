@@ -213,13 +213,13 @@ mod tests {
         );
         let statements = Parser::parse_sql(&GenericDialect {}, query).unwrap();
         let logical = sql::bind(statements, &catalog).unwrap();
-        let runtime = Arc::new(StorageRuntime::new(1, 1).unwrap());
+        let runtime = Arc::new(StorageRuntime::new(1).unwrap());
         plan(&logical, runtime).unwrap()
     }
 
     #[test]
     fn predicate_pushdown_after_projection_pruning_uses_projected_schema() {
-        let runtime = Arc::new(StorageRuntime::new(1, 1).unwrap());
+        let runtime = Arc::new(StorageRuntime::new(1).unwrap());
         let snapshot = Snapshot::empty(Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),
             Field::new("name", DataType::Utf8View, true),
@@ -289,7 +289,7 @@ mod tests {
             "P1: Scan(people) → Filter: #0 id = 1 OR #0 id + 1 > 5 → Project: #0 id → CollectSink"
         );
 
-        let runtime = Arc::new(StorageRuntime::new(1, 1).unwrap());
+        let runtime = Arc::new(StorageRuntime::new(1).unwrap());
         let mut cat = MemoryCatalog::new();
         cat.register(
             "metrics",
@@ -313,7 +313,7 @@ mod tests {
 
     #[test]
     fn timestamp_predicate_pushes_down_to_scan() {
-        let runtime = Arc::new(StorageRuntime::new(1, 1).unwrap());
+        let runtime = Arc::new(StorageRuntime::new(1).unwrap());
         let mut cat = MemoryCatalog::new();
         cat.register(
             "ticks",

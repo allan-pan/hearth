@@ -35,7 +35,7 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(runtime: Arc<StorageRuntime>, catalog: Arc<dyn Catalog>) -> Self {
-        let threads = runtime.cpu_threads();
+        let threads = runtime.threads();
         Self {
             runtime,
             catalog,
@@ -96,7 +96,7 @@ mod tests {
 
     #[test]
     fn explain_renders_bound_optimized_and_physical_plans() {
-        let runtime = Arc::new(StorageRuntime::new(1, 1).unwrap());
+        let runtime = Arc::new(StorageRuntime::new(1).unwrap());
         let mut catalog = MemoryCatalog::new();
         catalog.register(
             "people",
@@ -135,14 +135,14 @@ mod tests {
     #[test]
     #[should_panic]
     fn with_threads_zero_panics() {
-        let runtime = Arc::new(StorageRuntime::new(1, 1).unwrap());
+        let runtime = Arc::new(StorageRuntime::new(1).unwrap());
         let catalog = Arc::new(MemoryCatalog::new());
         let _ = Engine::new(runtime, catalog).with_threads(0);
     }
 
     #[test]
     fn pool_initializes_lazily_only_on_parallel_execution() {
-        let runtime = Arc::new(StorageRuntime::new(1, 2).unwrap());
+        let runtime = Arc::new(StorageRuntime::new(2).unwrap());
         let mut catalog = MemoryCatalog::new();
         catalog.register(
             "people",

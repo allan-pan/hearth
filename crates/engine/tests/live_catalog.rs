@@ -83,7 +83,7 @@ fn scalar_i64(engine: &Engine, sql: &str) -> i64 {
 #[test]
 fn live_catalog_restart_recovers_flushed_and_wal_batches_for_sql() {
     let dir = tempfile::tempdir().unwrap();
-    let rt = Arc::new(StorageRuntime::new(1, 2).unwrap());
+    let rt = Arc::new(StorageRuntime::new(2).unwrap());
     let spec = tick_spec();
     let schema = spec.schema().clone();
 
@@ -119,7 +119,7 @@ fn live_catalog_restart_recovers_flushed_and_wal_batches_for_sql() {
 #[test]
 fn concurrent_one_million_tick_ingestion_and_sql_rollups() {
     let dir = tempfile::tempdir().unwrap();
-    let rt = Arc::new(StorageRuntime::new(2, 4).unwrap());
+    let rt = Arc::new(StorageRuntime::new(4).unwrap());
     let spec = tick_spec();
     let schema = spec.schema().clone();
     let catalog = Arc::new(

@@ -118,7 +118,7 @@ mod tests {
 
     #[test]
     fn scans_all_files_and_matches_snapshot_schema() {
-        let runtime = Arc::new(StorageRuntime::new(1, 1).unwrap());
+        let runtime = Arc::new(StorageRuntime::new(1).unwrap());
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),
             Field::new("name", DataType::Utf8View, true),
@@ -161,7 +161,7 @@ mod tests {
 
     #[test]
     fn scans_subset_and_reordered_projection() {
-        let runtime = Arc::new(StorageRuntime::new(1, 1).unwrap());
+        let runtime = Arc::new(StorageRuntime::new(1).unwrap());
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),
             Field::new("name", DataType::Utf8View, true),
@@ -205,7 +205,7 @@ mod tests {
 
     #[test]
     fn storage_read_error_maps_to_engine_storage_error() {
-        let runtime = Arc::new(StorageRuntime::new(1, 1).unwrap());
+        let runtime = Arc::new(StorageRuntime::new(1).unwrap());
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
         let (mut snapshot, _dir) = write_test_snapshot(
             &runtime,
@@ -226,7 +226,7 @@ mod tests {
 
     #[test]
     fn multiple_threads_pull_disjoint_batches_from_shared_scan() {
-        let runtime = Arc::new(StorageRuntime::new(2, 2).unwrap());
+        let runtime = Arc::new(StorageRuntime::new(2).unwrap());
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
         let (snapshot, _dir) = write_test_snapshot(
             &runtime,
@@ -266,7 +266,7 @@ mod tests {
 
     #[test]
     fn cancel_stops_subsequent_next_calls() {
-        let runtime = Arc::new(StorageRuntime::new(1, 1).unwrap());
+        let runtime = Arc::new(StorageRuntime::new(1).unwrap());
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
         let (snapshot, _dir) = write_test_snapshot(
             &runtime,

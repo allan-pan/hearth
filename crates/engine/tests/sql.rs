@@ -25,7 +25,7 @@ struct TestDb {
 impl TestDb {
     fn from_batches(table: &str, batches: Vec<RecordBatch>) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let runtime = Arc::new(StorageRuntime::new(1, batches.len().max(1)).unwrap());
+        let runtime = Arc::new(StorageRuntime::new(batches.len().max(1)).unwrap());
         let schema = batches[0].schema();
         let files = batches.into_iter().enumerate().map(|(index, batch)| {
             write_tablefile(&runtime, dir.path(), index as u64 + 1, batch).unwrap()
@@ -126,7 +126,7 @@ impl TestDb {
 }
 
 fn schema_engine(tables: &[(&str, Arc<Schema>)]) -> Engine {
-    let runtime = Arc::new(StorageRuntime::new(1, 1).unwrap());
+    let runtime = Arc::new(StorageRuntime::new(1).unwrap());
     let mut catalog = MemoryCatalog::new();
     for (name, schema) in tables {
         catalog.register(name, Snapshot::empty(schema.clone()));

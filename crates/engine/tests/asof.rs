@@ -202,7 +202,7 @@ fn collect_trade_quote_rows(result: &QueryResult) -> Vec<TradeQuoteRow> {
 #[test]
 fn live_catalog_asof_join_matches_brute_force_across_vortex_wal_and_threads() {
     let dir = tempfile::tempdir().unwrap();
-    let rt = Arc::new(StorageRuntime::new(2, 4).unwrap());
+    let rt = Arc::new(StorageRuntime::new(4).unwrap());
     let catalog =
         Arc::new(TableStore::open(rt.clone(), dir.path().to_path_buf(), write_config()).unwrap());
 
@@ -327,7 +327,7 @@ fn live_catalog_asof_join_matches_brute_force_across_vortex_wal_and_threads() {
 #[test]
 fn chained_three_table_asof_join_with_time_bucket_group_by_and_order_by() {
     let dir = tempfile::tempdir().unwrap();
-    let rt = Arc::new(StorageRuntime::new(2, 4).unwrap());
+    let rt = Arc::new(StorageRuntime::new(4).unwrap());
     let catalog =
         Arc::new(TableStore::open(rt.clone(), dir.path().to_path_buf(), write_config()).unwrap());
 

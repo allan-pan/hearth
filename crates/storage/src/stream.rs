@@ -223,7 +223,7 @@ pub fn scan(
         .collect();
     let mem_batches = scan_plan.mem_batches;
 
-    let threads = runtime.cpu_threads();
+    let threads = runtime.threads();
     let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY_PER_THREAD * threads);
     let cancelled = Arc::new(AtomicBool::new(false));
     #[cfg(test)]
@@ -231,7 +231,7 @@ pub fn scan(
 
     let shared = Arc::new(Shared {
         session: runtime.session(),
-        cpu: runtime.cpu().clone(),
+        cpu: runtime.handle().clone(),
         schema: projected_schema,
         projection: projection_expr(&projection.columns),
         projection_indices: scan_plan.projection_indices,
@@ -248,7 +248,7 @@ pub fn scan(
     });
 
     let driver_abort = runtime
-        .io()
+        .handle()
         .spawn(async move {
             futures::stream::iter(mem_batches)
                 .for_each_concurrent(threads, |batch| {
@@ -403,7 +403,7 @@ mod tests {
     }
 
     fn runtime(cpu: usize) -> Arc<StorageRuntime> {
-        Arc::new(StorageRuntime::new(1, cpu).unwrap())
+        Arc::new(StorageRuntime::new(cpu).unwrap())
     }
 
     fn ids() -> Projection {
@@ -608,7 +608,7 @@ mod tests {
         let rt = runtime(1);
         let (tx, rx) = mpsc::channel(1);
         let driver_abort = rt
-            .io()
+            .handle()
             .spawn(async move {
                 let _tx = tx;
                 std::future::pending::<()>().await;

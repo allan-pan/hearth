@@ -4,7 +4,7 @@
 //! - [`stream::scan`] plans a scan over a [`table::Snapshot`] & streams the matching rows
 //! - [`scan`] the request types: [`scan::Projection`] and [`scan::Predicate`]
 //! - [`value::Literal`] literal values and their type rules
-//! - [`runtime::StorageRuntime`] io & cpu thread pools
+//! - [`runtime::StorageRuntime`] shared worker thread pool
 
 pub mod error;
 pub mod ingest;

@@ -215,7 +215,7 @@ mod tests {
     fn kleene_combinators_in_is_null_and_not_match_vortex_row_for_row() {
         let batch = all_types_batch();
         let table = write_table(batch.schema(), vec![batch.columns().to_vec()]);
-        let rt = Arc::new(StorageRuntime::new(1, 1).unwrap());
+        let rt = Arc::new(StorageRuntime::new(1).unwrap());
 
         let predicates = vec![
             Predicate::True,

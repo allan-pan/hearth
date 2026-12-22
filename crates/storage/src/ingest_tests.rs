@@ -16,7 +16,7 @@ use crate::test_util::{int64_values, write_config as cfg};
 use crate::value::Literal;
 
 fn test_runtime() -> Arc<StorageRuntime> {
-    Arc::new(StorageRuntime::new(1, 2).unwrap())
+    Arc::new(StorageRuntime::new(2).unwrap())
 }
 
 fn test_spec() -> TableSpec {
@@ -182,7 +182,7 @@ fn flush_sorts_by_sort_key_commits_manifest_and_unlinks_wal() {
     assert!(matches!(&snap.files[0].stats[1].min, Some(Literal::Utf8(s)) if s == "AAPL"));
     assert!(matches!(&snap.files[0].stats[1].max, Some(Literal::Utf8(s)) if s == "MSFT"));
 
-    let rt_single = Arc::new(StorageRuntime::new(1, 1).unwrap());
+    let rt_single = Arc::new(StorageRuntime::new(1).unwrap());
     let batches: Vec<_> = scan(
         &rt_single,
         &snap,

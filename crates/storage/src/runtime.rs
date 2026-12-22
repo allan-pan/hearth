@@ -1,7 +1,4 @@
-//! Thread pools that run Vortex work for the storage layer.
-//!
-//! Storage keeps I/O threads separate from processing threads.
-//! Later the engine can supply its own CPU pool in place of the one created here.
+//! Shared Tokio worker pool that runs Vortex and storage work.
 
 use std::sync::Arc;
 
@@ -12,114 +9,95 @@ use vortex::io::runtime::{AbortHandleRef, Executor, Handle};
 use vortex::io::session::RuntimeSessionExt;
 use vortex::session::VortexSession;
 
-struct RoutingExecutor {
-    io: tokio::runtime::Handle,
-    cpu: tokio::runtime::Handle,
+struct WorkerExecutor {
+    handle: tokio::runtime::Handle,
 }
 
-impl Executor for RoutingExecutor {
-    /// Vortex `spawn` futures only schedule work, so they stay on I/O.
+impl Executor for WorkerExecutor {
     fn spawn(&self, fut: BoxFuture<'static, ()>) -> AbortHandleRef {
-        Box::new(self.io.spawn(fut).abort_handle())
+        Box::new(self.handle.spawn(fut).abort_handle())
     }
 
     fn spawn_io(&self, fut: BoxFuture<'static, ()>) -> AbortHandleRef {
-        Box::new(self.io.spawn(fut).abort_handle())
+        Box::new(self.handle.spawn(fut).abort_handle())
     }
 
     fn spawn_cpu(&self, task: Box<dyn FnOnce() + Send + 'static>) -> AbortHandleRef {
-        Box::new(self.cpu.spawn(async move { task() }).abort_handle())
+        Box::new(self.handle.spawn(async move { task() }).abort_handle())
     }
 
     fn spawn_blocking_io(&self, task: Box<dyn FnOnce() + Send + 'static>) -> AbortHandleRef {
-        Box::new(self.io.spawn_blocking(task).abort_handle())
+        Box::new(self.handle.spawn_blocking(task).abort_handle())
     }
 }
 
-/// Safe to drop inside an async context: pools shut down in the background.
+/// Safe to drop inside an async context: the worker pool shuts down in the background.
 pub struct StorageRuntime {
-    io: Option<Runtime>,
-    cpu: Option<Runtime>,
-    executor: Arc<dyn Executor>,
-    cpu_threads: usize,
+    runtime: Option<Runtime>,
+    _executor: Arc<dyn Executor>,
+    session: VortexSession,
+    threads: usize,
 }
 
 impl StorageRuntime {
-    /// Both thread counts must be >= 1.
-    pub fn new(io_threads: usize, cpu_threads: usize) -> std::io::Result<Self> {
-        if io_threads == 0 || cpu_threads == 0 {
+    /// `threads` must be >= 1.
+    pub fn new(threads: usize) -> std::io::Result<Self> {
+        if threads == 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "io_threads and cpu_threads must be >= 1",
+                "threads must be >= 1",
             ));
         }
-        let io = Builder::new_multi_thread()
-            .worker_threads(io_threads)
-            .thread_name("hearth-io")
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(threads)
+            .thread_name("hearth-worker")
             .enable_all()
             .build()?;
-        let cpu = Builder::new_multi_thread()
-            .worker_threads(cpu_threads)
-            .thread_name("hearth-cpu")
-            .enable_all()
-            .build()?;
-        let executor: Arc<dyn Executor> = Arc::new(RoutingExecutor {
-            io: io.handle().clone(),
-            cpu: cpu.handle().clone(),
+        let executor: Arc<dyn Executor> = Arc::new(WorkerExecutor {
+            handle: runtime.handle().clone(),
         });
+        let session = VortexSession::default().with_handle(Handle::new(Arc::downgrade(&executor)));
         Ok(Self {
-            io: Some(io),
-            cpu: Some(cpu),
-            executor,
-            cpu_threads,
+            runtime: Some(runtime),
+            _executor: executor,
+            session,
+            threads,
         })
     }
 
-    pub const DEFAULT_IO_THREADS: usize = 2;
-
-    pub fn default_cpu_threads() -> usize {
+    pub fn default_threads() -> usize {
         std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
     }
 
-    /// 2 I/O threads and 1 CPU thread per core (fallback: 1).
+    /// 1 worker thread per core (fallback: 1).
     pub fn with_defaults() -> std::io::Result<Self> {
-        Self::new(Self::DEFAULT_IO_THREADS, Self::default_cpu_threads())
+        Self::new(Self::default_threads())
     }
 
-    /// Session bound weakly to these pools; stops working once this runtime is dropped.
+    /// Session bound weakly to this pool; stops working once this runtime is dropped.
     pub fn session(&self) -> VortexSession {
-        VortexSession::default().with_handle(Handle::new(Arc::downgrade(&self.executor)))
+        self.session.clone()
     }
 
-    pub(crate) fn io(&self) -> &tokio::runtime::Handle {
-        self.io
+    pub fn handle(&self) -> &tokio::runtime::Handle {
+        self.runtime
             .as_ref()
-            .expect("io runtime present until drop")
+            .expect("runtime present until drop")
             .handle()
     }
 
-    pub(crate) fn cpu(&self) -> &tokio::runtime::Handle {
-        self.cpu
-            .as_ref()
-            .expect("cpu runtime present until drop")
-            .handle()
-    }
-
-    pub fn cpu_threads(&self) -> usize {
-        self.cpu_threads
+    pub fn threads(&self) -> usize {
+        self.threads
     }
 }
 
 impl Drop for StorageRuntime {
     fn drop(&mut self) {
         // Tokio panics if a Runtime is dropped in an async context; shutdown_background does not.
-        if let Some(io) = self.io.take() {
-            io.shutdown_background();
-        }
-        if let Some(cpu) = self.cpu.take() {
-            cpu.shutdown_background();
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
         }
     }
 }
@@ -139,39 +117,36 @@ mod tests {
 
     #[test]
     fn rejects_zero_threads() {
-        assert!(StorageRuntime::new(0, 1).is_err());
-        assert!(StorageRuntime::new(1, 0).is_err());
+        assert!(StorageRuntime::new(0).is_err());
     }
 
     #[test]
-    fn spawn_cpu_runs_on_cpu_pool() {
-        let rt = StorageRuntime::new(1, 2).unwrap();
+    fn executor_tasks_run_on_worker_pool() {
+        let rt = StorageRuntime::new(2).unwrap();
         let session = rt.session();
-        let task = RuntimeSessionExt::handle(&session)
-            .spawn_cpu(|| std::thread::current().name().map(String::from));
-        let name = rt.io().block_on(task);
-        assert_eq!(name.as_deref(), Some("hearth-cpu"));
-    }
+        let handle = RuntimeSessionExt::handle(&session);
 
-    #[test]
-    fn spawn_io_runs_on_io_pool() {
-        let rt = StorageRuntime::new(1, 2).unwrap();
-        let session = rt.session();
-        let task = RuntimeSessionExt::handle(&session)
-            .spawn_io(async { std::thread::current().name().map(String::from) });
-        let name = rt.io().block_on(task);
-        assert_eq!(name.as_deref(), Some("hearth-io"));
+        let spawned = handle.spawn(async { std::thread::current().name().map(String::from) });
+        let io = handle.spawn_io(async { std::thread::current().name().map(String::from) });
+        let cpu = handle.spawn_cpu(|| std::thread::current().name().map(String::from));
+
+        assert_eq!(
+            rt.handle().block_on(spawned).as_deref(),
+            Some("hearth-worker")
+        );
+        assert_eq!(rt.handle().block_on(io).as_deref(), Some("hearth-worker"));
+        assert_eq!(rt.handle().block_on(cpu).as_deref(), Some("hearth-worker"));
     }
 
     #[test]
     fn vortex_round_trip_on_session() {
-        let rt = StorageRuntime::new(2, 2).unwrap();
+        let rt = StorageRuntime::new(2).unwrap();
         let session = rt.session();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("roundtrip.vortex");
 
         let rows = rt
-            .io()
+            .handle()
             .block_on(async {
                 let batch = crate::test_util::sample_batch();
                 let schema = batch.schema();
@@ -199,17 +174,17 @@ mod tests {
 
     #[test]
     fn drop_after_work_does_not_panic() {
-        let rt = StorageRuntime::new(1, 1).unwrap();
+        let rt = StorageRuntime::new(1).unwrap();
         let session = rt.session();
         let handle = RuntimeSessionExt::handle(&session);
-        let v = rt.io().block_on(handle.spawn_cpu(|| 41 + 1));
+        let v = rt.handle().block_on(handle.spawn_cpu(|| 41 + 1));
         assert_eq!(v, 42);
         drop(rt);
     }
 
     #[test]
     fn drop_inside_async_context_does_not_panic() {
-        let rt = StorageRuntime::new(1, 1).unwrap();
+        let rt = StorageRuntime::new(1).unwrap();
         let outer = tokio::runtime::Runtime::new().unwrap();
         outer.block_on(async move { drop(rt) });
     }

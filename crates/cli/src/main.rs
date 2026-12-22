@@ -53,7 +53,7 @@ fn run(config: CliConfig) -> CliResult<()> {
     let catalog = Arc::new(DirCatalog::open(config.data_dir)?);
     let runtime = match config.threads {
         None => StorageRuntime::with_defaults(),
-        Some(threads) => StorageRuntime::new(StorageRuntime::DEFAULT_IO_THREADS, threads.get()),
+        Some(threads) => StorageRuntime::new(threads.get()),
     }
     .map_err(|e| CliError::Recoverable(format!("failed to initialize runtime: {e}")))?;
     let engine = Engine::new(Arc::new(runtime), catalog.clone());
