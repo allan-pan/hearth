@@ -19,8 +19,7 @@ Options:
   -c, --command <SQL>        Execute SQL or dot-command and exit
   -f, --format <FMT>         Output format: table, csv, json [default: table]
       --timer                Print query real/user/sys timing after each query
-      --threads <N>          CPU/query worker threads [default: available cores]
-      --io-threads <N>       Storage I/O worker threads [default: 2]
+      --threads <N>          Worker threads [default: available cores]
   -h, --help                 Print help
   -V, --version              Print version";
 
@@ -69,8 +68,7 @@ pub(crate) struct CliConfig {
     pub(crate) mode: RunMode,
     pub(crate) format: OutputFormat,
     pub(crate) timer: TimerMode,
-    pub(crate) io_threads: Option<NonZeroUsize>,
-    pub(crate) cpu_threads: Option<NonZeroUsize>,
+    pub(crate) threads: Option<NonZeroUsize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,8 +91,7 @@ where
     let mut command: Option<String> = None;
     let mut format = OutputFormat::Table;
     let mut timer = TimerMode::Off;
-    let mut io_threads: Option<NonZeroUsize> = None;
-    let mut cpu_threads: Option<NonZeroUsize> = None;
+    let mut threads: Option<NonZeroUsize> = None;
     let mut positional_only = false;
 
     let mut iter = args.into_iter().map(Into::into);
@@ -127,10 +124,7 @@ where
             ("-f" | "--format", _) => format = next_or_inline()?.parse()?,
             ("--timer", None) => timer = TimerMode::On,
             ("--threads", _) => {
-                cpu_threads = Some(parse_non_zero_usize("--threads", &next_or_inline()?)?);
-            }
-            ("--io-threads", _) => {
-                io_threads = Some(parse_non_zero_usize("--io-threads", &next_or_inline()?)?);
+                threads = Some(parse_non_zero_usize("--threads", &next_or_inline()?)?);
             }
             _ if arg.starts_with('-') => {
                 return Err(CliError::Recoverable(format!("unknown option: {arg}")));
@@ -156,8 +150,7 @@ where
         mode,
         format,
         timer,
-        io_threads,
-        cpu_threads,
+        threads,
     }))
 }
 
@@ -211,8 +204,7 @@ mod tests {
                 mode: RunMode::Interactive,
                 format: OutputFormat::Table,
                 timer: TimerMode::Off,
-                io_threads: None,
-                cpu_threads: None,
+                threads: None,
             })
         );
 
@@ -236,8 +228,6 @@ mod tests {
                 "--format=CSV",
                 "--timer",
                 "--threads=4",
-                "--io-threads",
-                "3",
             ],
             true,
         )
@@ -249,8 +239,7 @@ mod tests {
                 mode: RunMode::Command("SELECT 1".to_owned()),
                 format: OutputFormat::Csv,
                 timer: TimerMode::On,
-                io_threads: NonZeroUsize::new(3),
-                cpu_threads: NonZeroUsize::new(4),
+                threads: NonZeroUsize::new(4),
             })
         );
 
@@ -280,7 +269,18 @@ mod tests {
         assert!(parse_args(["/a", "--bogus"], true).is_err());
         assert!(parse_args(["-"], true).is_err());
         assert!(parse_args(["/a", "--threads", "0"], true).is_err());
-        assert!(parse_args(["/a", "--io-threads", "0"], true).is_err());
+        assert_eq!(
+            parse_args(["/a", "--io-threads", "2"], true)
+                .unwrap_err()
+                .to_string(),
+            "unknown option: --io-threads"
+        );
+        assert_eq!(
+            parse_args(["/a", "--io-threads=2"], true)
+                .unwrap_err()
+                .to_string(),
+            "unknown option: --io-threads=2"
+        );
         assert!(parse_args(["/a", "--threads", "abc"], true).is_err());
         assert!(parse_args(["/a", "-f", "xml"], true).is_err());
         assert!(parse_args(["/a", "-c", "SELECT 1", "-c", "SELECT 2"], true).is_err());

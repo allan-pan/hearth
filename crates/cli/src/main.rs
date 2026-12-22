@@ -8,7 +8,6 @@ mod session;
 mod timer;
 
 use std::io::{self, IsTerminal};
-use std::num::NonZeroUsize;
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -52,12 +51,9 @@ fn main() -> ExitCode {
 
 fn run(config: CliConfig) -> CliResult<()> {
     let catalog = Arc::new(DirCatalog::open(config.data_dir)?);
-    let runtime = match (config.io_threads, config.cpu_threads) {
-        (None, None) => StorageRuntime::with_defaults(),
-        (io, cpu) => StorageRuntime::new(
-            io.map_or(StorageRuntime::DEFAULT_IO_THREADS, NonZeroUsize::get),
-            cpu.map_or_else(StorageRuntime::default_cpu_threads, NonZeroUsize::get),
-        ),
+    let runtime = match config.threads {
+        None => StorageRuntime::with_defaults(),
+        Some(threads) => StorageRuntime::new(StorageRuntime::DEFAULT_IO_THREADS, threads.get()),
     }
     .map_err(|e| CliError::Recoverable(format!("failed to initialize runtime: {e}")))?;
     let engine = Engine::new(Arc::new(runtime), catalog.clone());
