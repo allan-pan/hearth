@@ -61,15 +61,7 @@ fn stalled_active_split(rt: &StorageRuntime) -> (ActiveSplit, oneshot::Receiver<
     let (tx, rx) = mpsc::channel(1);
     let (drop_tx, drop_rx) = oneshot::channel();
     let task = rt.handle().spawn(async move {
-        struct SignalOnDrop(Option<oneshot::Sender<()>>);
-        impl Drop for SignalOnDrop {
-            fn drop(&mut self) {
-                if let Some(tx) = self.0.take() {
-                    let _ = tx.send(());
-                }
-            }
-        }
-        let _signal = SignalOnDrop(Some(drop_tx));
+        let _drop_tx = drop_tx;
         let _tx = tx;
         std::future::pending::<()>().await;
         Ok(())
@@ -298,7 +290,7 @@ fn cancel_wakes_thread_blocked_in_next_batch() {
         "cancel stalled for {:?}",
         start.elapsed()
     );
-    rt.handle().block_on(drop_rx).unwrap();
+    assert!(rt.handle().block_on(drop_rx).is_err());
 }
 
 #[test]
@@ -476,8 +468,8 @@ fn scan_handle_cancel_wakes_workers_and_aborts_read_ahead() {
 
         assert!(task_a.await.unwrap().is_none());
         assert!(task_b.await.unwrap().is_none());
-        drop_a.await.unwrap();
-        drop_b.await.unwrap();
+        assert!(drop_a.await.is_err());
+        assert!(drop_b.await.is_err());
     });
 }
 
@@ -494,7 +486,7 @@ fn dropping_one_worker_aborts_its_read_ahead_without_cancelling_siblings() {
 
     let mut sibling = handle.worker();
     let values = rt.handle().block_on(async {
-        drop_rx.await.unwrap();
+        assert!(drop_rx.await.is_err());
         let mut batches = Vec::new();
         while let Some(batch) = sibling.next_batch().await {
             batches.push(batch.unwrap());
@@ -566,7 +558,7 @@ fn parallel_worker_error_reports_once_and_cancels_siblings() {
             total_errors += res.unwrap();
         }
         assert!(sibling_task.await.unwrap().is_none());
-        drop_rx.await.unwrap();
+        assert!(drop_rx.await.is_err());
         total_errors
     });
 
