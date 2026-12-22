@@ -30,7 +30,7 @@ use vortex::session::VortexSession;
 
 use crate::error::{StorageError, StorageResult};
 use crate::mem_filter::filter_and_project;
-use crate::plan::{PruningReport, plan};
+use crate::plan::{PruningReport, WorkItem, plan};
 use crate::pushdown::{predicate_expr, projection_expr};
 use crate::runtime::StorageRuntime;
 use crate::scan::{Predicate, Projection};
@@ -205,25 +205,31 @@ pub fn scan(
     predicate: &Predicate,
     limit: Option<usize>,
 ) -> StorageResult<BatchStream> {
-    let scan_plan = plan(snapshot, projection, predicate, limit)?;
+    let threads = runtime.threads();
+    let scan_plan = plan(snapshot, projection, predicate, limit, threads)?;
     let projected_schema = Arc::new(snapshot.schema.project(&scan_plan.projection_indices)?);
 
-    let splits: Vec<(Arc<FileSource>, Range<u64>)> = scan_plan
+    let file_sources: Vec<Arc<FileSource>> = scan_plan
         .files
         .into_iter()
-        .flat_map(|file| {
-            let source = Arc::new(FileSource {
-                path: file.path,
+        .map(|path| {
+            Arc::new(FileSource {
+                path,
                 opened: OnceCell::new(),
-            });
-            file.splits
-                .into_iter()
-                .map(move |rows| (source.clone(), rows))
+            })
         })
         .collect();
-    let mem_batches = scan_plan.mem_batches;
+    let mut mem_batches = Vec::new();
+    let mut splits = Vec::new();
+    for item in scan_plan.work {
+        match item {
+            WorkItem::MemBatch(batch) => mem_batches.push(batch),
+            WorkItem::FileSplit { file_index, rows } => {
+                splits.push((file_sources[file_index].clone(), rows));
+            }
+        }
+    }
 
-    let threads = runtime.threads();
     let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY_PER_THREAD * threads);
     let cancelled = Arc::new(AtomicBool::new(false));
     #[cfg(test)]
