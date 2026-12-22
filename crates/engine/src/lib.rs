@@ -21,6 +21,7 @@ mod physical;
 mod sql;
 mod types;
 
+#[derive(Debug)]
 pub struct QueryResult {
     pub schema: SchemaRef,
     pub batches: Vec<RecordBatch>,
@@ -44,15 +45,34 @@ impl Engine {
         }
     }
 
+    /// Parses, binds (capturing catalog snapshots), optimizes, and plans `sql`
+    /// synchronously, then returns a `'static` future that executes the plan on
+    /// the engine's shared [`StorageRuntime`].
+    ///
+    /// Safe to await from any async executor. Dropping the returned future
+    /// cancels active scans and aborts spawned worker and finalize tasks.
+    pub fn sql_async(
+        &self,
+        sql: &str,
+    ) -> impl Future<Output = EngineResult<QueryResult>> + Send + 'static + use<> {
+        let physical = self
+            .bind(sql)
+            .and_then(|logical| self.optimize_and_plan(logical))
+            .map(|(_, physical)| physical);
+        let runtime = self.runtime.clone();
+        let threads = self.threads;
+        async move {
+            let physical = physical?;
+            exec::execute_async(physical, &runtime, threads).await
+        }
+    }
+
     /// # Panics
     ///
     /// Panics if called from a Tokio runtime thread (uses `block_on`).
+    /// Async callers should use [`Engine::sql_async`].
     pub fn sql(&self, sql: &str) -> EngineResult<QueryResult> {
-        let logical = self.bind(sql)?;
-        let (_, physical) = self.optimize_and_plan(logical)?;
-        self.runtime
-            .handle()
-            .block_on(exec::execute_async(physical, &self.runtime, self.threads))
+        self.runtime.handle().block_on(self.sql_async(sql))
     }
 
     pub fn without_optimizer(self) -> Self {
@@ -134,9 +154,15 @@ mod tests {
     }
 
     #[test]
-    fn engine_is_send_sync() {
+    fn engine_and_query_result_are_send_sync_and_sql_async_is_send_static() {
         fn assert_send_sync<T: Send + Sync>() {}
+        fn assert_send_static<T: Send + 'static>(_: T) {}
+        fn check_future(engine: &Engine, sql: &str) {
+            assert_send_static(engine.sql_async(sql));
+        }
         assert_send_sync::<Engine>();
+        assert_send_sync::<QueryResult>();
+        let _ = check_future;
     }
 
     #[test]

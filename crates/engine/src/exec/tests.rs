@@ -640,8 +640,7 @@ fn executor_validates_pipeline_dag_topological_order_upfront() {
     let err = rt
         .handle()
         .block_on(execute_async(self_ref, &rt, 2))
-        .err()
-        .expect("expected DAG error");
+        .expect_err("expected DAG error");
     assert!(
         matches!(err, EngineError::Execution(ref msg) if msg.contains("P1")),
         "{err:?}"
@@ -666,8 +665,7 @@ fn executor_validates_pipeline_dag_topological_order_upfront() {
     let err = rt
         .handle()
         .block_on(execute_async(forward_ref, &rt, 2))
-        .err()
-        .expect("expected DAG error");
+        .expect_err("expected DAG error");
     assert!(
         matches!(err, EngineError::Execution(ref msg) if msg.contains("P1") && msg.contains("P2")),
         "{err:?}"
@@ -696,8 +694,7 @@ fn executor_validates_pipeline_dag_topological_order_upfront() {
     let err = rt
         .handle()
         .block_on(execute_async(late_invalid, &rt, 2))
-        .err()
-        .expect("expected DAG error");
+        .expect_err("expected DAG error");
     assert!(
         matches!(err, EngineError::Execution(ref msg) if msg.contains("P3")),
         "{err:?}"
@@ -738,8 +735,7 @@ fn executor_validates_pipeline_dag_topological_order_upfront() {
     let err = rt
         .handle()
         .block_on(execute_async(bad_probe_plan, &rt, 2))
-        .err()
-        .expect("expected operator DAG error");
+        .expect_err("expected operator DAG error");
     assert!(
         matches!(err, EngineError::Execution(ref msg) if msg.contains("P1") && msg.contains("P2")),
         "{err:?}"

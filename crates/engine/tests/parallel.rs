@@ -1,5 +1,7 @@
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::task::{Context, Waker};
 
 use arrow::array::{ArrayRef, Int64Array, StringViewArray};
 use arrow::datatypes::{DataType, Field, Schema};
@@ -9,13 +11,20 @@ use engine::catalog::MemoryCatalog;
 use engine::error::EngineError;
 use engine::{Engine, QueryResult};
 use storage::runtime::StorageRuntime;
-use storage::table::Snapshot;
+use storage::table::{Snapshot, TableFile};
 use storage::write::write_tablefile;
 
 struct ParallelDb {
+    runtime: Arc<StorageRuntime>,
     single: Engine,
     parallel: Engine,
     _dir: tempfile::TempDir,
+}
+
+#[derive(Clone, Copy)]
+enum Order {
+    Ordered,
+    Unordered,
 }
 
 impl ParallelDb {
@@ -30,7 +39,8 @@ impl ParallelDb {
         let catalog = Arc::new(catalog);
         Self {
             single: Engine::new(runtime.clone(), catalog.clone()).with_threads(1),
-            parallel: Engine::new(runtime, catalog).with_threads(4),
+            parallel: Engine::new(runtime.clone(), catalog).with_threads(4),
+            runtime,
             _dir: dir,
         }
     }
@@ -38,23 +48,29 @@ impl ParallelDb {
     fn assert_same_unordered(&self, sql: &str) {
         let single = self.single.sql(sql).unwrap();
         let parallel = self.parallel.sql(sql).unwrap();
-        assert_eq!(single.schema, parallel.schema, "schema mismatch for: {sql}");
-        assert_eq!(
-            sorted_rows(&single),
-            sorted_rows(&parallel),
-            "unordered result mismatch for: {sql}"
-        );
+        assert_result_eq(&single, &parallel, Order::Unordered, sql);
     }
 
     fn assert_same_ordered(&self, sql: &str) {
         let single = self.single.sql(sql).unwrap();
         let parallel = self.parallel.sql(sql).unwrap();
-        assert_eq!(single.schema, parallel.schema, "schema mismatch for: {sql}");
-        assert_eq!(
-            rows(&single),
-            rows(&parallel),
+        assert_result_eq(&single, &parallel, Order::Ordered, sql);
+    }
+}
+
+fn assert_result_eq(expected: &QueryResult, actual: &QueryResult, order: Order, sql: &str) {
+    assert_eq!(expected.schema, actual.schema, "schema mismatch for: {sql}");
+    match order {
+        Order::Ordered => assert_eq!(
+            rows(expected),
+            rows(actual),
             "ordered result mismatch for: {sql}"
-        );
+        ),
+        Order::Unordered => assert_eq!(
+            sorted_rows(expected),
+            sorted_rows(actual),
+            "unordered result mismatch for: {sql}"
+        ),
     }
 }
 
@@ -252,4 +268,200 @@ fn concurrent_queries_on_shared_engine_succeed() {
             });
         }
     });
+}
+
+#[test]
+fn sql_async_matches_sync_from_shared_and_external_runtimes() {
+    let db = multi_file_events_db();
+    let queries = [
+        (
+            "SELECT id, dept, amount FROM events WHERE id > 25",
+            Order::Unordered,
+        ),
+        (
+            "SELECT dept, COUNT(*), SUM(amount) FROM events GROUP BY dept",
+            Order::Unordered,
+        ),
+        (
+            "SELECT id, amount FROM events ORDER BY amount DESC, id ASC LIMIT 12 OFFSET 5",
+            Order::Ordered,
+        ),
+    ];
+
+    let outer = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+
+    for (sql, order) in queries {
+        let sync_res = db.single.sql(sql).unwrap();
+        let on_shared = db
+            .runtime
+            .handle()
+            .block_on(db.parallel.sql_async(sql))
+            .unwrap();
+        let owned_sql = sql.to_owned();
+        let fut = db.parallel.sql_async(&owned_sql);
+        drop(owned_sql);
+        let on_external = outer.block_on(fut).unwrap();
+
+        assert_result_eq(&sync_res, &on_shared, order, sql);
+        assert_result_eq(&sync_res, &on_external, order, sql);
+    }
+
+    let err = outer
+        .block_on(db.parallel.sql_async("SELECT missing_col FROM events"))
+        .unwrap_err();
+    assert!(matches!(err, EngineError::Bind(_)));
+}
+
+#[test]
+fn concurrent_sql_async_queries_succeed_on_shared_engine() {
+    let db = multi_file_events_db();
+    let agg_sql = "SELECT dept, COUNT(*), SUM(amount) FROM events GROUP BY dept";
+    let top_sql = "SELECT id, amount FROM events ORDER BY id DESC LIMIT 10";
+    let expected_agg = Arc::new(db.single.sql(agg_sql).unwrap());
+    let expected_top = Arc::new(db.single.sql(top_sql).unwrap());
+
+    db.runtime.handle().block_on(async {
+        let mut join_set = tokio::task::JoinSet::new();
+        for i in 0..16 {
+            let (sql, order, expected) = if i % 2 == 0 {
+                (agg_sql, Order::Unordered, expected_agg.clone())
+            } else {
+                (top_sql, Order::Ordered, expected_top.clone())
+            };
+            let fut = db.parallel.sql_async(sql);
+            join_set.spawn(async move {
+                let res = fut.await.unwrap();
+                assert_result_eq(&expected, &res, order, sql);
+            });
+        }
+        while let Some(res) = join_set.join_next().await {
+            res.unwrap();
+        }
+    });
+}
+
+#[test]
+fn sql_async_isolates_concurrent_errors() {
+    let db = multi_file_events_db();
+    let good_sql = "SELECT dept, COUNT(*) FROM events GROUP BY dept";
+    let bad_sql = "SELECT id * 9223372036854775807 FROM events";
+    let expected = Arc::new(db.single.sql(good_sql).unwrap());
+
+    db.runtime.handle().block_on(async {
+        let mut join_set = tokio::task::JoinSet::new();
+        for i in 0..6 {
+            if i % 2 == 0 {
+                let fut = db.parallel.sql_async(bad_sql);
+                join_set.spawn(async move {
+                    let err = fut.await.unwrap_err();
+                    assert!(matches!(err, EngineError::Execution(_)));
+                });
+            } else {
+                let expected = expected.clone();
+                let fut = db.parallel.sql_async(good_sql);
+                join_set.spawn(async move {
+                    let res = fut.await.unwrap();
+                    assert_result_eq(&expected, &res, Order::Unordered, good_sql);
+                });
+            }
+        }
+        while let Some(res) = join_set.join_next().await {
+            res.unwrap();
+        }
+    });
+}
+
+#[test]
+fn early_limit_skips_unneeded_disk_files_at_plan_and_runtime() {
+    let rt = Arc::new(StorageRuntime::new(2).unwrap());
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let bad_file = TableFile {
+        id: 1,
+        path: PathBuf::from("should-never-open.vortex"),
+        row_count: 100,
+        size_bytes: 0,
+        stats: Vec::new(),
+    };
+    let mem_a = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(Int64Array::from_iter_values(1_000..1_010)) as ArrayRef],
+    )
+    .unwrap();
+    let mem_b = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(Int64Array::from_iter_values(2_000..2_010)) as ArrayRef],
+    )
+    .unwrap();
+    let mut snap = Snapshot::from_files(0, schema, vec![bad_file]);
+    snap.mem_batches = Arc::from([mem_a, mem_b]);
+
+    let mut catalog = MemoryCatalog::new();
+    catalog.register("mixed", snap);
+    let engine = Engine::new(rt.clone(), Arc::new(catalog)).with_threads(2);
+
+    let parse_ids = |res: &QueryResult| -> HashSet<i64> {
+        rows(res)
+            .into_iter()
+            .map(|s| s.parse::<i64>().unwrap())
+            .collect()
+    };
+
+    // Unfiltered LIMIT short-circuits in the planner before bad_file is scheduled.
+    let unfiltered = rt
+        .handle()
+        .block_on(engine.sql_async("SELECT id FROM mixed LIMIT 5"))
+        .unwrap();
+    let unfiltered_ids = parse_ids(&unfiltered);
+    assert_eq!(unfiltered_ids.len(), 5);
+    assert!(
+        unfiltered_ids
+            .iter()
+            .all(|&id| (1_000..1_010).contains(&id))
+    );
+
+    // Filtered LIMIT keeps bad_file in the scan plan; each worker claims a 10-row
+    // mem batch and exits on LimitOp::Finished before claiming bad_file.
+    let filtered = rt
+        .handle()
+        .block_on(engine.sql_async("SELECT id FROM mixed WHERE id >= 1000 LIMIT 5"))
+        .unwrap();
+    let filtered_ids = parse_ids(&filtered);
+    assert_eq!(filtered_ids.len(), 5);
+    assert!(
+        filtered_ids
+            .iter()
+            .all(|id| (1_000..1_010).contains(id) || (2_000..2_010).contains(id))
+    );
+}
+
+#[test]
+fn dropping_in_flight_sql_async_leaves_engine_healthy() {
+    let db = multi_file_events_db();
+    let expected = db.single.sql("SELECT COUNT(*) FROM events").unwrap();
+
+    for _ in 0..4 {
+        let mut fut = std::pin::pin!(
+            db.parallel
+                .sql_async("SELECT dept, COUNT(*), SUM(amount) FROM events GROUP BY dept")
+        );
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(
+            fut.as_mut().poll(&mut cx).is_pending(),
+            "expected sql_async future to enter Pending before drop"
+        );
+    }
+
+    let res = db
+        .runtime
+        .handle()
+        .block_on(db.parallel.sql_async("SELECT COUNT(*) FROM events"))
+        .unwrap();
+    assert_result_eq(
+        &expected,
+        &res,
+        Order::Unordered,
+        "SELECT COUNT(*) FROM events",
+    );
 }
