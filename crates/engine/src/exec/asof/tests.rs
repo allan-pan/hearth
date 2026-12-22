@@ -4,10 +4,10 @@ use arrow::array::{
 use arrow::datatypes::{Field, Schema};
 
 use super::*;
-use crate::exec::pool::WorkerPool;
-use crate::exec::{CollectSink, PhysicalOperator, SlotSource, drive};
+use crate::exec::{CollectSink, PhysicalOperator, SlotSource, drive_async};
 use crate::logical::asof_join_schema;
 use crate::types::TIMESTAMP_NANOS;
+use storage::runtime::StorageRuntime;
 
 fn col(index: usize, name: &str) -> Expr {
     Expr::Column {
@@ -51,8 +51,9 @@ fn run_asof(
     join_type: AsofJoinType,
     match_op: AsofMatchOp,
     use_symbol_key: bool,
-    pool: Option<&WorkerPool>,
+    workers: usize,
 ) -> Vec<(i64, Option<i64>)> {
+    let rt = StorageRuntime::new(workers).unwrap();
     let left_schema = market_schema("price");
     let right_schema = market_schema("bid");
     let output_schema = asof_join_schema(&left_schema, &right_schema, join_type);
@@ -65,14 +66,17 @@ fn run_asof(
 
     let build_sink = AsofBuildSink::new(right_schema, col(0, "ts"), right_keys).unwrap();
     let build_slots = [SlotValue::Batches(right_batches)];
-    let index = drive::<_, PhysicalOperator, _>(
-        &SlotSource::new(SlotId(0)),
-        &[],
-        &build_sink,
-        &build_slots,
-        pool,
-    )
-    .unwrap();
+    let index = rt
+        .handle()
+        .block_on(drive_async::<_, PhysicalOperator, _>(
+            SlotSource::new(SlotId(0)),
+            Vec::new(),
+            build_sink,
+            &build_slots,
+            &rt,
+            workers,
+        ))
+        .unwrap();
 
     let probe_op = AsofProbeOp::new(
         SlotId(1),
@@ -88,14 +92,17 @@ fn run_asof(
         SlotValue::Batches(left_batches),
         SlotValue::AsofIndex(index),
     ];
-    let out = drive(
-        &SlotSource::new(SlotId(0)),
-        &[PhysicalOperator::AsofProbe(probe_op)],
-        &CollectSink,
-        &probe_slots,
-        pool,
-    )
-    .unwrap();
+    let out = rt
+        .handle()
+        .block_on(drive_async(
+            SlotSource::new(SlotId(0)),
+            vec![PhysicalOperator::AsofProbe(probe_op)],
+            CollectSink,
+            &probe_slots,
+            &rt,
+            workers,
+        ))
+        .unwrap();
 
     let mut pairs = Vec::new();
     for batch in &out {
@@ -138,7 +145,7 @@ fn all_four_match_ops_and_duplicate_tie_breaking() {
                 AsofJoinType::Left,
                 AsofMatchOp::GtEq,
                 true,
-                None
+                1
             ),
             vec![(1, None), (2, Some(202)), (3, Some(202)), (4, Some(300))]
         );
@@ -149,7 +156,7 @@ fn all_four_match_ops_and_duplicate_tie_breaking() {
                 AsofJoinType::Left,
                 AsofMatchOp::Gt,
                 true,
-                None
+                1
             ),
             vec![(1, None), (2, Some(100)), (3, Some(202)), (4, Some(300))]
         );
@@ -160,7 +167,7 @@ fn all_four_match_ops_and_duplicate_tie_breaking() {
                 AsofJoinType::Left,
                 AsofMatchOp::LtEq,
                 true,
-                None
+                1
             ),
             vec![(1, Some(100)), (2, Some(201)), (3, Some(300)), (4, None)]
         );
@@ -171,7 +178,7 @@ fn all_four_match_ops_and_duplicate_tie_breaking() {
                 AsofJoinType::Left,
                 AsofMatchOp::Lt,
                 true,
-                None
+                1
             ),
             vec![(1, Some(100)), (2, Some(300)), (3, Some(300)), (4, None)]
         );
@@ -201,7 +208,7 @@ fn inner_vs_left_unmatched_all_matched_and_null_handling() {
             AsofJoinType::Left,
             AsofMatchOp::GtEq,
             true,
-            None
+            1
         ),
         vec![(1, Some(100)), (2, None), (3, None), (4, None), (5, None)]
     );
@@ -213,7 +220,7 @@ fn inner_vs_left_unmatched_all_matched_and_null_handling() {
             AsofJoinType::Inner,
             AsofMatchOp::GtEq,
             true,
-            None
+            1
         ),
         vec![(1, Some(100))]
     );
@@ -229,7 +236,7 @@ fn inner_vs_left_unmatched_all_matched_and_null_handling() {
             AsofJoinType::Inner,
             AsofMatchOp::GtEq,
             true,
-            None
+            1
         ),
         vec![(10, Some(100)), (20, Some(500))]
     );
@@ -254,7 +261,7 @@ fn empty_and_all_null_right_table_fast_paths() {
                 AsofJoinType::Left,
                 AsofMatchOp::GtEq,
                 true,
-                None
+                1
             ),
             vec![(1, None), (2, None)]
         );
@@ -265,7 +272,7 @@ fn empty_and_all_null_right_table_fast_paths() {
                 AsofJoinType::Inner,
                 AsofMatchOp::GtEq,
                 true,
-                None
+                1
             ),
             Vec::new()
         );
@@ -289,7 +296,7 @@ fn global_unpartitioned_join_matches_across_symbols() {
             AsofJoinType::Left,
             AsofMatchOp::GtEq,
             false,
-            None
+            1
         ),
         vec![(1, Some(100)), (2, Some(200))]
     );
@@ -330,16 +337,20 @@ fn multi_column_on_keys_and_int32_date32_timestamps() {
     )
     .unwrap();
 
+    let rt = StorageRuntime::new(1).unwrap();
     let keys = vec![col(1, "sym"), col(2, "venue")];
     let build = AsofBuildSink::new(right_schema, col(0, "d"), keys.clone()).unwrap();
-    let index = drive::<_, PhysicalOperator, _>(
-        &SlotSource::new(SlotId(0)),
-        &[],
-        &build,
-        &[SlotValue::Batches(vec![right_batch])],
-        None,
-    )
-    .unwrap();
+    let index = rt
+        .handle()
+        .block_on(drive_async::<_, PhysicalOperator, _>(
+            SlotSource::new(SlotId(0)),
+            Vec::new(),
+            build,
+            &[SlotValue::Batches(vec![right_batch])],
+            &rt,
+            1,
+        ))
+        .unwrap();
     let probe = AsofProbeOp::new(
         SlotId(1),
         AsofJoinType::Left,
@@ -350,17 +361,20 @@ fn multi_column_on_keys_and_int32_date32_timestamps() {
         output_schema,
     )
     .unwrap();
-    let out = drive(
-        &SlotSource::new(SlotId(0)),
-        &[PhysicalOperator::AsofProbe(probe)],
-        &CollectSink,
-        &[
-            SlotValue::Batches(vec![left_batch]),
-            SlotValue::AsofIndex(index),
-        ],
-        None,
-    )
-    .unwrap();
+    let out = rt
+        .handle()
+        .block_on(drive_async(
+            SlotSource::new(SlotId(0)),
+            vec![PhysicalOperator::AsofProbe(probe)],
+            CollectSink,
+            &[
+                SlotValue::Batches(vec![left_batch]),
+                SlotValue::AsofIndex(index),
+            ],
+            &rt,
+            1,
+        ))
+        .unwrap();
     let vals = out[0].column(6).as_primitive::<Int64Type>();
     assert_eq!(vals.values(), &[100, 300]);
 }
@@ -384,16 +398,15 @@ fn parallel_worker_pool_probe_matches_single_threaded() {
         AsofJoinType::Left,
         AsofMatchOp::GtEq,
         true,
-        None,
+        1,
     );
-    let pool = WorkerPool::new(4);
     let mut parallel = run_asof(
         trades,
         quotes,
         AsofJoinType::Left,
         AsofMatchOp::GtEq,
         true,
-        Some(&pool),
+        4,
     );
     single.sort();
     parallel.sort();
@@ -424,15 +437,19 @@ fn init_global_rejects_slot_value_and_schema_mismatches_even_when_empty() {
     assert!(matches!(err, EngineError::Execution(msg) if msg.contains("AsofIndex")));
 
     // Build an empty index with Timestamp(ns) + [Utf8View].
+    let rt = StorageRuntime::new(1).unwrap();
     let build = AsofBuildSink::new(right_schema, col(0, "ts"), vec![col(1, "symbol")]).unwrap();
-    let empty_index = drive::<_, PhysicalOperator, _>(
-        &SlotSource::new(SlotId(0)),
-        &[],
-        &build,
-        &[SlotValue::Batches(Vec::new())],
-        None,
-    )
-    .unwrap();
+    let empty_index = rt
+        .handle()
+        .block_on(drive_async::<_, PhysicalOperator, _>(
+            SlotSource::new(SlotId(0)),
+            Vec::new(),
+            build,
+            &[SlotValue::Batches(Vec::new())],
+            &rt,
+            1,
+        ))
+        .unwrap();
 
     // Key mismatch on empty index fails at init_global.
     let err = probe

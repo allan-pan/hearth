@@ -976,13 +976,17 @@ mod tests {
 
         let slots = vec![SlotValue::Batches(out)];
         let source = SlotSource::new(SlotId(0)).with_batch_size(2);
-        let global = source.init_global(&slots).unwrap();
-        let mut sizes = Vec::new();
-        let mut vals = Vec::new();
-        while let Some(chunk) = source.next(&global, &mut ()).unwrap() {
-            sizes.push(chunk.num_rows());
-            vals.extend_from_slice(chunk.column(0).as_primitive::<Int64Type>().values());
-        }
+        let global = source.init_global(&slots, 1).unwrap();
+        let rt = storage::runtime::StorageRuntime::new(1).unwrap();
+        let (sizes, vals) = rt.handle().block_on(async {
+            let mut sizes = Vec::new();
+            let mut vals = Vec::new();
+            while let Some(chunk) = source.next(&global, &mut ()).await.unwrap() {
+                sizes.push(chunk.num_rows());
+                vals.extend_from_slice(chunk.column(0).as_primitive::<Int64Type>().values());
+            }
+            (sizes, vals)
+        });
         assert_eq!(sizes, vec![2, 2, 1]);
         assert_eq!(vals, vec![1, 2, 3, 4, 5]);
     }

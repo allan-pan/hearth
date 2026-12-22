@@ -1,5 +1,5 @@
 //! End-to-end ASOF JOIN SQL tests over `TableStore` (live WAL + flushed Vortex files)
-//! on single-threaded and multi-threaded (`WorkerPool`) executors.
+//! on single-worker and multi-worker executors.
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;

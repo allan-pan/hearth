@@ -30,7 +30,7 @@ pub struct Engine {
     runtime: Arc<StorageRuntime>,
     catalog: Arc<dyn Catalog>,
     optimizer: Optimizer,
-    executor: exec::Executor,
+    threads: usize,
 }
 
 impl Engine {
@@ -40,29 +40,36 @@ impl Engine {
             runtime,
             catalog,
             optimizer: Optimizer::default(),
-            executor: exec::Executor::new(threads),
+            threads,
         }
     }
 
+    /// # Panics
+    ///
+    /// Panics if called from a Tokio runtime thread (uses `block_on`).
     pub fn sql(&self, sql: &str) -> EngineResult<QueryResult> {
         let logical = self.bind(sql)?;
         let (_, physical) = self.optimize_and_plan(logical)?;
-        self.executor.execute(physical)
+        self.runtime
+            .handle()
+            .block_on(exec::execute_async(physical, &self.runtime, self.threads))
     }
 
     pub fn without_optimizer(self) -> Self {
-        self.with_optimizer(Optimizer::none())
-    }
-
-    fn with_optimizer(self, optimizer: Optimizer) -> Self {
-        Self { optimizer, ..self }
-    }
-
-    pub fn with_threads(self, threads: usize) -> Self {
         Self {
-            executor: exec::Executor::new(threads),
+            optimizer: Optimizer::none(),
             ..self
         }
+    }
+
+    /// Sets per-pipeline worker task parallelism on the shared [`StorageRuntime`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `threads == 0`.
+    pub fn with_threads(self, threads: usize) -> Self {
+        assert!(threads > 0, "number of threads must be greater than zero");
+        Self { threads, ..self }
     }
 
     pub fn explain(&self, sql: &str) -> EngineResult<String> {
@@ -141,7 +148,7 @@ mod tests {
     }
 
     #[test]
-    fn pool_initializes_lazily_only_on_parallel_execution() {
+    fn with_threads_runs_single_and_parallel_on_shared_runtime() {
         let runtime = Arc::new(StorageRuntime::new(2).unwrap());
         let mut catalog = MemoryCatalog::new();
         catalog.register(
@@ -154,16 +161,22 @@ mod tests {
         );
         let catalog = Arc::new(catalog);
 
-        let engine = Engine::new(runtime.clone(), catalog.clone()).with_threads(2);
-        assert!(!engine.executor.has_pool());
-        engine.explain("SELECT id FROM people").unwrap();
-        assert!(!engine.executor.has_pool());
-
         let single = Engine::new(runtime.clone(), catalog.clone()).with_threads(1);
-        single.sql("SELECT id FROM people").unwrap();
-        assert!(!single.executor.has_pool());
+        assert!(
+            single
+                .sql("SELECT id FROM people")
+                .unwrap()
+                .batches
+                .is_empty()
+        );
 
-        engine.sql("SELECT id FROM people").unwrap();
-        assert!(engine.executor.has_pool());
+        let parallel = Engine::new(runtime, catalog).with_threads(2);
+        assert!(
+            parallel
+                .sql("SELECT id FROM people")
+                .unwrap()
+                .batches
+                .is_empty()
+        );
     }
 }

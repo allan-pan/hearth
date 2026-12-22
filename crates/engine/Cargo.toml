@@ -9,6 +9,8 @@ sqlparser = "0.64"
 arrow = "59"
 chrono = "0.4"
 rapidhash = "4.5.1"
+tokio = { version = "1.54.1", features = ["rt"] }
 
 [dev-dependencies]
 tempfile = "3.27"
+tokio = { version = "1.54.1", features = ["sync"] }

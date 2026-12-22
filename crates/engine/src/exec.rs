@@ -1,10 +1,13 @@
 //! Vectorized push-based pipeline driver, operators, and expression evaluation.
 
+use std::any::Any;
 use std::fmt;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
 
 use arrow::record_batch::RecordBatch;
+use storage::runtime::StorageRuntime;
+use tokio::task::JoinSet;
 
 use crate::QueryResult;
 use crate::error::{EngineError, EngineResult};
@@ -12,11 +15,12 @@ use crate::physical::PhysicalPlan;
 
 mod aggregate;
 mod asof;
+#[cfg(test)]
+mod driver_tests;
 mod eval;
 mod filter;
 mod hash_table;
 mod limit;
-mod pool;
 mod project;
 mod result;
 mod scan;
@@ -33,8 +37,6 @@ pub use project::ProjectOp;
 pub use result::CollectSink;
 pub use scan::ScanSource;
 pub use sort::{SortSink, TopNSink};
-
-use pool::WorkerPool;
 
 const DEFAULT_BATCH_SIZE: usize = 8_192;
 
@@ -119,7 +121,11 @@ impl Source for SlotSource {
     type Global = SlotSourceGlobal;
     type Local = ();
 
-    fn init_global(&self, slots: &[SlotValue]) -> EngineResult<Self::Global> {
+    fn init_global(
+        &self,
+        slots: &[SlotValue],
+        _target_workers: usize,
+    ) -> EngineResult<Self::Global> {
         let batches = self.slot.get(slots)?.as_batches()?;
         let mut slices = Vec::new();
         for batch in batches {
@@ -138,7 +144,7 @@ impl Source for SlotSource {
 
     fn init_local(&self, _global: &Self::Global) -> Self::Local {}
 
-    fn next(
+    async fn next(
         &self,
         global: &Self::Global,
         _local: &mut Self::Local,
@@ -216,23 +222,24 @@ pub enum SinkResult {
     Finished,
 }
 
-pub trait Source: Sync {
-    type Global: Sync;
-    type Local;
+pub trait Source: Send + Sync + 'static {
+    type Global: Send + Sync + 'static;
+    type Local: Send + 'static;
 
-    fn init_global(&self, slots: &[SlotValue]) -> EngineResult<Self::Global>;
+    fn init_global(&self, slots: &[SlotValue], target_workers: usize)
+    -> EngineResult<Self::Global>;
     fn init_local(&self, global: &Self::Global) -> Self::Local;
     fn next(
         &self,
         global: &Self::Global,
         local: &mut Self::Local,
-    ) -> EngineResult<Option<RecordBatch>>;
+    ) -> impl Future<Output = EngineResult<Option<RecordBatch>>> + Send;
     fn cancel(&self, _global: &Self::Global) {}
 }
 
-pub trait Operator: Sync {
-    type Global: Sync;
-    type Local;
+pub trait Operator: Send + Sync + 'static {
+    type Global: Send + Sync + 'static;
+    type Local: Send + 'static;
 
     fn init_global(&self, slots: &[SlotValue]) -> EngineResult<Self::Global>;
     fn init_local(&self, global: &Self::Global) -> Self::Local;
@@ -244,10 +251,10 @@ pub trait Operator: Sync {
     ) -> EngineResult<OperatorResult>;
 }
 
-pub trait Sink: Sync {
-    type Global: Sync;
-    type Local: Send;
-    type Output;
+pub trait Sink: Send + Sync + 'static {
+    type Global: Send + Sync + 'static;
+    type Local: Send + 'static;
+    type Output: Send + 'static;
 
     fn init_global(&self) -> Self::Global;
     fn init_local(&self, global: &Self::Global) -> Self::Local;
@@ -267,13 +274,17 @@ impl Source for EmptySource {
     type Global = ();
     type Local = ();
 
-    fn init_global(&self, _slots: &[SlotValue]) -> EngineResult<Self::Global> {
+    fn init_global(
+        &self,
+        _slots: &[SlotValue],
+        _target_workers: usize,
+    ) -> EngineResult<Self::Global> {
         Ok(())
     }
 
     fn init_local(&self, _global: &Self::Global) -> Self::Local {}
 
-    fn next(
+    async fn next(
         &self,
         _global: &Self::Global,
         _local: &mut Self::Local,
@@ -410,206 +421,326 @@ impl fmt::Display for Pipeline {
     }
 }
 
-pub struct Executor {
+pub async fn execute_async(
+    plan: PhysicalPlan,
+    runtime: &StorageRuntime,
     threads: usize,
-    pool: OnceLock<WorkerPool>,
-}
-
-impl Executor {
-    pub fn new(threads: usize) -> Self {
-        assert!(threads > 0, "number of threads must be greater than zero");
-        Self {
-            threads,
-            pool: OnceLock::new(),
-        }
+) -> EngineResult<QueryResult> {
+    assert!(threads > 0, "number of threads must be greater than zero");
+    let Some(last) = plan.pipelines.last() else {
+        return Err(EngineError::Execution(
+            "physical plan has no pipelines".to_string(),
+        ));
+    };
+    if !matches!(last.sink, PhysicalSink::Collect(_)) {
+        return Err(EngineError::Execution(
+            "final pipeline must end in CollectSink".to_string(),
+        ));
     }
 
-    #[cfg(test)]
-    pub fn has_pool(&self) -> bool {
-        self.pool.get().is_some()
-    }
-
-    pub fn execute(&self, plan: PhysicalPlan) -> EngineResult<QueryResult> {
-        let Some((last, rest)) = plan.pipelines.split_last() else {
-            return Err(EngineError::Execution(
-                "physical plan has no pipelines".to_string(),
-            ));
-        };
-        if !matches!(last.sink, PhysicalSink::Collect(_)) {
-            return Err(EngineError::Execution(
-                "final pipeline must end in CollectSink".to_string(),
-            ));
-        }
-        for (idx, pipeline) in plan.pipelines.iter().enumerate() {
-            for slot in pipeline.read_slots() {
-                if slot.0 >= idx {
-                    return Err(EngineError::Execution(format!(
-                        "pipeline {} reads slot {slot} before it has been produced",
-                        SlotId(idx),
-                    )));
-                }
+    let mut worker_counts = Vec::with_capacity(plan.pipelines.len());
+    for (idx, pipeline) in plan.pipelines.iter().enumerate() {
+        for slot in pipeline.read_slots() {
+            if slot.0 >= idx {
+                return Err(EngineError::Execution(format!(
+                    "pipeline {} reads slot {slot} before it has been produced",
+                    SlotId(idx),
+                )));
             }
         }
-        let mut completed = Vec::with_capacity(rest.len());
-        for (i, pipeline) in rest.iter().enumerate() {
-            let pool = self.pool_for(pipeline, &plan.pipelines[..i]);
-            completed.push(run(pipeline, &completed, pool)?);
-        }
-        let last_pool = self.pool_for(last, rest);
-        let batches = run(last, &completed, last_pool)?.into_batches()?;
-        Ok(QueryResult {
-            schema: plan.schema,
-            batches,
-        })
+        let workers = if pipeline.is_parallelizable(&plan.pipelines[..idx]) {
+            threads
+        } else {
+            1
+        };
+        worker_counts.push(workers);
     }
 
-    fn pool_for(&self, pipeline: &Pipeline, upstream: &[Pipeline]) -> Option<&WorkerPool> {
-        (self.threads > 1 && pipeline.is_parallelizable(upstream))
-            .then(|| self.pool.get_or_init(|| WorkerPool::new(self.threads)))
+    let mut completed = Vec::with_capacity(plan.pipelines.len() - 1);
+    let mut iter = plan.pipelines.into_iter().zip(worker_counts);
+    let (last_pipeline, last_workers) = iter.next_back().expect("validated non-empty above");
+    for (pipeline, worker_count) in iter {
+        completed.push(run_async(pipeline, &completed, runtime, worker_count).await?);
     }
+    let batches = run_async(last_pipeline, &completed, runtime, last_workers)
+        .await?
+        .into_batches()?;
+    Ok(QueryResult {
+        schema: plan.schema,
+        batches,
+    })
 }
 
-fn run(
-    pipeline: &Pipeline,
+async fn run_async(
+    pipeline: Pipeline,
     slots: &[SlotValue],
-    pool: Option<&WorkerPool>,
+    runtime: &StorageRuntime,
+    worker_count: usize,
 ) -> EngineResult<SlotValue> {
-    match &pipeline.source {
-        PhysicalSource::Scan(source) => run_sink(source, pipeline, slots, pool),
-        PhysicalSource::Empty => run_sink(&EmptySource, pipeline, slots, pool),
-        PhysicalSource::Slot(source) => run_sink(source, pipeline, slots, pool),
+    let ops = pipeline.operators;
+    match pipeline.source {
+        PhysicalSource::Scan(source) => {
+            run_sink_async(source, ops, pipeline.sink, slots, runtime, worker_count).await
+        }
+        PhysicalSource::Empty => {
+            run_sink_async(
+                EmptySource,
+                ops,
+                pipeline.sink,
+                slots,
+                runtime,
+                worker_count,
+            )
+            .await
+        }
+        PhysicalSource::Slot(source) => {
+            run_sink_async(source, ops, pipeline.sink, slots, runtime, worker_count).await
+        }
     }
 }
 
-fn run_sink<S: Source>(
-    source: &S,
-    pipeline: &Pipeline,
+async fn run_sink_async<S: Source>(
+    source: S,
+    ops: Vec<PhysicalOperator>,
+    sink: PhysicalSink,
     slots: &[SlotValue],
-    pool: Option<&WorkerPool>,
+    runtime: &StorageRuntime,
+    worker_count: usize,
 ) -> EngineResult<SlotValue> {
-    let ops = &pipeline.operators;
-    match &pipeline.sink {
-        PhysicalSink::Collect(sink) => {
-            Ok(SlotValue::Batches(drive(source, ops, sink, slots, pool)?))
-        }
-        PhysicalSink::Aggregate(sink) => {
-            Ok(SlotValue::Batches(drive(source, ops, sink, slots, pool)?))
-        }
-        PhysicalSink::Sort(sink) => Ok(SlotValue::Batches(drive(source, ops, sink, slots, pool)?)),
-        PhysicalSink::TopN(sink) => Ok(SlotValue::Batches(drive(source, ops, sink, slots, pool)?)),
-        PhysicalSink::AsofBuild(sink) => {
-            Ok(SlotValue::AsofIndex(drive(source, ops, sink, slots, pool)?))
+    match sink {
+        PhysicalSink::Collect(sink) => Ok(SlotValue::Batches(
+            drive_async(source, ops, sink, slots, runtime, worker_count).await?,
+        )),
+        PhysicalSink::Aggregate(sink) => Ok(SlotValue::Batches(
+            drive_async(source, ops, sink, slots, runtime, worker_count).await?,
+        )),
+        PhysicalSink::Sort(sink) => Ok(SlotValue::Batches(
+            drive_async(source, ops, sink, slots, runtime, worker_count).await?,
+        )),
+        PhysicalSink::TopN(sink) => Ok(SlotValue::Batches(
+            drive_async(source, ops, sink, slots, runtime, worker_count).await?,
+        )),
+        PhysicalSink::AsofBuild(sink) => Ok(SlotValue::AsofIndex(
+            drive_async(source, ops, sink, slots, runtime, worker_count).await?,
+        )),
+    }
+}
+
+struct SharedPipeline<S: Source, O: Operator, K: Sink> {
+    source: S,
+    source_global: S::Global,
+    operators: Vec<O>,
+    op_globals: Vec<O::Global>,
+    sink: K,
+    sink_global: K::Global,
+    stopped: AtomicBool,
+}
+
+impl<S: Source, O: Operator, K: Sink> SharedPipeline<S, O, K> {
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        self.source.cancel(&self.source_global);
+    }
+}
+
+struct WorkerGroup<'a, S: Source, O: Operator, K: Sink> {
+    shared: &'a SharedPipeline<S, O, K>,
+    join_set: JoinSet<EngineResult<K::Local>>,
+}
+
+impl<S: Source, O: Operator, K: Sink> WorkerGroup<'_, S, O, K> {
+    fn abort(&mut self) {
+        self.shared.stop();
+        self.join_set.abort_all();
+    }
+}
+
+impl<S: Source, O: Operator, K: Sink> Drop for WorkerGroup<'_, S, O, K> {
+    fn drop(&mut self) {
+        if !self.join_set.is_empty() {
+            self.abort();
         }
     }
 }
 
-pub fn drive<S: Source, O: Operator, K: Sink>(
-    source: &S,
-    operators: &[O],
-    sink: &K,
+enum WorkerOutcome<L> {
+    Ok(Vec<L>),
+    Err(EngineError),
+    Panic(Box<dyn Any + Send>),
+}
+
+pub async fn drive_async<S: Source, O: Operator, K: Sink>(
+    source: S,
+    operators: Vec<O>,
+    sink: K,
     slots: &[SlotValue],
-    pool: Option<&WorkerPool>,
+    runtime: &StorageRuntime,
+    worker_count: usize,
 ) -> EngineResult<K::Output> {
+    assert!(worker_count > 0, "worker_count must be greater than zero");
     let op_globals: Vec<O::Global> = operators
         .iter()
         .map(|op| op.init_global(slots))
         .collect::<EngineResult<_>>()?;
-    let source_global = source.init_global(slots)?;
-    let mut sink_global = sink.init_global();
-    let stopped = AtomicBool::new(false);
+    let source_global = source.init_global(slots, worker_count)?;
+    let sink_global = sink.init_global();
+    let shared = Arc::new(SharedPipeline {
+        source,
+        source_global,
+        operators,
+        op_globals,
+        sink,
+        sink_global,
+        stopped: AtomicBool::new(false),
+    });
 
-    let run_one = || {
-        PipelineWorker {
-            source,
-            source_global: &source_global,
-            source_local: source.init_local(&source_global),
-            operators,
-            op_globals: &op_globals,
-            op_locals: operators
-                .iter()
-                .zip(&op_globals)
-                .map(|(op, g)| op.init_local(g))
-                .collect(),
-            sink,
-            sink_global: &sink_global,
-            sink_local: sink.init_local(&sink_global),
-            stopped: &stopped,
+    let outcome = {
+        let mut group = WorkerGroup {
+            shared: &shared,
+            join_set: JoinSet::new(),
+        };
+        for _ in 0..worker_count {
+            let shared = shared.clone();
+            group.join_set.spawn_on(
+                async move { PipelineWorker::new(&shared).run().await },
+                runtime.handle(),
+            );
         }
-        .run()
+
+        let mut outcome = WorkerOutcome::Ok(Vec::with_capacity(worker_count));
+        while let Some(joined) = group.join_set.join_next().await {
+            match joined {
+                Ok(Ok(local)) => {
+                    if let WorkerOutcome::Ok(locals) = &mut outcome {
+                        locals.push(local);
+                    }
+                }
+                Ok(Err(err)) => {
+                    group.abort();
+                    if matches!(outcome, WorkerOutcome::Ok(_)) {
+                        outcome = WorkerOutcome::Err(err);
+                    }
+                }
+                Err(join_err) => {
+                    group.abort();
+                    if join_err.is_panic() {
+                        if !matches!(outcome, WorkerOutcome::Panic(_)) {
+                            outcome = WorkerOutcome::Panic(join_err.into_panic());
+                        }
+                    } else if matches!(outcome, WorkerOutcome::Ok(_)) {
+                        outcome = WorkerOutcome::Err(EngineError::Execution(format!(
+                            "worker task failed: {join_err}"
+                        )));
+                    }
+                }
+            }
+        }
+        outcome
     };
 
-    let outcomes = match pool {
-        Some(pool) => {
-            let results = Mutex::new(Vec::new());
-            pool.run(|_| results.lock().unwrap().push(run_one()));
-            results.into_inner().unwrap()
-        }
-        None => vec![run_one()],
+    let locals = match outcome {
+        WorkerOutcome::Ok(locals) => locals,
+        WorkerOutcome::Err(err) => return Err(err),
+        WorkerOutcome::Panic(panic) => std::panic::resume_unwind(panic),
     };
-    drop(source_global);
 
-    let locals: Vec<K::Local> = outcomes.into_iter().collect::<EngineResult<_>>()?;
-    for local in locals {
-        sink.combine(&mut sink_global, local)?;
+    let SharedPipeline {
+        sink,
+        mut sink_global,
+        ..
+    } = Arc::into_inner(shared).expect("all worker tasks finished");
+
+    let mut finalize = JoinSet::new();
+    finalize.spawn_on(
+        async move {
+            for local in locals {
+                sink.combine(&mut sink_global, local)?;
+            }
+            sink.finalize(sink_global)
+        },
+        runtime.handle(),
+    );
+    match finalize
+        .join_next()
+        .await
+        .expect("finalize task was spawned")
+    {
+        Ok(result) => result,
+        Err(join_err) if join_err.is_panic() => std::panic::resume_unwind(join_err.into_panic()),
+        Err(join_err) => Err(EngineError::Execution(format!(
+            "finalize task failed: {join_err}"
+        ))),
     }
-    sink.finalize(sink_global)
 }
 
 struct PipelineWorker<'a, S: Source, O: Operator, K: Sink> {
-    source: &'a S,
-    source_global: &'a S::Global,
+    shared: &'a SharedPipeline<S, O, K>,
     source_local: S::Local,
-    operators: &'a [O],
-    op_globals: &'a [O::Global],
     op_locals: Vec<O::Local>,
-    sink: &'a K,
-    sink_global: &'a K::Global,
     sink_local: K::Local,
-    stopped: &'a AtomicBool,
 }
 
-impl<S: Source, O: Operator, K: Sink> PipelineWorker<'_, S, O, K> {
-    fn run(mut self) -> EngineResult<K::Local> {
-        let outcome = self.drain();
+impl<'a, S: Source, O: Operator, K: Sink> PipelineWorker<'a, S, O, K> {
+    fn new(shared: &'a SharedPipeline<S, O, K>) -> Self {
+        let source_local = shared.source.init_local(&shared.source_global);
+        let op_locals = shared
+            .operators
+            .iter()
+            .zip(&shared.op_globals)
+            .map(|(op, g)| op.init_local(g))
+            .collect();
+        let sink_local = shared.sink.init_local(&shared.sink_global);
+        Self {
+            shared,
+            source_local,
+            op_locals,
+            sink_local,
+        }
+    }
+
+    async fn run(mut self) -> EngineResult<K::Local> {
+        let outcome = self.drain().await;
         if outcome.is_err() {
-            self.stop();
+            self.shared.stop();
         }
         outcome.map(|()| self.sink_local)
     }
 
-    fn drain(&mut self) -> EngineResult<()> {
-        while !self.stopped.load(Ordering::Acquire) {
+    async fn drain(&mut self) -> EngineResult<()> {
+        while !self.shared.stopped.load(Ordering::Acquire) {
             let Some(batch) = self
+                .shared
                 .source
-                .next(self.source_global, &mut self.source_local)?
+                .next(&self.shared.source_global, &mut self.source_local)
+                .await?
             else {
                 break;
             };
-            if self.push_from(0, batch)? {
-                self.stop();
+            if self.shared.stopped.load(Ordering::Acquire) {
                 break;
             }
+            if self.push_from(0, batch)? {
+                self.shared.stop();
+                break;
+            }
+            tokio::task::consume_budget().await;
         }
         Ok(())
     }
 
-    fn stop(&self) {
-        self.stopped.store(true, Ordering::Release);
-        self.source.cancel(self.source_global);
-    }
-
     fn push_from(&mut self, op_idx: usize, batch: RecordBatch) -> EngineResult<bool> {
-        if op_idx == self.operators.len() {
+        if op_idx == self.shared.operators.len() {
             return Ok(matches!(
-                self.sink
-                    .sink(self.sink_global, &mut self.sink_local, batch)?,
+                self.shared
+                    .sink
+                    .sink(&self.shared.sink_global, &mut self.sink_local, batch)?,
                 SinkResult::Finished
             ));
         }
 
         loop {
-            match self.operators[op_idx].execute(
-                &self.op_globals[op_idx],
+            match self.shared.operators[op_idx].execute(
+                &self.shared.op_globals[op_idx],
                 &mut self.op_locals[op_idx],
                 &batch,
             )? {

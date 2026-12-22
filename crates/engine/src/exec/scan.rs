@@ -4,7 +4,7 @@ use std::sync::Arc;
 use arrow::record_batch::RecordBatch;
 use storage::runtime::StorageRuntime;
 use storage::scan::{Predicate, Projection};
-use storage::stream::{self, BatchStream};
+use storage::stream::{self, ScanHandle, ScanWorker};
 use storage::table::Snapshot;
 
 use crate::error::EngineResult;
@@ -48,27 +48,34 @@ impl ScanSource {
 }
 
 impl Source for ScanSource {
-    type Global = BatchStream;
-    type Local = ();
+    type Global = ScanHandle;
+    type Local = ScanWorker;
 
-    fn init_global(&self, _slots: &[SlotValue]) -> EngineResult<Self::Global> {
-        Ok(stream::scan(
+    fn init_global(
+        &self,
+        _slots: &[SlotValue],
+        target_workers: usize,
+    ) -> EngineResult<Self::Global> {
+        Ok(stream::scan_parallel(
             &self.runtime,
             &self.snapshot,
             &self.projection,
             &self.predicate,
             self.limit,
+            target_workers,
         )?)
     }
 
-    fn init_local(&self, _global: &Self::Global) -> Self::Local {}
+    fn init_local(&self, global: &Self::Global) -> Self::Local {
+        global.worker()
+    }
 
-    fn next(
+    async fn next(
         &self,
-        global: &Self::Global,
-        _local: &mut Self::Local,
+        _global: &Self::Global,
+        local: &mut Self::Local,
     ) -> EngineResult<Option<RecordBatch>> {
-        Ok(global.next_batch().transpose()?)
+        Ok(local.next_batch().await.transpose()?)
     }
 
     fn cancel(&self, global: &Self::Global) {
@@ -94,8 +101,6 @@ impl fmt::Display for ScanSource {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
     use arrow::array::{ArrayRef, Int64Array, StringViewArray};
     use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
     use storage::write::write_tablefile;
@@ -138,23 +143,27 @@ mod tests {
             ],
         );
 
-        let source = ScanSource::all_columns("people", runtime, snapshot);
-        let global = source.init_global(&[]).unwrap();
+        let source = ScanSource::all_columns("people", runtime.clone(), snapshot);
+        let global = source.init_global(&[], 1).unwrap();
+        let mut local = source.init_local(&global);
 
-        let mut ids = Vec::new();
-        while let Some(batch) = source.next(&global, &mut ()).unwrap() {
-            assert_eq!(batch.schema(), schema);
-            ids.extend(
-                batch
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .unwrap()
-                    .values()
-                    .iter()
-                    .copied(),
-            );
-        }
+        let mut ids = runtime.handle().block_on(async {
+            let mut ids = Vec::new();
+            while let Some(batch) = source.next(&global, &mut local).await.unwrap() {
+                assert_eq!(batch.schema(), schema);
+                ids.extend(
+                    batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap()
+                        .values()
+                        .iter()
+                        .copied(),
+                );
+            }
+            ids
+        });
         ids.sort();
         assert_eq!(ids, vec![1, 2, 3]);
     }
@@ -177,14 +186,19 @@ mod tests {
 
         let source = ScanSource {
             table: "people".into(),
-            runtime,
+            runtime: runtime.clone(),
             snapshot,
             projection: Projection::new(["name"]),
             predicate: Predicate::True,
             limit: None,
         };
-        let global = source.init_global(&[]).unwrap();
-        let batch = source.next(&global, &mut ()).unwrap().unwrap();
+        let global = source.init_global(&[], 1).unwrap();
+        let mut local = source.init_local(&global);
+        let batch = runtime
+            .handle()
+            .block_on(source.next(&global, &mut local))
+            .unwrap()
+            .unwrap();
         assert_eq!(
             batch.schema(),
             Arc::new(Schema::new(vec![Field::new(
@@ -216,16 +230,17 @@ mod tests {
         file.path = file.path.with_file_name("missing.vortex");
         snapshot.files = Arc::from([file]);
 
-        let source = ScanSource::all_columns("people", runtime, snapshot);
-        let global = source.init_global(&[]).unwrap();
+        let source = ScanSource::all_columns("people", runtime.clone(), snapshot);
+        let global = source.init_global(&[], 1).unwrap();
+        let mut local = source.init_local(&global);
         assert!(matches!(
-            source.next(&global, &mut ()),
+            runtime.handle().block_on(source.next(&global, &mut local)),
             Err(EngineError::Storage(_))
         ));
     }
 
     #[test]
-    fn multiple_threads_pull_disjoint_batches_from_shared_scan() {
+    fn multiple_workers_pull_disjoint_batches_from_shared_scan() {
         let runtime = Arc::new(StorageRuntime::new(2).unwrap());
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
         let (snapshot, _dir) = write_test_snapshot(
@@ -239,27 +254,36 @@ mod tests {
             ],
         );
 
-        let source = ScanSource::all_columns("people", runtime, snapshot);
-        let global = source.init_global(&[]).unwrap();
-        let collected = Mutex::new(Vec::new());
+        let source = Arc::new(ScanSource::all_columns("people", runtime.clone(), snapshot));
+        let global = Arc::new(source.init_global(&[], 4).unwrap());
 
-        std::thread::scope(|s| {
+        let mut ids = runtime.handle().block_on(async {
+            let mut join_set = tokio::task::JoinSet::new();
             for _ in 0..4 {
-                s.spawn(|| {
-                    while let Some(batch) = source.next(&global, &mut ()).unwrap() {
+                let source = source.clone();
+                let global = global.clone();
+                let mut local = source.init_local(&global);
+                join_set.spawn(async move {
+                    let mut out = Vec::new();
+                    while let Some(batch) = source.next(&global, &mut local).await.unwrap() {
                         let ids = batch
                             .column(0)
                             .as_any()
                             .downcast_ref::<Int64Array>()
                             .unwrap()
                             .values();
-                        collected.lock().unwrap().extend_from_slice(ids);
+                        out.extend_from_slice(ids);
                     }
+                    out
                 });
             }
+            let mut collected = Vec::new();
+            while let Some(res) = join_set.join_next().await {
+                collected.extend(res.unwrap());
+            }
+            collected
         });
 
-        let mut ids = collected.into_inner().unwrap();
         ids.sort();
         assert_eq!(ids, vec![1, 2, 3, 4, 5, 6, 7, 8]);
     }
@@ -277,11 +301,14 @@ mod tests {
             ],
         );
 
-        let source = ScanSource::all_columns("people", runtime, snapshot);
-        let global = source.init_global(&[]).unwrap();
+        let source = ScanSource::all_columns("people", runtime.clone(), snapshot);
+        let global = source.init_global(&[], 1).unwrap();
+        let mut local = source.init_local(&global);
 
-        assert!(source.next(&global, &mut ()).unwrap().is_some());
-        source.cancel(&global);
-        assert!(source.next(&global, &mut ()).unwrap().is_none());
+        runtime.handle().block_on(async {
+            assert!(source.next(&global, &mut local).await.unwrap().is_some());
+            source.cancel(&global);
+            assert!(source.next(&global, &mut local).await.unwrap().is_none());
+        });
     }
 }

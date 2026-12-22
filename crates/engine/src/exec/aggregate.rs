@@ -274,8 +274,8 @@ mod tests {
 
     use super::*;
     use crate::exec::{
-        CollectSink, Executor, PhysicalSink, PhysicalSource, Pipeline, SlotId, SlotSource,
-        SlotValue, Source,
+        CollectSink, PhysicalSink, PhysicalSource, Pipeline, SlotId, SlotSource, SlotValue, Source,
+        execute_async,
     };
     use crate::expr::AggFunc;
     use crate::physical::PhysicalPlan;
@@ -341,7 +341,8 @@ mod tests {
             ],
         };
 
-        let result = Executor::new(1).execute(plan).unwrap();
+        let rt = storage::runtime::StorageRuntime::new(1).unwrap();
+        let result = rt.handle().block_on(execute_async(plan, &rt, 1)).unwrap();
         assert_eq!(result.batches.len(), 1);
         let batch = &result.batches[0];
         assert_eq!(batch.num_rows(), 1);
@@ -423,7 +424,8 @@ mod tests {
             ],
         };
 
-        let result = Executor::new(1).execute(plan).unwrap();
+        let rt = storage::runtime::StorageRuntime::new(1).unwrap();
+        let result = rt.handle().block_on(execute_async(plan, &rt, 1)).unwrap();
         assert!(result.batches.is_empty());
     }
 
@@ -508,14 +510,18 @@ mod tests {
 
         let slots = vec![SlotValue::Batches(output)];
         let source = SlotSource::new(SlotId(0)).with_batch_size(3);
-        let source_global = source.init_global(&slots).unwrap();
+        let source_global = source.init_global(&slots, 1).unwrap();
 
-        let mut chunk_sizes = Vec::new();
-        let mut collected = Vec::new();
-        while let Some(chunk) = source.next(&source_global, &mut ()).unwrap() {
-            chunk_sizes.push(chunk.num_rows());
-            collected.extend_from_slice(chunk.column(0).as_primitive::<Int64Type>().values());
-        }
+        let rt = storage::runtime::StorageRuntime::new(1).unwrap();
+        let (chunk_sizes, collected) = rt.handle().block_on(async {
+            let mut chunk_sizes = Vec::new();
+            let mut collected = Vec::new();
+            while let Some(chunk) = source.next(&source_global, &mut ()).await.unwrap() {
+                chunk_sizes.push(chunk.num_rows());
+                collected.extend_from_slice(chunk.column(0).as_primitive::<Int64Type>().values());
+            }
+            (chunk_sizes, collected)
+        });
 
         assert_eq!(chunk_sizes, vec![3, 3, 3, 1]);
         assert_eq!(collected, (0..10_i64).collect::<Vec<_>>());
