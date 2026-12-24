@@ -9,6 +9,7 @@
 pub mod block_index;
 pub mod error;
 pub mod ingest;
+pub mod ordered;
 pub mod plan;
 pub mod runtime;
 pub mod scan;
