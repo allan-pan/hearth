@@ -37,6 +37,13 @@ impl Datum for ColumnarValue {
 }
 
 impl ColumnarValue {
+    pub fn slice(&self, offset: usize, len: usize) -> Self {
+        match self {
+            Self::Array(a) => Self::Array(a.slice(offset, len)),
+            Self::Scalar(a) => Self::Scalar(a.clone()),
+        }
+    }
+
     pub fn from_scalar(value: &ScalarValue) -> EngineResult<Self> {
         let array: ArrayRef = match value {
             ScalarValue::Boolean(v) => Arc::new(BooleanArray::from(vec![*v])),
@@ -864,5 +871,21 @@ mod tests {
             evaluate(&plus_one_sec, &overflow_batch),
             Err(EngineError::Execution(_))
         ));
+    }
+
+    #[test]
+    fn columnar_value_slice_handles_arrays_and_scalars() {
+        let arr = ColumnarValue::Array(Arc::new(Int64Array::from(vec![10, 20, 30, 40])));
+        let sliced = arr.slice(1, 2);
+        let (a, is_scalar) = sliced.get();
+        assert!(!is_scalar);
+        assert_eq!(a.as_primitive::<Int64Type>().values(), &[20, 30]);
+
+        let scalar = ColumnarValue::from_scalar(&ScalarValue::Int64(99)).unwrap();
+        let sliced_scalar = scalar.slice(2, 5);
+        let (s, is_scalar) = sliced_scalar.get();
+        assert!(is_scalar);
+        assert_eq!(s.len(), 1);
+        assert_eq!(s.as_primitive::<Int64Type>().value(0), 99);
     }
 }

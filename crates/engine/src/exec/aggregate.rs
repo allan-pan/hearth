@@ -250,7 +250,7 @@ impl fmt::Display for AggregateSink {
     }
 }
 
-fn fmt_list<T: fmt::Display>(f: &mut fmt::Formatter<'_>, items: &[T]) -> fmt::Result {
+pub(crate) fn fmt_list<T: fmt::Display>(f: &mut fmt::Formatter<'_>, items: &[T]) -> fmt::Result {
     for (index, item) in items.iter().enumerate() {
         if index > 0 {
             write!(f, ", ")?;
@@ -260,7 +260,10 @@ fn fmt_list<T: fmt::Display>(f: &mut fmt::Formatter<'_>, items: &[T]) -> fmt::Re
     Ok(())
 }
 
-fn eval_agg_arg(agg: &AggExpr, batch: &RecordBatch) -> EngineResult<Option<ColumnarValue>> {
+pub(crate) fn eval_agg_arg(
+    agg: &AggExpr,
+    batch: &RecordBatch,
+) -> EngineResult<Option<ColumnarValue>> {
     match agg {
         AggExpr::CountAll => Ok(None),
         AggExpr::Call { expr, .. } => Ok(Some(eval::evaluate(expr, batch)?)),

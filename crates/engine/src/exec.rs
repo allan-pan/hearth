@@ -25,6 +25,7 @@ mod project;
 mod result;
 mod scan;
 mod sort;
+mod streaming_agg;
 #[cfg(test)]
 mod tests;
 
@@ -35,8 +36,14 @@ pub use filter::FilterOp;
 pub use limit::LimitOp;
 pub use project::ProjectOp;
 pub use result::CollectSink;
-pub use scan::ScanSource;
+pub use scan::{OrderedScanSource, ScanSource};
 pub use sort::{SortSink, TopNSink};
+#[cfg_attr(
+    not(test),
+    expect(unused_imports, reason = "wired by physical planner")
+)]
+pub use streaming_agg::StreamingAggMode;
+pub use streaming_agg::StreamingAggregateSink;
 
 const DEFAULT_BATCH_SIZE: usize = 8_192;
 
@@ -304,6 +311,8 @@ impl Source for EmptySource {
 
 pub enum PhysicalSource {
     Scan(ScanSource),
+    #[cfg_attr(not(test), expect(dead_code, reason = "wired by physical planner"))]
+    OrderedScan(OrderedScanSource),
     Empty,
     Slot(SlotSource),
 }
@@ -311,6 +320,8 @@ pub enum PhysicalSource {
 pub enum PhysicalSink {
     Collect(CollectSink),
     Aggregate(AggregateSink),
+    #[cfg_attr(not(test), expect(dead_code, reason = "wired by physical planner"))]
+    StreamingAggregate(StreamingAggregateSink),
     Sort(SortSink),
     TopN(TopNSink),
     AsofBuild(AsofBuildSink),
@@ -326,7 +337,7 @@ impl PhysicalSource {
     fn read_slot(&self) -> Option<SlotId> {
         match self {
             Self::Slot(source) => Some(source.slot),
-            Self::Scan(_) | Self::Empty => None,
+            Self::Scan(_) | Self::OrderedScan(_) | Self::Empty => None,
         }
     }
 }
@@ -340,15 +351,6 @@ impl PhysicalOperator {
     }
 }
 
-impl PhysicalSink {
-    pub fn produces_ordered(&self) -> bool {
-        match self {
-            Self::Sort(_) | Self::TopN(_) => true,
-            Self::Collect(_) | Self::Aggregate(_) | Self::AsofBuild(_) => false,
-        }
-    }
-}
-
 impl Pipeline {
     fn read_slots(&self) -> impl Iterator<Item = SlotId> + '_ {
         self.source.read_slot().into_iter().chain(
@@ -358,11 +360,46 @@ impl Pipeline {
         )
     }
 
+    fn has_limit(&self) -> bool {
+        self.operators
+            .iter()
+            .any(|op| matches!(op, PhysicalOperator::Limit(_)))
+    }
+
+    fn requires_ordered_input(&self) -> bool {
+        matches!(
+            self.sink,
+            PhysicalSink::Collect(_) | PhysicalSink::StreamingAggregate(_)
+        ) || self.has_limit()
+    }
+
+    pub fn produces_ordered(&self, upstream: &[Pipeline]) -> bool {
+        match &self.sink {
+            PhysicalSink::Sort(_) | PhysicalSink::TopN(_) | PhysicalSink::StreamingAggregate(_) => {
+                true
+            }
+            PhysicalSink::Collect(_) => match &self.source {
+                PhysicalSource::OrderedScan(_) => true,
+                PhysicalSource::Slot(slot) => {
+                    upstream[slot.slot.0].produces_ordered(&upstream[..slot.slot.0])
+                }
+                PhysicalSource::Scan(_) | PhysicalSource::Empty => false,
+            },
+            PhysicalSink::Aggregate(_) | PhysicalSink::AsofBuild(_) => false,
+        }
+    }
+
     pub fn is_parallelizable(&self, upstream: &[Pipeline]) -> bool {
         match &self.source {
             PhysicalSource::Scan(_) => true,
+            // LimitOp shares a single global counter across workers, so an ordered pipeline with
+            // Limit must stay single-worker to preserve global prefix semantics.
+            PhysicalSource::OrderedScan(_) => !self.has_limit(),
             PhysicalSource::Empty => false,
-            PhysicalSource::Slot(slot) => !upstream[slot.slot.0].sink.produces_ordered(),
+            PhysicalSource::Slot(slot) => {
+                !(upstream[slot.slot.0].produces_ordered(&upstream[..slot.slot.0])
+                    && self.requires_ordered_input())
+            }
         }
     }
 }
@@ -371,6 +408,7 @@ impl fmt::Display for PhysicalSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Scan(scan) => write!(f, "{scan}"),
+            Self::OrderedScan(scan) => write!(f, "{scan}"),
             Self::Empty => write!(f, "Empty"),
             Self::Slot(source) => write!(f, "SlotSource({})", source.slot),
         }
@@ -413,6 +451,7 @@ impl fmt::Display for PhysicalSink {
         match self {
             Self::Collect(_) => write!(f, "CollectSink"),
             Self::Aggregate(sink) => write!(f, "{sink}"),
+            Self::StreamingAggregate(sink) => write!(f, "{sink}"),
             Self::Sort(sink) => write!(f, "{sink}"),
             Self::TopN(sink) => write!(f, "{sink}"),
             Self::AsofBuild(sink) => write!(f, "{sink}"),
@@ -491,6 +530,9 @@ async fn run_async(
         PhysicalSource::Scan(source) => {
             run_sink_async(source, ops, pipeline.sink, slots, runtime, worker_count).await
         }
+        PhysicalSource::OrderedScan(source) => {
+            run_sink_async(source, ops, pipeline.sink, slots, runtime, worker_count).await
+        }
         PhysicalSource::Empty => {
             run_sink_async(
                 EmptySource,
@@ -521,6 +563,9 @@ async fn run_sink_async<S: Source>(
             drive_async(source, ops, sink, slots, runtime, worker_count).await?,
         )),
         PhysicalSink::Aggregate(sink) => Ok(SlotValue::Batches(
+            drive_async(source, ops, sink, slots, runtime, worker_count).await?,
+        )),
+        PhysicalSink::StreamingAggregate(sink) => Ok(SlotValue::Batches(
             drive_async(source, ops, sink, slots, runtime, worker_count).await?,
         )),
         PhysicalSink::Sort(sink) => Ok(SlotValue::Batches(
