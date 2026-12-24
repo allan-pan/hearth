@@ -39,7 +39,7 @@ impl Source for ThreadRecordingSource {
     type Global = ();
     type Local = ();
 
-    fn init_global(&self, _slots: &[SlotValue], _target_workers: usize) -> EngineResult<()> {
+    async fn init_global(&self, _slots: &[SlotValue], _target_workers: usize) -> EngineResult<()> {
         Ok(())
     }
 
@@ -181,7 +181,7 @@ impl Source for StallingSource {
     type Global = ();
     type Local = DropGuard;
 
-    fn init_global(&self, _slots: &[SlotValue], _target_workers: usize) -> EngineResult<()> {
+    async fn init_global(&self, _slots: &[SlotValue], _target_workers: usize) -> EngineResult<()> {
         Ok(())
     }
 
@@ -305,7 +305,7 @@ impl Source for TestParallelSource {
     type Global = ();
     type Local = ();
 
-    fn init_global(&self, _slots: &[SlotValue], _target_workers: usize) -> EngineResult<()> {
+    async fn init_global(&self, _slots: &[SlotValue], _target_workers: usize) -> EngineResult<()> {
         Ok(())
     }
 
@@ -534,7 +534,7 @@ impl Source for CoopSource {
     type Global = ();
     type Local = ();
 
-    fn init_global(&self, _slots: &[SlotValue], _target_workers: usize) -> EngineResult<()> {
+    async fn init_global(&self, _slots: &[SlotValue], _target_workers: usize) -> EngineResult<()> {
         Ok(())
     }
 

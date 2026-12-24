@@ -32,6 +32,24 @@ fn ids() -> Projection {
     Projection::new(["id"])
 }
 
+fn scan_parallel(
+    runtime: &Arc<StorageRuntime>,
+    snapshot: &Snapshot,
+    projection: &Projection,
+    predicate: &Predicate,
+    limit: Option<usize>,
+    target_workers: usize,
+) -> StorageResult<ScanHandle> {
+    runtime.handle().block_on(scan_parallel_async(
+        runtime,
+        snapshot,
+        projection,
+        predicate,
+        limit,
+        target_workers,
+    ))
+}
+
 fn collect(stream: BatchStream) -> Vec<RecordBatch> {
     stream.map(|b| b.unwrap()).collect()
 }
@@ -563,4 +581,64 @@ fn parallel_worker_error_reports_once_and_cancels_siblings() {
     });
 
     assert_eq!(errors, 1);
+}
+
+#[test]
+fn intra_file_block_pruning_skips_blocks_and_matches_unpruned_scan() {
+    // 100,000 sorted rows in 1 file = 13 blocks (12 * 8,192 + 1,696).
+    let table = single_id_table(0..100_000);
+    let rt = runtime(2);
+
+    // Narrow range inside block 5 (40_960..49_152): only 1 of 13 blocks should survive.
+    let pred = Predicate::And(vec![
+        Predicate::compare("id", CmpOp::Ge, 42_000i64),
+        Predicate::compare("id", CmpOp::Lt, 43_000i64),
+    ]);
+    let handle = rt
+        .handle()
+        .block_on(scan_parallel_async(
+            &rt,
+            &table.snapshot,
+            &ids(),
+            &pred,
+            None,
+            2,
+        ))
+        .unwrap();
+    let report = handle.pruning_report().clone();
+    assert_eq!(report.files_total, 1);
+    assert_eq!(report.files_skipped, 0);
+    assert_eq!(report.blocks_total, 13);
+    assert_eq!(report.blocks_skipped, 12);
+    assert_eq!(report.rows_total, 100_000);
+    assert_eq!(report.rows_skipped, 100_000 - 8_192);
+
+    let mut values = int64_values(&collect_parallel(&rt, &handle, 2));
+    values.sort();
+    assert_eq!(values, (42_000..43_000i64).collect::<Vec<_>>());
+}
+
+#[test]
+fn multi_file_pruning_combines_file_and_block_skip_counts() {
+    // File 0: 0..32_768 (4 blocks, skipped at file level)
+    // File 1: 32_768..65_536 (4 blocks, only block 2 [49_152..57_344] survives)
+    let table = id_table(&[0..32_768, 32_768..65_536]);
+    let rt = runtime(2);
+
+    let pred = Predicate::And(vec![
+        Predicate::compare("id", CmpOp::Ge, 50_000i64),
+        Predicate::compare("id", CmpOp::Lt, 51_000i64),
+    ]);
+    let stream = scan(&rt, &table.snapshot, &ids(), &pred, None).unwrap();
+    let report = stream.pruning_report().clone();
+    assert_eq!(report.files_total, 2);
+    assert_eq!(report.files_skipped, 1);
+    assert_eq!(report.blocks_total, 8);
+    assert_eq!(report.blocks_skipped, 7);
+    assert_eq!(report.rows_total, 65_536);
+    assert_eq!(report.rows_skipped, 65_536 - 8_192);
+
+    let mut values = int64_values(&collect(stream));
+    values.sort();
+    assert_eq!(values, (50_000..51_000i64).collect::<Vec<_>>());
 }

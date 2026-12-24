@@ -1,20 +1,51 @@
 //! Scan planning: validates a request against a snapshot, slices in-memory batches into morsels,
-//! prunes files by their stats, and cuts surviving files into adaptive block-aligned splits.
+//! prunes files and intra-file blocks by their stats, and cuts surviving spans into adaptive
+//! block-aligned splits.
 
 use std::ops::Range;
 use std::path::PathBuf;
 
 use arrow::record_batch::RecordBatch;
+use futures::future::try_join_all;
+use vortex::file::VortexFile;
 
-use crate::block_index::BLOCK_ROWS;
+use crate::block_index::{BLOCK_ROWS, PrunedRanges};
 use crate::error::StorageResult;
+use crate::runtime::StorageRuntime;
 use crate::scan::{ColumnStatView, Predicate, Projection, can_match_stats};
-use crate::table::{ColumnStats, Snapshot};
+use crate::table::{ColumnStats, Snapshot, TableFile};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PruningReport {
     pub files_total: u64,
     pub files_skipped: u64,
+    pub blocks_total: u64,
+    pub blocks_skipped: u64,
+    pub rows_total: u64,
+    pub rows_skipped: u64,
+}
+
+impl PruningReport {
+    fn record_unpruned(&mut self, rows: u64) {
+        self.blocks_total += rows.div_ceil(BLOCK_ROWS_U64);
+        self.rows_total += rows;
+    }
+
+    fn record_skipped_file(&mut self, rows: u64) {
+        let blocks = rows.div_ceil(BLOCK_ROWS_U64);
+        self.files_skipped += 1;
+        self.blocks_total += blocks;
+        self.blocks_skipped += blocks;
+        self.rows_total += rows;
+        self.rows_skipped += rows;
+    }
+
+    fn record_pruned_blocks(&mut self, pruned: &PrunedRanges) {
+        self.blocks_total += pruned.blocks_total;
+        self.blocks_skipped += pruned.blocks_skipped;
+        self.rows_total += pruned.rows_total;
+        self.rows_skipped += pruned.rows_skipped;
+    }
 }
 
 const BLOCK_ROWS_U64: u64 = BLOCK_ROWS as u64;
@@ -29,13 +60,44 @@ pub(crate) enum WorkItem {
     FileSplit { file_index: usize, rows: Range<u64> },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
+pub(crate) enum PlannedFile {
+    Opened(Box<VortexFile>),
+    Lazy { path: PathBuf, size_bytes: u64 },
+}
+
+impl PlannedFile {
+    pub(crate) async fn open(&self, runtime: &StorageRuntime) -> StorageResult<VortexFile> {
+        match self {
+            Self::Opened(file) => Ok((**file).clone()),
+            Self::Lazy { path, size_bytes } => {
+                let cached = runtime.open_cached(path, *size_bytes).await?;
+                Ok(cached.file.clone())
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct ScanPlan {
     pub projection_indices: Vec<usize>,
-    pub files: Vec<PathBuf>,
+    pub files: Vec<PlannedFile>,
     pub work: Vec<WorkItem>,
     pub pruning_report: PruningReport,
     pub filter: Option<Predicate>,
+}
+
+struct FileCandidate<'a> {
+    file: &'a TableFile,
+    rows: u64,
+}
+
+struct PhaseOnePlan<'a> {
+    projection_indices: Vec<usize>,
+    filter: Option<Predicate>,
+    work: Vec<WorkItem>,
+    candidates: Vec<FileCandidate<'a>>,
+    pruning_report: PruningReport,
 }
 
 fn consume_limit(remaining: &mut Option<u64>, available: u64) -> u64 {
@@ -49,13 +111,12 @@ fn consume_limit(remaining: &mut Option<u64>, available: u64) -> u64 {
     }
 }
 
-pub(crate) fn plan(
-    snapshot: &Snapshot,
+fn plan_phase_one<'a>(
+    snapshot: &'a Snapshot,
     projection: &Projection,
     predicate: &Predicate,
     limit: Option<usize>,
-    target_workers: usize,
-) -> StorageResult<ScanPlan> {
+) -> StorageResult<PhaseOnePlan<'a>> {
     let projection_indices = projection.resolve_indices(&snapshot.schema)?;
     let filter = match predicate.coerce(&snapshot.schema)? {
         Predicate::True => None,
@@ -79,28 +140,58 @@ pub(crate) fn plan(
         }
     }
 
-    let mut files = Vec::new();
-    let mut file_rows = Vec::new();
-    let mut disk_rows: u64 = 0;
-    let mut files_skipped = 0;
+    let mut candidates = Vec::new();
+    let mut pruning_report = PruningReport {
+        files_total: snapshot.files.len() as u64,
+        ..PruningReport::default()
+    };
+
     for file in snapshot.files.iter() {
         if remaining == Some(0) {
-            break;
+            pruning_report.record_unpruned(file.row_count);
+            continue;
         }
         if filter
             .as_ref()
             .is_some_and(|f| !can_match(f, file.row_count, &file.stats))
         {
-            files_skipped += 1;
+            pruning_report.record_skipped_file(file.row_count);
             continue;
         }
         let rows = consume_limit(&mut remaining, file.row_count);
         if rows == 0 {
             continue;
         }
-        files.push(file.path.clone());
-        file_rows.push(rows);
-        disk_rows = disk_rows.saturating_add(rows);
+        candidates.push(FileCandidate { file, rows });
+    }
+
+    Ok(PhaseOnePlan {
+        projection_indices,
+        filter,
+        work,
+        candidates,
+        pruning_report,
+    })
+}
+
+fn build_splits(
+    mut phase: PhaseOnePlan<'_>,
+    planned: Vec<(PlannedFile, Vec<Range<u64>>)>,
+    target_workers: usize,
+) -> ScanPlan {
+    let mut files = Vec::with_capacity(planned.len());
+    let mut file_ranges = Vec::with_capacity(planned.len());
+    let mut disk_rows = 0u64;
+
+    for (planned_file, ranges) in planned {
+        if ranges.is_empty() {
+            continue;
+        }
+        for range in &ranges {
+            disk_rows = disk_rows.saturating_add(range.end - range.start);
+        }
+        files.push(planned_file);
+        file_ranges.push(ranges);
     }
 
     let split_rows = if target_workers <= 1 {
@@ -111,26 +202,101 @@ pub(crate) fn plan(
         raw_blocks.clamp(1, MAX_SPLIT_BLOCKS) * BLOCK_ROWS_U64
     };
 
-    for (file_index, rows) in file_rows.into_iter().enumerate() {
-        for start in (0..rows).step_by(split_rows as usize) {
-            let end = start.saturating_add(split_rows).min(rows);
-            work.push(WorkItem::FileSplit {
-                file_index,
-                rows: start..end,
-            });
+    for (file_index, ranges) in file_ranges.into_iter().enumerate() {
+        for range in ranges {
+            for start in (range.start..range.end).step_by(split_rows as usize) {
+                let end = start.saturating_add(split_rows).min(range.end);
+                phase.work.push(WorkItem::FileSplit {
+                    file_index,
+                    rows: start..end,
+                });
+            }
         }
     }
 
-    Ok(ScanPlan {
-        projection_indices,
+    ScanPlan {
+        projection_indices: phase.projection_indices,
         files,
-        work,
-        pruning_report: PruningReport {
-            files_total: snapshot.files.len() as u64,
-            files_skipped,
-        },
-        filter,
-    })
+        work: phase.work,
+        pruning_report: phase.pruning_report,
+        filter: phase.filter,
+    }
+}
+
+pub(crate) async fn plan_async(
+    runtime: &StorageRuntime,
+    snapshot: &Snapshot,
+    projection: &Projection,
+    predicate: &Predicate,
+    limit: Option<usize>,
+    target_workers: usize,
+) -> StorageResult<ScanPlan> {
+    let mut phase = plan_phase_one(snapshot, projection, predicate, limit)?;
+    let planned = if let Some(ref filter) = phase.filter {
+        // Single-block files (row_count <= BLOCK_ROWS) were already checked by file-level stats,
+        // so only multi-block files benefit from eager opening for intra-file block pruning.
+        let opened = try_join_all(
+            phase
+                .candidates
+                .iter()
+                .filter(|c| c.file.row_count > BLOCK_ROWS_U64)
+                .map(|c| runtime.open_cached(&c.file.path, c.file.size_bytes)),
+        )
+        .await?;
+        let mut opened_iter = opened.into_iter();
+
+        phase
+            .candidates
+            .iter()
+            .filter_map(|c| {
+                if c.file.row_count > BLOCK_ROWS_U64 {
+                    let cached = opened_iter
+                        .next()
+                        .expect("opened list matches multi-block candidates");
+                    let pruned = cached.block_index.prune(filter);
+                    phase.pruning_report.record_pruned_blocks(&pruned);
+                    (!pruned.ranges.is_empty()).then(|| {
+                        (
+                            PlannedFile::Opened(Box::new(cached.file.clone())),
+                            pruned.ranges,
+                        )
+                    })
+                } else {
+                    phase.pruning_report.record_unpruned(c.file.row_count);
+                    Some((
+                        PlannedFile::Lazy {
+                            path: c.file.path.clone(),
+                            size_bytes: c.file.size_bytes,
+                        },
+                        vec![Range {
+                            start: 0,
+                            end: c.rows,
+                        }],
+                    ))
+                }
+            })
+            .collect()
+    } else {
+        phase
+            .candidates
+            .iter()
+            .map(|c| {
+                phase.pruning_report.record_unpruned(c.file.row_count);
+                (
+                    PlannedFile::Lazy {
+                        path: c.file.path.clone(),
+                        size_bytes: c.file.size_bytes,
+                    },
+                    vec![Range {
+                        start: 0,
+                        end: c.rows,
+                    }],
+                )
+            })
+            .collect()
+    };
+
+    Ok(build_splits(phase, planned, target_workers))
 }
 
 fn can_match(predicate: &Predicate, row_count: u64, stats: &[ColumnStats]) -> bool {
@@ -144,493 +310,5 @@ fn can_match(predicate: &Predicate, row_count: u64, stats: &[ColumnStats]) -> bo
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::scan::CmpOp;
-    use crate::table::TableFile;
-    use crate::test_util::sample_batch;
-    use crate::value::Literal;
-    use arrow::array::{ArrayRef, Int64Array};
-    use arrow::datatypes::{DataType, Field, Schema};
-    use std::sync::Arc;
-
-    fn file(id: u64, row_count: u64) -> TableFile {
-        TableFile {
-            id,
-            path: PathBuf::from(format!("{id}.vortex")),
-            row_count,
-            size_bytes: 0,
-            stats: Vec::new(),
-        }
-    }
-
-    fn file_with_id(id: u64, min: i64, max: i64, nulls: u64) -> TableFile {
-        TableFile {
-            stats: vec![ColumnStats {
-                name: "id".to_string(),
-                min: Some(Literal::Int64(min)),
-                max: Some(Literal::Int64(max)),
-                null_count: nulls,
-            }],
-            ..file(id, 3)
-        }
-    }
-
-    fn snapshot(files: Vec<TableFile>) -> Snapshot {
-        Snapshot::from_files(0, sample_batch().schema(), files)
-    }
-
-    fn id_batch(rows: usize) -> RecordBatch {
-        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
-        let ids = Arc::new(Int64Array::from_iter_values(0..rows as i64)) as ArrayRef;
-        RecordBatch::try_new(schema, vec![ids]).unwrap()
-    }
-
-    fn plan_with_workers(
-        files: Vec<TableFile>,
-        predicate: &Predicate,
-        limit: Option<usize>,
-        target_workers: usize,
-    ) -> ScanPlan {
-        plan(
-            &snapshot(files),
-            &Projection::new(["id"]),
-            predicate,
-            limit,
-            target_workers,
-        )
-        .unwrap()
-    }
-
-    fn plan_with(files: Vec<TableFile>, predicate: &Predicate, limit: Option<usize>) -> ScanPlan {
-        plan_with_workers(files, predicate, limit, 1)
-    }
-
-    fn id_equals_one() -> Predicate {
-        Predicate::compare("id", CmpOp::Eq, 1i64)
-    }
-
-    fn id(op: CmpOp, value: i64) -> Predicate {
-        Predicate::compare("id", op, value)
-    }
-
-    fn file_splits(plan: &ScanPlan) -> Vec<(usize, Range<u64>)> {
-        plan.work
-            .iter()
-            .filter_map(|item| match item {
-                WorkItem::FileSplit { file_index, rows } => Some((*file_index, rows.clone())),
-                WorkItem::MemBatch(_) => None,
-            })
-            .collect()
-    }
-
-    fn splits_for_file(plan: &ScanPlan, file_index: usize) -> Vec<Range<u64>> {
-        file_splits(plan)
-            .into_iter()
-            .filter_map(|(idx, rows)| (idx == file_index).then_some(rows))
-            .collect()
-    }
-
-    fn split_count(plan: &ScanPlan) -> usize {
-        file_splits(plan).len()
-    }
-
-    #[test]
-    fn small_files_are_one_split_each() {
-        let plan = plan_with(vec![file(1, 3), file(2, 5)], &id_equals_one(), None);
-
-        assert_eq!(split_count(&plan), 2);
-        assert_eq!(plan.files[1], PathBuf::from("2.vortex"));
-        assert_eq!(splits_for_file(&plan, 1), vec![0..5]);
-        assert_eq!(plan.pruning_report.files_total, 2);
-        assert_eq!(plan.pruning_report.files_skipped, 0);
-    }
-
-    #[test]
-    fn large_file_splits_into_131072_row_ranges() {
-        let plan = plan_with(vec![file(1, 300_000)], &id_equals_one(), None);
-        assert_eq!(
-            splits_for_file(&plan, 0),
-            vec![0..131_072, 131_072..262_144, 262_144..300_000]
-        );
-    }
-
-    #[test]
-    fn file_of_exactly_one_split_is_one_split() {
-        let plan = plan_with(vec![file(1, 131_072)], &id_equals_one(), None);
-        assert_eq!(split_count(&plan), 1);
-    }
-
-    #[test]
-    fn split_starts_and_inner_ends_align_to_blocks() {
-        for workers in [0, 1, 4, 12] {
-            let plan = plan_with_workers(vec![file(1, 1_000_000)], &id_equals_one(), None, workers);
-            let splits = splits_for_file(&plan, 0);
-            assert!(!splits.is_empty());
-            for split in &splits {
-                assert_eq!(split.start % BLOCK_ROWS_U64, 0);
-                if split.end != 1_000_000 {
-                    assert_eq!(split.end % BLOCK_ROWS_U64, 0);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn adaptive_splits_shrink_for_parallel_workers_and_cap_at_max() {
-        // Medium single-file table with 4 workers shrinks from 131,072 to 24,576 rows per split.
-        let medium = plan_with_workers(vec![file(1, 300_000)], &Predicate::True, None, 4);
-        let medium_splits = splits_for_file(&medium, 0);
-        assert_eq!(medium_splits[0], 0..24_576);
-        assert_eq!(medium_splits.len(), 13);
-        assert_eq!(medium_splits.last().unwrap().end, 300_000);
-
-        // Small table with many workers bottoms out at one 8,192-row block per split.
-        let small = plan_with_workers(vec![file(1, 50_000)], &Predicate::True, None, 8);
-        let small_splits = splits_for_file(&small, 0);
-        assert_eq!(small_splits[0], 0..BLOCK_ROWS_U64);
-        assert_eq!(small_splits.len(), 7);
-
-        // Large table caps at MAX_SPLIT_ROWS (131,072) even with multiple workers.
-        let large = plan_with_workers(vec![file(1, 10_000_000)], &Predicate::True, None, 4);
-        let large_splits = splits_for_file(&large, 0);
-        assert_eq!(large_splits[0], 0..MAX_SPLIT_ROWS);
-    }
-
-    #[test]
-    fn mem_batches_slice_into_morsels_before_file_splits_and_skip_empty() {
-        let b1 = id_batch(20_000);
-        let empty = id_batch(0);
-        let b2 = id_batch(500);
-        let mut snap = Snapshot::from_files(0, b1.schema(), vec![file(1, 10_000)]);
-        snap.mem_batches = Arc::from([b1, empty, b2]);
-
-        let plan = plan(&snap, &Projection::new(["id"]), &Predicate::True, None, 2).unwrap();
-        let mem_bounds: Vec<(usize, i64, i64)> = plan
-            .work
-            .iter()
-            .take(4)
-            .map(|item| match item {
-                WorkItem::MemBatch(b) => {
-                    let ids = b.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
-                    (b.num_rows(), ids.value(0), ids.value(b.num_rows() - 1))
-                }
-                WorkItem::FileSplit { .. } => panic!("expected MemBatch before FileSplit"),
-            })
-            .collect();
-        assert_eq!(
-            mem_bounds,
-            vec![
-                (8_192, 0, 8_191),
-                (8_192, 8_192, 16_383),
-                (3_616, 16_384, 19_999),
-                (500, 0, 499),
-            ]
-        );
-        assert!(
-            plan.work[4..]
-                .iter()
-                .all(|item| matches!(item, WorkItem::FileSplit { file_index: 0, .. }))
-        );
-        assert_eq!(plan.work.len(), 6);
-    }
-
-    #[test]
-    fn limit_covered_by_mem_batches_slices_exact_rows_and_skips_files() {
-        let mut snap = Snapshot::from_files(
-            0,
-            id_batch(1).schema(),
-            vec![file(1, 100_000), file(2, 100_000)],
-        );
-        snap.mem_batches = Arc::from([id_batch(20_000)]);
-
-        let mem_only = plan(
-            &snap,
-            &Projection::new(["id"]),
-            &Predicate::True,
-            Some(100),
-            4,
-        )
-        .unwrap();
-        assert_eq!(mem_only.work.len(), 1);
-        assert!(matches!(mem_only.work[0], WorkItem::MemBatch(ref b) if b.num_rows() == 100));
-        assert!(mem_only.files.is_empty());
-
-        let exact_mem = plan(
-            &snap,
-            &Projection::new(["id"]),
-            &Predicate::True,
-            Some(20_000),
-            4,
-        )
-        .unwrap();
-        assert_eq!(exact_mem.work.len(), 3);
-        assert!(exact_mem.files.is_empty());
-    }
-
-    #[test]
-    fn limit_spanning_mem_into_files_plans_exact_tail_range() {
-        let mut snap = Snapshot::from_files(
-            0,
-            id_batch(1).schema(),
-            vec![file(1, 100_000), file(2, 100_000)],
-        );
-        snap.mem_batches = Arc::from([id_batch(20_000)]);
-
-        let one_past_mem = plan(
-            &snap,
-            &Projection::new(["id"]),
-            &Predicate::True,
-            Some(20_001),
-            4,
-        )
-        .unwrap();
-        assert_eq!(one_past_mem.files.len(), 1);
-        assert_eq!(splits_for_file(&one_past_mem, 0), vec![0..1]);
-
-        let mid_file = plan(
-            &snap,
-            &Projection::new(["id"]),
-            &Predicate::True,
-            Some(45_000),
-            4,
-        )
-        .unwrap();
-        assert_eq!(
-            splits_for_file(&mid_file, 0),
-            vec![0..8_192, 8_192..16_384, 16_384..24_576, 24_576..25_000]
-        );
-    }
-
-    #[test]
-    fn filtered_limit_keeps_all_mem_morsels_and_disk_splits() {
-        let mut snap = Snapshot::from_files(
-            0,
-            id_batch(1).schema(),
-            vec![file(1, 100_000), file(2, 100_000)],
-        );
-        snap.mem_batches = Arc::from([id_batch(20_000)]);
-
-        let filtered = plan(
-            &snap,
-            &Projection::new(["id"]),
-            &id_equals_one(),
-            Some(10),
-            4,
-        )
-        .unwrap();
-        assert_eq!(filtered.files.len(), 2);
-        let mem_count = filtered
-            .work
-            .iter()
-            .filter(|item| matches!(item, WorkItem::MemBatch(_)))
-            .count();
-        assert_eq!(mem_count, 3);
-        assert_eq!(splits_for_file(&filtered, 0).last().unwrap().end, 100_000);
-        assert_eq!(splits_for_file(&filtered, 1).last().unwrap().end, 100_000);
-
-        let zero = plan(
-            &snap,
-            &Projection::new(["id"]),
-            &id_equals_one(),
-            Some(0),
-            4,
-        )
-        .unwrap();
-        assert!(zero.work.is_empty());
-        assert!(zero.files.is_empty());
-    }
-
-    #[test]
-    fn pruned_files_do_not_inflate_adaptive_split_size() {
-        let huge_pruned = TableFile {
-            row_count: 10_000_000,
-            ..file_with_id(1, 0, 10, 0)
-        };
-        let small_kept = TableFile {
-            row_count: 50_000,
-            ..file_with_id(2, 100, 200, 0)
-        };
-        let plan = plan_with_workers(vec![huge_pruned, small_kept], &id(CmpOp::Ge, 100), None, 8);
-        assert_eq!(plan.pruning_report.files_skipped, 1);
-        assert_eq!(plan.files, vec![PathBuf::from("2.vortex")]);
-        assert_eq!(splits_for_file(&plan, 0)[0], 0..BLOCK_ROWS_U64);
-    }
-
-    #[test]
-    fn empty_file_is_not_planned() {
-        let plan = plan_with(vec![file(1, 0)], &Predicate::True, None);
-        assert!(plan.files.is_empty());
-        assert!(plan.work.is_empty());
-    }
-
-    #[test]
-    fn true_predicate_plans_no_filter() {
-        let plan = plan_with(vec![file(1, 3)], &Predicate::True, None);
-        assert!(plan.filter.is_none());
-    }
-
-    #[test]
-    fn limit_cuts_splits_inside_a_large_file() {
-        let plan = plan_with(vec![file(1, 300_000)], &Predicate::True, Some(1));
-        assert_eq!(splits_for_file(&plan, 0), vec![0..1]);
-    }
-
-    #[test]
-    fn limit_cuts_splits_when_no_filter() {
-        let plan = plan_with(
-            vec![file(1, 3), file(2, 5), file(3, 4)],
-            &Predicate::True,
-            Some(6),
-        );
-        assert_eq!(split_count(&plan), 2);
-    }
-
-    #[test]
-    fn limit_keeps_all_splits_when_filtered() {
-        let plan = plan_with(vec![file(1, 3), file(2, 5)], &id_equals_one(), Some(1));
-        assert_eq!(split_count(&plan), 2);
-    }
-
-    #[test]
-    fn limit_zero_plans_nothing_even_with_a_filter() {
-        let plan = plan_with(vec![file(1, 3), file(2, 5)], &id_equals_one(), Some(0));
-        assert!(plan.files.is_empty());
-        assert!(plan.work.is_empty());
-    }
-
-    #[test]
-    fn plan_rejects_unknown_projection_column() {
-        let result = plan(
-            &snapshot(vec![file(1, 3)]),
-            &Projection::new(["missing"]),
-            &id_equals_one(),
-            None,
-            1,
-        );
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn plan_rejects_bad_predicate() {
-        let result = plan(
-            &snapshot(vec![file(1, 3)]),
-            &Projection::new(["id"]),
-            &Predicate::compare("name", CmpOp::Eq, 1i64),
-            None,
-            1,
-        );
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn plan_empty_snapshot_has_no_splits() {
-        let plan = plan_with(vec![], &id_equals_one(), None);
-        assert!(plan.files.is_empty());
-        assert!(plan.work.is_empty());
-        assert_eq!(plan.pruning_report.files_total, 0);
-    }
-
-    #[test]
-    fn each_operator_prunes_by_the_right_bound() {
-        let cases = [
-            (CmpOp::Eq, vec![0, 4], vec![1, 2, 3]),
-            (CmpOp::Lt, vec![0, 1], vec![2, 4]),
-            (CmpOp::Le, vec![0], vec![1, 4]),
-            (CmpOp::Gt, vec![3, 4], vec![0, 2]),
-            (CmpOp::Ge, vec![4], vec![0, 3]),
-        ];
-        for (op, skips, keeps) in cases {
-            for v in skips {
-                let plan = plan_with(vec![file_with_id(1, 1, 3, 0)], &id(op, v), None);
-                assert_eq!(
-                    plan.pruning_report.files_skipped, 1,
-                    "id {op:?} {v} should skip"
-                );
-                assert!(plan.files.is_empty());
-            }
-            for v in keeps {
-                let plan = plan_with(vec![file_with_id(1, 1, 3, 0)], &id(op, v), None);
-                assert_eq!(
-                    plan.pruning_report.files_skipped, 0,
-                    "id {op:?} {v} should keep"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn in_list_keeps_file_if_any_value_may_match() {
-        let in_list = |values: Vec<i64>| Predicate::In {
-            column: "id".to_string(),
-            values: values.into_iter().map(Literal::from).collect(),
-        };
-        let skipped = |p| {
-            plan_with(vec![file_with_id(1, 1, 3, 0)], &p, None)
-                .pruning_report
-                .files_skipped
-        };
-        assert_eq!(skipped(in_list(vec![0, 4])), 1);
-        assert_eq!(skipped(in_list(vec![0, 2])), 0);
-    }
-
-    #[test]
-    fn is_null_skips_file_without_nulls() {
-        let file = TableFile {
-            stats: vec![ColumnStats {
-                name: "name".to_string(),
-                min: Some(Literal::from("a")),
-                max: Some(Literal::from("c")),
-                null_count: 0,
-            }],
-            ..file(1, 3)
-        };
-        let plan = plan_with(
-            vec![file],
-            &Predicate::IsNull {
-                column: "name".to_string(),
-            },
-            None,
-        );
-        assert!(plan.files.is_empty());
-        assert_eq!(plan.pruning_report.files_skipped, 1);
-    }
-
-    #[test]
-    fn missing_stats_keep_file() {
-        let plan = plan_with(vec![file(1, 3)], &id(CmpOp::Gt, 5), None);
-        assert_eq!(split_count(&plan), 1);
-    }
-
-    #[test]
-    fn narrow_filter_keeps_only_matching_file() {
-        let plan = plan_with(
-            vec![file_with_id(1, 1, 3, 0), file_with_id(2, 4, 6, 0)],
-            &id(CmpOp::Eq, 5),
-            None,
-        );
-        assert_eq!(plan.files.len(), 1);
-        assert_eq!(plan.files[0], PathBuf::from("2.vortex"));
-        assert_eq!(plan.pruning_report.files_total, 2);
-        assert_eq!(plan.pruning_report.files_skipped, 1);
-    }
-
-    #[test]
-    fn int32_stats_prune_file() {
-        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, false)]));
-        let file = TableFile {
-            stats: vec![ColumnStats {
-                name: "x".to_string(),
-                min: Some(Literal::Int32(1)),
-                max: Some(Literal::Int32(3)),
-                null_count: 0,
-            }],
-            ..file(1, 3)
-        };
-        let snap = Snapshot::from_files(0, schema, vec![file]);
-        let predicate = Predicate::compare("x", CmpOp::Gt, 5i64);
-        let plan = plan(&snap, &Projection::new(["x"]), &predicate, None, 1).unwrap();
-        assert!(plan.files.is_empty());
-        assert_eq!(plan.pruning_report.files_skipped, 1);
-    }
-}
+#[path = "plan_tests.rs"]
+mod tests;

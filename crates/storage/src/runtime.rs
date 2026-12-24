@@ -1,13 +1,127 @@
 //! Shared Tokio worker pool that runs Vortex and storage work.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use futures::future::BoxFuture;
 use tokio::runtime::{Builder, Runtime};
+use tokio::sync::OnceCell;
 use vortex::VortexSessionDefault;
+use vortex::file::{OpenOptionsSessionExt, VortexFile};
 use vortex::io::runtime::{AbortHandleRef, Executor, Handle};
 use vortex::io::session::RuntimeSessionExt;
 use vortex::session::VortexSession;
+
+use crate::block_index::{BLOCK_INDEX_METADATA_KEY, BlockIndex};
+use crate::error::{StorageError, StorageResult};
+
+pub(crate) struct CachedFile {
+    pub file: VortexFile,
+    pub block_index: BlockIndex,
+}
+
+struct CacheEntry {
+    size_bytes: u64,
+    cell: Arc<OnceCell<Arc<CachedFile>>>,
+}
+
+#[derive(Default)]
+struct FileCache {
+    entries: Mutex<HashMap<PathBuf, CacheEntry>>,
+}
+
+struct PendingEntryGuard<'a> {
+    cache: &'a FileCache,
+    path: &'a Path,
+    cell: Arc<OnceCell<Arc<CachedFile>>>,
+}
+
+impl Drop for PendingEntryGuard<'_> {
+    fn drop(&mut self) {
+        if self.cell.initialized() {
+            return;
+        }
+        let mut entries = self.cache.entries.lock().unwrap();
+        // Remove only when no concurrent waiter holds a clone (strong_count == 2: map + guard).
+        if entries
+            .get(self.path)
+            .is_some_and(|e| Arc::ptr_eq(&e.cell, &self.cell) && Arc::strong_count(&e.cell) == 2)
+        {
+            entries.remove(self.path);
+        }
+    }
+}
+
+impl FileCache {
+    async fn open_cached(
+        &self,
+        session: &VortexSession,
+        path: &Path,
+        size_bytes: u64,
+    ) -> StorageResult<Arc<CachedFile>> {
+        let cell = {
+            let mut entries = self.entries.lock().unwrap();
+            if let Some(entry) = entries.get(path)
+                && entry.size_bytes == size_bytes
+            {
+                Arc::clone(&entry.cell)
+            } else {
+                let cell = Arc::new(OnceCell::new());
+                entries.insert(
+                    path.to_path_buf(),
+                    CacheEntry {
+                        size_bytes,
+                        cell: Arc::clone(&cell),
+                    },
+                );
+                cell
+            }
+        };
+
+        let guard = PendingEntryGuard {
+            cache: self,
+            path,
+            cell,
+        };
+
+        guard
+            .cell
+            .get_or_try_init(|| open_vortex_file(session, path, size_bytes))
+            .await
+            .map(Arc::clone)
+    }
+}
+
+async fn open_vortex_file(
+    session: &VortexSession,
+    path: &Path,
+    size_bytes: u64,
+) -> StorageResult<Arc<CachedFile>> {
+    let mut opts = session.open_options().include_metadata();
+    if size_bytes > 0 {
+        opts = opts.with_file_size(size_bytes);
+    }
+    let file = opts.open_path(path).await?.with_caching();
+    let segment = file
+        .metadata_segment(BLOCK_INDEX_METADATA_KEY)
+        .ok_or_else(|| {
+            StorageError::Internal(format!(
+                "missing required {BLOCK_INDEX_METADATA_KEY} metadata segment in {}",
+                path.display()
+            ))
+        })?;
+    let block_index = BlockIndex::decode(segment.as_slice())?;
+    if block_index.row_count() != file.row_count() {
+        return Err(StorageError::Internal(format!(
+            "block index row_count {} does not match Vortex file row_count {} in {}",
+            block_index.row_count(),
+            file.row_count(),
+            path.display()
+        )));
+    }
+    Ok(Arc::new(CachedFile { file, block_index }))
+}
 
 struct WorkerExecutor {
     handle: tokio::runtime::Handle,
@@ -37,6 +151,7 @@ pub struct StorageRuntime {
     _executor: Arc<dyn Executor>,
     session: VortexSession,
     threads: usize,
+    file_cache: FileCache,
 }
 
 impl StorageRuntime {
@@ -62,6 +177,7 @@ impl StorageRuntime {
             _executor: executor,
             session,
             threads,
+            file_cache: FileCache::default(),
         })
     }
 
@@ -90,6 +206,16 @@ impl StorageRuntime {
 
     pub fn threads(&self) -> usize {
         self.threads
+    }
+
+    pub(crate) async fn open_cached(
+        &self,
+        path: &Path,
+        size_bytes: u64,
+    ) -> StorageResult<Arc<CachedFile>> {
+        self.file_cache
+            .open_cached(&self.session, path, size_bytes)
+            .await
     }
 }
 
@@ -187,5 +313,61 @@ mod tests {
         let rt = StorageRuntime::new(1).unwrap();
         let outer = tokio::runtime::Runtime::new().unwrap();
         outer.block_on(async move { drop(rt) });
+    }
+
+    #[test]
+    fn open_cached_reuses_handle_cleans_up_errors_and_rejects_missing_index() {
+        let rt = Arc::new(StorageRuntime::new(2).unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let file =
+            crate::write::write_tablefile(&rt, dir.path(), 1, crate::test_util::sample_batch())
+                .unwrap();
+
+        let (first, second) = rt.handle().block_on(async {
+            let a = rt.open_cached(&file.path, file.size_bytes).await.unwrap();
+            let b = rt.open_cached(&file.path, file.size_bytes).await.unwrap();
+            (a, b)
+        });
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(first.block_index.row_count(), 3);
+
+        // Failed open removes its cache slot rather than leaking an empty OnceCell.
+        let missing = dir.path().join("missing.vortex");
+        assert!(rt.handle().block_on(rt.open_cached(&missing, 0)).is_err());
+        assert!(!rt.file_cache.entries.lock().unwrap().contains_key(&missing));
+
+        // Raw Vortex file without hearth.block_index.v1 is rejected.
+        let raw_path = dir.path().join("raw.vortex");
+        let err = rt
+            .handle()
+            .block_on(async {
+                let batch = crate::test_util::sample_batch();
+                let schema = batch.schema();
+                let array = rt
+                    .session()
+                    .arrow()
+                    .from_arrow_record_batch(batch, &schema)
+                    .unwrap();
+                rt.session()
+                    .write_options()
+                    .write(
+                        &mut tokio::fs::File::create(&raw_path).await.unwrap(),
+                        array.to_array_stream(),
+                    )
+                    .await
+                    .unwrap();
+                let size = std::fs::metadata(&raw_path).unwrap().len();
+                rt.open_cached(&raw_path, size).await
+            })
+            .err()
+            .expect("missing block index must error");
+        assert!(matches!(err, StorageError::Internal(_)));
+        assert!(
+            !rt.file_cache
+                .entries
+                .lock()
+                .unwrap()
+                .contains_key(&raw_path)
+        );
     }
 }

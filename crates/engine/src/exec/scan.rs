@@ -51,19 +51,20 @@ impl Source for ScanSource {
     type Global = ScanHandle;
     type Local = ScanWorker;
 
-    fn init_global(
+    async fn init_global(
         &self,
         _slots: &[SlotValue],
         target_workers: usize,
     ) -> EngineResult<Self::Global> {
-        Ok(stream::scan_parallel(
+        Ok(stream::scan_parallel_async(
             &self.runtime,
             &self.snapshot,
             &self.projection,
             &self.predicate,
             self.limit,
             target_workers,
-        )?)
+        )
+        .await?)
     }
 
     fn init_local(&self, global: &Self::Global) -> Self::Local {
@@ -144,10 +145,9 @@ mod tests {
         );
 
         let source = ScanSource::all_columns("people", runtime.clone(), snapshot);
-        let global = source.init_global(&[], 1).unwrap();
-        let mut local = source.init_local(&global);
-
         let mut ids = runtime.handle().block_on(async {
+            let global = source.init_global(&[], 1).await.unwrap();
+            let mut local = source.init_local(&global);
             let mut ids = Vec::new();
             while let Some(batch) = source.next(&global, &mut local).await.unwrap() {
                 assert_eq!(batch.schema(), schema);
@@ -192,11 +192,13 @@ mod tests {
             predicate: Predicate::True,
             limit: None,
         };
-        let global = source.init_global(&[], 1).unwrap();
-        let mut local = source.init_local(&global);
         let batch = runtime
             .handle()
-            .block_on(source.next(&global, &mut local))
+            .block_on(async {
+                let global = source.init_global(&[], 1).await.unwrap();
+                let mut local = source.init_local(&global);
+                source.next(&global, &mut local).await
+            })
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -231,10 +233,12 @@ mod tests {
         snapshot.files = Arc::from([file]);
 
         let source = ScanSource::all_columns("people", runtime.clone(), snapshot);
-        let global = source.init_global(&[], 1).unwrap();
-        let mut local = source.init_local(&global);
         assert!(matches!(
-            runtime.handle().block_on(source.next(&global, &mut local)),
+            runtime.handle().block_on(async {
+                let global = source.init_global(&[], 1).await?;
+                let mut local = source.init_local(&global);
+                source.next(&global, &mut local).await
+            }),
             Err(EngineError::Storage(_))
         ));
     }
@@ -255,9 +259,8 @@ mod tests {
         );
 
         let source = Arc::new(ScanSource::all_columns("people", runtime.clone(), snapshot));
-        let global = Arc::new(source.init_global(&[], 4).unwrap());
-
         let mut ids = runtime.handle().block_on(async {
+            let global = Arc::new(source.init_global(&[], 4).await.unwrap());
             let mut join_set = tokio::task::JoinSet::new();
             for _ in 0..4 {
                 let source = source.clone();
@@ -302,10 +305,10 @@ mod tests {
         );
 
         let source = ScanSource::all_columns("people", runtime.clone(), snapshot);
-        let global = source.init_global(&[], 1).unwrap();
-        let mut local = source.init_local(&global);
 
         runtime.handle().block_on(async {
+            let global = source.init_global(&[], 1).await.unwrap();
+            let mut local = source.init_local(&global);
             assert!(source.next(&global, &mut local).await.unwrap().is_some());
             source.cancel(&global);
             assert!(source.next(&global, &mut local).await.unwrap().is_none());

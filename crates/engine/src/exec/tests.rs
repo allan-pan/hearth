@@ -65,7 +65,7 @@ impl Source for CountingSource {
     type Global = ();
     type Local = usize;
 
-    fn init_global(&self, _slots: &[SlotValue], _target_workers: usize) -> EngineResult<()> {
+    async fn init_global(&self, _slots: &[SlotValue], _target_workers: usize) -> EngineResult<()> {
         Ok(())
     }
     fn init_local(&self, _global: &()) -> usize {
@@ -429,10 +429,10 @@ fn unordered_slot_source_distributes_slices_across_workers() {
         int_batch(&[6, 7, 8, 9]),
     ])];
     let source = Arc::new(SlotSource::new(SlotId(0)).with_batch_size(2));
-    let global = Arc::new(source.init_global(&slots, 4).unwrap());
     let rt = test_runtime(4);
 
     let mut values = rt.handle().block_on(async {
+        let global = Arc::new(source.init_global(&slots, 4).await.unwrap());
         let mut join_set = JoinSet::new();
         for _ in 0..4 {
             let source = source.clone();
@@ -464,10 +464,10 @@ fn slot_source_cancel_stops_subsequent_next_calls() {
         int_batch(&[3, 4]),
     ])];
     let source = SlotSource::new(SlotId(0)).with_batch_size(2);
-    let global = source.init_global(&slots, 1).unwrap();
     let rt = test_runtime(1);
 
     rt.handle().block_on(async {
+        let global = source.init_global(&slots, 1).await.unwrap();
         assert!(source.next(&global, &mut ()).await.unwrap().is_some());
         source.cancel(&global);
         assert!(source.next(&global, &mut ()).await.unwrap().is_none());
@@ -619,7 +619,12 @@ fn drive_passes_slots_to_operator_init_global_and_propagates_errors() {
 #[test]
 fn slot_source_returns_execution_error_when_slot_is_out_of_bounds() {
     let source = SlotSource::new(SlotId(2));
-    let err = source.init_global(&[], 1).err().expect("expected error");
+    let rt = test_runtime(1);
+    let err = rt
+        .handle()
+        .block_on(source.init_global(&[], 1))
+        .err()
+        .expect("expected error");
     assert!(matches!(err, EngineError::Execution(msg) if msg.contains("P3")));
 }
 

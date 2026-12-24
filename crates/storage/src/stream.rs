@@ -1,5 +1,4 @@
 use std::ops::Range;
-use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -14,12 +13,12 @@ use tokio::task::JoinHandle;
 use vortex::array::VortexSessionExecute;
 use vortex::arrow::ArrowSessionExt;
 use vortex::expr::{BoundExpression, Expression};
-use vortex::file::{OpenOptionsSessionExt, VortexFile};
+use vortex::file::VortexFile;
 use vortex::session::VortexSession;
 
 use crate::error::{StorageError, StorageResult};
 use crate::mem_filter::filter_and_project;
-use crate::plan::{PruningReport, WorkItem, plan};
+use crate::plan::{PlannedFile, PruningReport, WorkItem, plan_async};
 use crate::pushdown::{predicate_expr, projection_expr};
 use crate::runtime::StorageRuntime;
 use crate::scan::{Predicate, Projection};
@@ -296,7 +295,7 @@ impl ScanShared {
 }
 
 struct FileSource {
-    path: PathBuf,
+    planned: PlannedFile,
     opened: OnceCell<OpenedFile>,
 }
 
@@ -310,7 +309,7 @@ impl FileSource {
     async fn open(&self, shared: &ScanShared) -> StorageResult<&OpenedFile> {
         self.opened
             .get_or_try_init(|| async {
-                let file = shared.session.open_options().open_path(&self.path).await?;
+                let file = self.planned.open(&shared.runtime).await?;
                 let dtype = file.dtype();
                 let projection = shared.projection.bind(dtype)?;
                 let filter = shared.filter.as_ref().map(|f| f.bind(dtype)).transpose()?;
@@ -324,7 +323,7 @@ impl FileSource {
     }
 }
 
-pub fn scan_parallel(
+pub async fn scan_parallel_async(
     runtime: &Arc<StorageRuntime>,
     snapshot: &Snapshot,
     projection: &Projection,
@@ -332,13 +331,21 @@ pub fn scan_parallel(
     limit: Option<usize>,
     target_workers: usize,
 ) -> StorageResult<ScanHandle> {
-    let scan_plan = plan(snapshot, projection, predicate, limit, target_workers)?;
+    let scan_plan = plan_async(
+        runtime,
+        snapshot,
+        projection,
+        predicate,
+        limit,
+        target_workers,
+    )
+    .await?;
     let projected_schema = Arc::new(snapshot.schema.project(&scan_plan.projection_indices)?);
     let files = scan_plan
         .files
         .into_iter()
-        .map(|path| FileSource {
-            path,
+        .map(|planned| FileSource {
+            planned,
             opened: OnceCell::new(),
         })
         .collect();
@@ -370,6 +377,9 @@ pub fn scan_parallel(
     })
 }
 
+/// # Panics
+///
+/// Panics if called from a Tokio runtime thread (uses `block_on`).
 pub fn scan(
     runtime: &Arc<StorageRuntime>,
     snapshot: &Snapshot,
@@ -377,7 +387,9 @@ pub fn scan(
     predicate: &Predicate,
     limit: Option<usize>,
 ) -> StorageResult<BatchStream> {
-    let handle = scan_parallel(runtime, snapshot, projection, predicate, limit, 1)?;
+    let handle = runtime.handle().block_on(scan_parallel_async(
+        runtime, snapshot, projection, predicate, limit, 1,
+    ))?;
     let worker = handle.worker();
     Ok(BatchStream {
         handle,

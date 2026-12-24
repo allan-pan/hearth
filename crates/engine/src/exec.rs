@@ -121,7 +121,7 @@ impl Source for SlotSource {
     type Global = SlotSourceGlobal;
     type Local = ();
 
-    fn init_global(
+    async fn init_global(
         &self,
         slots: &[SlotValue],
         _target_workers: usize,
@@ -226,8 +226,11 @@ pub trait Source: Send + Sync + 'static {
     type Global: Send + Sync + 'static;
     type Local: Send + 'static;
 
-    fn init_global(&self, slots: &[SlotValue], target_workers: usize)
-    -> EngineResult<Self::Global>;
+    fn init_global(
+        &self,
+        slots: &[SlotValue],
+        target_workers: usize,
+    ) -> impl Future<Output = EngineResult<Self::Global>> + Send;
     fn init_local(&self, global: &Self::Global) -> Self::Local;
     fn next(
         &self,
@@ -274,7 +277,7 @@ impl Source for EmptySource {
     type Global = ();
     type Local = ();
 
-    fn init_global(
+    async fn init_global(
         &self,
         _slots: &[SlotValue],
         _target_workers: usize,
@@ -582,7 +585,7 @@ pub async fn drive_async<S: Source, O: Operator, K: Sink>(
         .iter()
         .map(|op| op.init_global(slots))
         .collect::<EngineResult<_>>()?;
-    let source_global = source.init_global(slots, worker_count)?;
+    let source_global = source.init_global(slots, worker_count).await?;
     let sink_global = sink.init_global();
     let shared = Arc::new(SharedPipeline {
         source,

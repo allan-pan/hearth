@@ -976,9 +976,9 @@ mod tests {
 
         let slots = vec![SlotValue::Batches(out)];
         let source = SlotSource::new(SlotId(0)).with_batch_size(2);
-        let global = source.init_global(&slots, 1).unwrap();
         let rt = storage::runtime::StorageRuntime::new(1).unwrap();
         let (sizes, vals) = rt.handle().block_on(async {
+            let global = source.init_global(&slots, 1).await.unwrap();
             let mut sizes = Vec::new();
             let mut vals = Vec::new();
             while let Some(chunk) = source.next(&global, &mut ()).await.unwrap() {
