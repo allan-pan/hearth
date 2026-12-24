@@ -26,12 +26,12 @@ pub struct PruningReport {
 }
 
 impl PruningReport {
-    fn record_unpruned(&mut self, rows: u64) {
+    pub(crate) fn record_unpruned(&mut self, rows: u64) {
         self.blocks_total += rows.div_ceil(BLOCK_ROWS_U64);
         self.rows_total += rows;
     }
 
-    fn record_skipped_file(&mut self, rows: u64) {
+    pub(crate) fn record_skipped_file(&mut self, rows: u64) {
         let blocks = rows.div_ceil(BLOCK_ROWS_U64);
         self.files_skipped += 1;
         self.blocks_total += blocks;
@@ -40,7 +40,7 @@ impl PruningReport {
         self.rows_skipped += rows;
     }
 
-    fn record_pruned_blocks(&mut self, pruned: &PrunedRanges) {
+    pub(crate) fn record_pruned_blocks(&mut self, pruned: &PrunedRanges) {
         self.blocks_total += pruned.blocks_total;
         self.blocks_skipped += pruned.blocks_skipped;
         self.rows_total += pruned.rows_total;
@@ -299,7 +299,7 @@ pub(crate) async fn plan_async(
     Ok(build_splits(phase, planned, target_workers))
 }
 
-fn can_match(predicate: &Predicate, row_count: u64, stats: &[ColumnStats]) -> bool {
+pub(crate) fn can_match(predicate: &Predicate, row_count: u64, stats: &[ColumnStats]) -> bool {
     can_match_stats(predicate, row_count, &|column| {
         let stat = stats.iter().find(|s| s.name == column)?;
         Some(ColumnStatView {

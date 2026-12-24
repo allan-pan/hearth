@@ -52,20 +52,131 @@ impl ScanHandle {
     }
 }
 
-struct ActiveSplit {
+pub(crate) struct PrefetchReader {
     rx: mpsc::Receiver<vortex::array::ArrayRef>,
-    task: JoinHandle<StorageResult<()>>,
+    task: Option<JoinHandle<StorageResult<()>>>,
 }
 
-impl Drop for ActiveSplit {
+impl Drop for PrefetchReader {
     fn drop(&mut self) {
-        self.task.abort();
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
     }
+}
+
+impl PrefetchReader {
+    pub(crate) fn spawn<F>(
+        runtime: &StorageRuntime,
+        producer: impl FnOnce(mpsc::Sender<vortex::array::ArrayRef>) -> F,
+    ) -> Self
+    where
+        F: Future<Output = StorageResult<()>> + Send + 'static,
+    {
+        let (tx, rx) = mpsc::channel(READ_AHEAD_CAPACITY);
+        let task = runtime.handle().spawn(producer(tx));
+        Self {
+            rx,
+            task: Some(task),
+        }
+    }
+
+    async fn next_array(
+        &mut self,
+        cancel: &CancelToken,
+    ) -> Option<StorageResult<vortex::array::ArrayRef>> {
+        self.task.as_ref()?;
+        let Some(item) = cancel.or_cancel(self.rx.recv()).await else {
+            if let Some(task) = self.task.take() {
+                task.abort();
+            }
+            return None;
+        };
+        match item {
+            Some(array) => Some(Ok(array)),
+            None => {
+                let task = self.task.as_mut()?;
+                let Some(joined) = cancel.or_cancel(task).await else {
+                    if let Some(task) = self.task.take() {
+                        task.abort();
+                    }
+                    return None;
+                };
+                self.task = None;
+                match joined {
+                    Ok(Ok(())) => None,
+                    Ok(Err(e)) => Some(Err(e)),
+                    Err(join_err) => Some(Err(StorageError::Internal(format!(
+                        "vortex reader task failed: {join_err}"
+                    )))),
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn next_batch(
+        &mut self,
+        session: &VortexSession,
+        schema: &SchemaRef,
+        cancel: &CancelToken,
+    ) -> Option<StorageResult<RecordBatch>> {
+        loop {
+            let array = match self.next_array(cancel).await? {
+                Ok(array) => array,
+                Err(e) => return Some(Err(e)),
+            };
+            match to_record_batch(session, array, schema) {
+                Ok(batch) if batch.num_rows() == 0 => {
+                    tokio::task::consume_budget().await;
+                }
+                res => return Some(res),
+            }
+        }
+    }
+}
+
+pub(crate) async fn stream_vortex_ranges(
+    file: &VortexFile,
+    ranges: &[Range<u64>],
+    proj: &BoundExpression,
+    filter: Option<&BoundExpression>,
+    cancel: &CancelToken,
+    tx: &mpsc::Sender<vortex::array::ArrayRef>,
+    mut on_chunk: impl FnMut(),
+) -> StorageResult<()> {
+    for range in ranges {
+        if cancel.stopped() {
+            return Ok(());
+        }
+        let mut builder = file
+            .scan()?
+            .with_row_range(range.clone())
+            .with_projection(proj.clone());
+        if let Some(f) = filter {
+            builder = builder.with_filter(f.clone());
+        }
+        let mut chunks = Box::pin(builder.into_array_stream()?);
+        loop {
+            let Some(Ok(permit)) = cancel.or_cancel(tx.reserve()).await else {
+                return Ok(());
+            };
+            match cancel.or_cancel(chunks.next()).await {
+                None => return Ok(()),
+                Some(None) => break,
+                Some(Some(chunk)) => {
+                    let array = chunk?;
+                    on_chunk();
+                    permit.send(array);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 enum WorkerState {
     Idle,
-    Reading(ActiveSplit),
+    Reading(PrefetchReader),
     Done,
 }
 
@@ -91,28 +202,23 @@ impl ScanWorker {
 
             let batch = match &mut self.state {
                 WorkerState::Done => return None,
-                WorkerState::Reading(split) => {
-                    let Some(item) = self.shared.or_cancel(split.rx.recv()).await else {
-                        self.state = WorkerState::Done;
-                        return None;
-                    };
-                    match item {
-                        Some(array) => {
-                            to_record_batch(&self.shared.session, array, &self.shared.schema)
+                WorkerState::Reading(reader) => {
+                    match reader
+                        .next_batch(
+                            &self.shared.session,
+                            &self.shared.schema,
+                            &self.shared.cancel,
+                        )
+                        .await
+                    {
+                        Some(res) => res,
+                        None if self.shared.stopped() => {
+                            self.state = WorkerState::Done;
+                            return None;
                         }
                         None => {
-                            let Some(joined) = self.shared.or_cancel(&mut split.task).await else {
-                                self.state = WorkerState::Done;
-                                return None;
-                            };
                             self.state = WorkerState::Idle;
-                            match joined {
-                                Ok(Ok(())) => continue,
-                                Ok(Err(e)) => Err(e),
-                                Err(join_err) => Err(StorageError::Internal(format!(
-                                    "split reader task failed: {join_err}"
-                                ))),
-                            }
+                            continue;
                         }
                     }
                 }
@@ -129,14 +235,13 @@ impl ScanWorker {
                             &self.shared.projection_indices,
                         ),
                         WorkItem::FileSplit { file_index, rows } => {
-                            let (tx, rx) = mpsc::channel(READ_AHEAD_CAPACITY);
-                            let task = self.shared.runtime.handle().spawn(prefetch_split(
-                                self.shared.clone(),
-                                *file_index,
-                                rows.clone(),
-                                tx,
-                            ));
-                            self.state = WorkerState::Reading(ActiveSplit { rx, task });
+                            let shared = self.shared.clone();
+                            let file_index = *file_index;
+                            let rows = rows.clone();
+                            let reader = PrefetchReader::spawn(&self.shared.runtime, move |tx| {
+                                prefetch_split(shared, file_index, rows, tx)
+                            });
+                            self.state = WorkerState::Reading(reader);
                             continue;
                         }
                     }
@@ -226,6 +331,48 @@ enum RowLimit {
     Limited(AtomicUsize),
 }
 
+pub(crate) struct CancelToken {
+    cancelled: AtomicBool,
+    notify: Notify,
+}
+
+impl CancelToken {
+    pub(crate) fn new(initially_cancelled: bool) -> Self {
+        Self {
+            cancelled: AtomicBool::new(initially_cancelled),
+            notify: Notify::new(),
+        }
+    }
+
+    pub(crate) fn stopped(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn cancel(&self) -> bool {
+        let was_cancelled = self.cancelled.swap(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+        !was_cancelled
+    }
+
+    async fn cancelled(&self) {
+        let mut notified = pin!(self.notify.notified());
+        notified.as_mut().enable();
+        if self.stopped() {
+            return;
+        }
+        notified.await;
+    }
+
+    pub(crate) async fn or_cancel<F: Future>(&self, fut: F) -> Option<F::Output> {
+        let cancel = pin!(self.cancelled());
+        let fut = pin!(fut);
+        match select(cancel, fut).await {
+            Either::Left(((), _)) => None,
+            Either::Right((val, _)) => Some(val),
+        }
+    }
+}
+
 struct ScanShared {
     runtime: Arc<StorageRuntime>,
     session: VortexSession,
@@ -238,39 +385,22 @@ struct ScanShared {
     work: Vec<WorkItem>,
     cursor: AtomicUsize,
     remaining: RowLimit,
-    cancelled: AtomicBool,
-    cancel_notify: Notify,
+    cancel: CancelToken,
     #[cfg(test)]
     chunks_read: AtomicUsize,
 }
 
 impl ScanShared {
     fn stopped(&self) -> bool {
-        self.cancelled.load(Ordering::SeqCst)
+        self.cancel.stopped()
     }
 
     fn cancel(&self) -> bool {
-        let was_cancelled = self.cancelled.swap(true, Ordering::SeqCst);
-        self.cancel_notify.notify_waiters();
-        !was_cancelled
-    }
-
-    async fn cancelled(&self) {
-        let mut notified = pin!(self.cancel_notify.notified());
-        notified.as_mut().enable();
-        if self.stopped() {
-            return;
-        }
-        notified.await;
+        self.cancel.cancel()
     }
 
     async fn or_cancel<F: Future>(&self, fut: F) -> Option<F::Output> {
-        let cancel = pin!(self.cancelled());
-        let fut = pin!(fut);
-        match select(cancel, fut).await {
-            Either::Left(((), _)) => None,
-            Either::Right((val, _)) => Some(val),
-        }
+        self.cancel.or_cancel(fut).await
     }
 
     fn reserve(&self, want: usize) -> (usize, bool) {
@@ -365,8 +495,7 @@ pub async fn scan_parallel_async(
             Some(n) => RowLimit::Limited(AtomicUsize::new(n)),
             None => RowLimit::Unlimited,
         },
-        cancelled: AtomicBool::new(limit == Some(0)),
-        cancel_notify: Notify::new(),
+        cancel: CancelToken::new(limit == Some(0)),
         #[cfg(test)]
         chunks_read: AtomicUsize::new(0),
     });
@@ -410,25 +539,19 @@ async fn prefetch_split(
         return Ok(());
     };
     let opened = opened?;
-    let mut builder = opened
-        .file
-        .scan()?
-        .with_row_range(rows)
-        .with_projection(opened.projection.clone());
-    if let Some(filter) = &opened.filter {
-        builder = builder.with_filter(filter.clone());
-    }
-    let mut chunks = Box::pin(builder.into_array_stream()?);
-    while let Some(Ok(permit)) = shared.or_cancel(tx.reserve()).await {
-        let Some(Some(chunk)) = shared.or_cancel(chunks.next()).await else {
-            return Ok(());
-        };
-        let array = chunk?;
-        #[cfg(test)]
-        shared.chunks_read.fetch_add(1, Ordering::SeqCst);
-        permit.send(array);
-    }
-    Ok(())
+    stream_vortex_ranges(
+        &opened.file,
+        std::slice::from_ref(&rows),
+        &opened.projection,
+        opened.filter.as_ref(),
+        &shared.cancel,
+        &tx,
+        || {
+            #[cfg(test)]
+            shared.chunks_read.fetch_add(1, Ordering::SeqCst);
+        },
+    )
+    .await
 }
 
 fn to_record_batch(

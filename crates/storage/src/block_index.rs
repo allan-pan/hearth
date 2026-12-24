@@ -152,6 +152,17 @@ impl BlockIndex {
             .collect()
     }
 
+    fn block_matches(&self, predicate: &Predicate, block_idx: usize, block_len: u64) -> bool {
+        can_match_stats(predicate, block_len, &|col| {
+            let col_idx = self.column_index(col)?;
+            let stat = self.column_block_stats(col_idx, block_idx);
+            Some(ColumnStatView {
+                bounds: stat.bounds.as_ref().map(|(lo, hi)| (lo, hi)),
+                null_count: u64::from(stat.null_count),
+            })
+        })
+    }
+
     pub fn prune(&self, predicate: &Predicate) -> PrunedRanges {
         let num_blocks = self.num_blocks();
         let mut ranges: Vec<Range<u64>> = Vec::new();
@@ -161,16 +172,7 @@ impl BlockIndex {
         for block_idx in 0..num_blocks {
             let range = self.block_row_range(block_idx);
             let block_len = range.end - range.start;
-            let matches = can_match_stats(predicate, block_len, &|col| {
-                let col_idx = self.column_index(col)?;
-                let stat = self.column_block_stats(col_idx, block_idx);
-                Some(ColumnStatView {
-                    bounds: stat.bounds.as_ref().map(|(lo, hi)| (lo, hi)),
-                    null_count: u64::from(stat.null_count),
-                })
-            });
-
-            if matches {
+            if self.block_matches(predicate, block_idx, block_len) {
                 match ranges.last_mut() {
                     Some(last) if last.end == range.start => last.end = range.end,
                     _ => ranges.push(range),
@@ -188,6 +190,41 @@ impl BlockIndex {
             rows_total: self.row_count,
             rows_skipped,
         }
+    }
+
+    /// Evaluates `predicate` against only the blocks intersecting `within`, returning coalesced
+    /// surviving row ranges.
+    pub fn prune_within(&self, predicate: &Predicate, within: &[Range<u64>]) -> Vec<Range<u64>> {
+        let num_blocks = self.num_blocks();
+        if num_blocks == 0 || within.is_empty() {
+            return Vec::new();
+        }
+        let stride = u64::from(self.block_rows.get());
+        let mut ranges: Vec<Range<u64>> = Vec::new();
+        for span in within {
+            let start = span.start.min(self.row_count);
+            let end = span.end.min(self.row_count);
+            if start >= end {
+                continue;
+            }
+            let first_block = (start / stride) as usize;
+            let last_block_excl = end.div_ceil(stride) as usize;
+            for block_idx in first_block..last_block_excl {
+                let block_range = self.block_row_range(block_idx);
+                let block_len = block_range.end - block_range.start;
+                if self.block_matches(predicate, block_idx, block_len) {
+                    let clipped = Range {
+                        start: block_range.start.max(start),
+                        end: block_range.end.min(end),
+                    };
+                    match ranges.last_mut() {
+                        Some(last) if last.end == clipped.start => last.end = clipped.end,
+                        _ => ranges.push(clipped),
+                    }
+                }
+            }
+        }
+        ranges
     }
 
     /// Returns bounds for `column` across all blocks intersecting `ranges`.
@@ -892,5 +929,34 @@ mod tests {
             ],
         );
         assert!(BlockIndex::decode(&cross_block).is_err());
+    }
+
+    #[test]
+    fn prune_within_restricts_evaluation_to_given_spans_and_clips_bounds() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int64Array::from(vec![1, 2, 10, 20, 30, 40])) as ArrayRef],
+        )
+        .unwrap();
+        let idx = BlockIndex::from_batch(&batch, nz(2));
+
+        // Pred matches blocks 1 ([10..20]) and 2 ([30..40]); restricting to [0..4] keeps only [2..4].
+        let pred = Predicate::Compare {
+            column: "id".into(),
+            op: CmpOp::Ge,
+            value: Literal::Int64(10),
+        };
+        assert_eq!(
+            idx.prune_within(&pred, &[0..4]),
+            vec![Range { start: 2, end: 4 }]
+        );
+        // Non-block-aligned span clips surviving block range to the requested span.
+        assert_eq!(
+            idx.prune_within(&pred, &[3..5]),
+            vec![Range { start: 3, end: 5 }]
+        );
+        assert!(idx.prune_within(&pred, &[0..2]).is_empty());
+        assert!(idx.prune_within(&pred, &[]).is_empty());
     }
 }

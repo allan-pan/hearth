@@ -75,7 +75,7 @@ fn collect_parallel(rt: &StorageRuntime, handle: &ScanHandle, workers: usize) ->
     })
 }
 
-fn stalled_active_split(rt: &StorageRuntime) -> (ActiveSplit, oneshot::Receiver<()>) {
+fn stalled_active_split(rt: &StorageRuntime) -> (PrefetchReader, oneshot::Receiver<()>) {
     let (tx, rx) = mpsc::channel(1);
     let (drop_tx, drop_rx) = oneshot::channel();
     let task = rt.handle().spawn(async move {
@@ -84,7 +84,13 @@ fn stalled_active_split(rt: &StorageRuntime) -> (ActiveSplit, oneshot::Receiver<
         std::future::pending::<()>().await;
         Ok(())
     });
-    (ActiveSplit { rx, task }, drop_rx)
+    (
+        PrefetchReader {
+            rx,
+            task: Some(task),
+        },
+        drop_rx,
+    )
 }
 
 #[test]
@@ -526,7 +532,10 @@ fn panicking_prefetch_task_returns_internal_error() {
         drop(_tx);
         panic!("boom in prefetch");
     });
-    worker.state = WorkerState::Reading(ActiveSplit { rx, task });
+    worker.state = WorkerState::Reading(PrefetchReader {
+        rx,
+        task: Some(task),
+    });
 
     rt.handle().block_on(async {
         assert!(matches!(

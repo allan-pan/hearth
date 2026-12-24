@@ -4,8 +4,11 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use arrow::datatypes::SchemaRef;
+use arrow::array::UInt32Array;
+use arrow::compute::{SortOptions, take_record_batch};
+use arrow::datatypes::{Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
+use arrow::row::{RowConverter, SortField};
 
 use crate::error::{StorageError, StorageResult};
 use crate::value::Literal;
@@ -131,6 +134,50 @@ impl TableSpec {
     pub fn sort_key_arc(&self) -> Arc<[String]> {
         self.sort_key.clone()
     }
+}
+
+/// Builds a [`RowConverter`] configured for Hearth's global `ASC NULLS LAST` table sort order.
+pub(crate) fn sort_key_converter(
+    schema: &Schema,
+    key_indices: &[usize],
+) -> StorageResult<RowConverter> {
+    let sort_fields: Vec<SortField> = key_indices
+        .iter()
+        .map(|&idx| {
+            SortField::new_with_options(
+                schema.field(idx).data_type().clone(),
+                SortOptions {
+                    descending: false,
+                    nulls_first: false,
+                },
+            )
+        })
+        .collect();
+    Ok(RowConverter::new(sort_fields)?)
+}
+
+/// Sorts `batch` in `ASC NULLS LAST` order using `converter` over `key_indices`.
+pub(crate) fn sort_batch_with_converter(
+    batch: &RecordBatch,
+    converter: &RowConverter,
+    key_indices: &[usize],
+) -> StorageResult<RecordBatch> {
+    if batch.num_rows() <= 1 {
+        return Ok(batch.clone());
+    }
+    let row_count = u32::try_from(batch.num_rows())
+        .map_err(|_| StorageError::Internal("batch exceeds u32 row count for sorting".into()))?;
+    let key_cols: Vec<_> = key_indices
+        .iter()
+        .map(|&idx| batch.column(idx).clone())
+        .collect();
+    let rows = converter.convert_columns(&key_cols)?;
+    let mut indices: Vec<u32> = (0..row_count).collect();
+    indices.sort_by(|&a, &b| rows.row(a as usize).cmp(&rows.row(b as usize)));
+    if indices.windows(2).all(|w| w[0] < w[1]) {
+        return Ok(batch.clone());
+    }
+    Ok(take_record_batch(batch, &UInt32Array::from(indices))?)
 }
 
 #[cfg(test)]

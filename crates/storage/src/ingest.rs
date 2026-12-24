@@ -8,15 +8,13 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use arrow::array::UInt32Array;
-use arrow::compute::{SortOptions, concat_batches, take_record_batch};
+use arrow::compute::concat_batches;
 use arrow::record_batch::RecordBatch;
-use arrow::row::{RowConverter, SortField};
 
 use crate::error::{StorageError, StorageResult};
 use crate::manifest::{ManifestLog, ManifestRecovered};
 use crate::runtime::StorageRuntime;
-use crate::table::{Snapshot, TableFile, TableSpec};
+use crate::table::{Snapshot, TableFile, TableSpec, sort_batch_with_converter, sort_key_converter};
 use crate::wal::Wal;
 use crate::write::{is_temp_file_name, write_tablefile};
 
@@ -517,25 +515,11 @@ fn sort_batches(spec: &TableSpec, batches: &[RecordBatch]) -> StorageResult<Reco
         return Ok(batch);
     }
 
-    let row_count = u32::try_from(batch.num_rows())
-        .map_err(|_| StorageError::Internal("flush batch exceeds u32 row count".into()))?;
-    let mut sort_fields = Vec::with_capacity(spec.sort_key().len());
-    let mut key_columns = Vec::with_capacity(spec.sort_key().len());
-    for col_name in spec.sort_key() {
-        let idx = spec.schema().index_of(col_name)?;
-        sort_fields.push(SortField::new_with_options(
-            spec.schema().field(idx).data_type().clone(),
-            SortOptions {
-                descending: false,
-                nulls_first: false,
-            },
-        ));
-        key_columns.push(batch.column(idx).clone());
-    }
-
-    let converter = RowConverter::new(sort_fields)?;
-    let rows = converter.convert_columns(&key_columns)?;
-    let mut indices: Vec<u32> = (0..row_count).collect();
-    indices.sort_by(|&a, &b| rows.row(a as usize).cmp(&rows.row(b as usize)));
-    Ok(take_record_batch(&batch, &UInt32Array::from(indices))?)
+    let key_indices: Vec<usize> = spec
+        .sort_key()
+        .iter()
+        .map(|col_name| spec.schema().index_of(col_name))
+        .collect::<Result<_, _>>()?;
+    let converter = sort_key_converter(spec.schema(), &key_indices)?;
+    sort_batch_with_converter(&batch, &converter, &key_indices)
 }
