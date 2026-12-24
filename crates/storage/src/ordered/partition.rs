@@ -7,6 +7,7 @@ use futures::future::try_join_all;
 
 use crate::error::{StorageError, StorageResult};
 use crate::runtime::StorageRuntime;
+use crate::scan::{CmpOp, Predicate};
 use crate::table::Snapshot;
 use crate::value::Literal;
 
@@ -208,6 +209,59 @@ fn validate_leading_sort_keys(
         )));
     }
     Ok(())
+}
+
+pub(super) fn range_to_predicate(column: &str, nullable: bool, range: &KeyRange) -> Predicate {
+    let lower = match &range.lower {
+        KeyBound::Unbounded => None,
+        KeyBound::Included(v) => Some(Predicate::Compare {
+            column: column.to_owned(),
+            op: CmpOp::Ge,
+            value: v.clone(),
+        }),
+        KeyBound::Excluded(v) => Some(Predicate::Compare {
+            column: column.to_owned(),
+            op: CmpOp::Gt,
+            value: v.clone(),
+        }),
+    };
+    let upper = match &range.upper {
+        KeyBound::Unbounded => None,
+        KeyBound::Included(v) => Some(Predicate::Compare {
+            column: column.to_owned(),
+            op: CmpOp::Le,
+            value: v.clone(),
+        }),
+        KeyBound::Excluded(v) => Some(Predicate::Compare {
+            column: column.to_owned(),
+            op: CmpOp::Lt,
+            value: v.clone(),
+        }),
+    };
+
+    let non_null = match (lower, upper) {
+        (None, None) => {
+            if range.include_nulls || !nullable {
+                return Predicate::True;
+            }
+            return Predicate::Not(Box::new(Predicate::IsNull {
+                column: column.to_owned(),
+            }));
+        }
+        (Some(a), Some(b)) => Predicate::And(vec![a, b]),
+        (Some(a), None) | (None, Some(a)) => a,
+    };
+
+    if range.include_nulls && nullable {
+        Predicate::Or(vec![
+            non_null,
+            Predicate::IsNull {
+                column: column.to_owned(),
+            },
+        ])
+    } else {
+        non_null
+    }
 }
 
 #[cfg(test)]
