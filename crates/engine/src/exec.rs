@@ -124,7 +124,7 @@ impl Source for SlotSource {
     async fn init_global(
         &self,
         slots: &[SlotValue],
-        _target_workers: usize,
+        _worker_count: usize,
     ) -> EngineResult<Self::Global> {
         let batches = self.slot.get(slots)?.as_batches()?;
         let mut slices = Vec::new();
@@ -142,7 +142,7 @@ impl Source for SlotSource {
         })
     }
 
-    fn init_local(&self, _global: &Self::Global) -> Self::Local {}
+    fn init_local(&self, _global: &Self::Global, _worker_id: usize) -> Self::Local {}
 
     async fn next(
         &self,
@@ -222,6 +222,12 @@ pub enum SinkResult {
     Finished,
 }
 
+/// Pull-based pipeline source driven by [`drive_async`].
+///
+/// `drive_async` calls [`Source::init_global`] once with the exact `worker_count` (`>= 1`) it will
+/// spawn, then calls [`Source::init_local`] once per worker with a unique `worker_id` in
+/// `0..worker_count` (possibly concurrently and in arbitrary order). Completed worker locals are
+/// later combined into the sink in strict `0..worker_count` order.
 pub trait Source: Send + Sync + 'static {
     type Global: Send + Sync + 'static;
     type Local: Send + 'static;
@@ -229,9 +235,9 @@ pub trait Source: Send + Sync + 'static {
     fn init_global(
         &self,
         slots: &[SlotValue],
-        target_workers: usize,
+        worker_count: usize,
     ) -> impl Future<Output = EngineResult<Self::Global>> + Send;
-    fn init_local(&self, global: &Self::Global) -> Self::Local;
+    fn init_local(&self, global: &Self::Global, worker_id: usize) -> Self::Local;
     fn next(
         &self,
         global: &Self::Global,
@@ -280,12 +286,12 @@ impl Source for EmptySource {
     async fn init_global(
         &self,
         _slots: &[SlotValue],
-        _target_workers: usize,
+        _worker_count: usize,
     ) -> EngineResult<Self::Global> {
         Ok(())
     }
 
-    fn init_local(&self, _global: &Self::Global) -> Self::Local {}
+    fn init_local(&self, _global: &Self::Global, _worker_id: usize) -> Self::Local {}
 
     async fn next(
         &self,
@@ -541,20 +547,25 @@ struct SharedPipeline<S: Source, O: Operator, K: Sink> {
 
 impl<S: Source, O: Operator, K: Sink> SharedPipeline<S, O, K> {
     fn stop(&self) {
-        self.stopped.store(true, Ordering::Release);
-        self.source.cancel(&self.source_global);
+        if !self.stopped.swap(true, Ordering::AcqRel) {
+            self.source.cancel(&self.source_global);
+        }
     }
 }
 
 struct WorkerGroup<'a, S: Source, O: Operator, K: Sink> {
     shared: &'a SharedPipeline<S, O, K>,
-    join_set: JoinSet<EngineResult<K::Local>>,
+    join_set: JoinSet<EngineResult<(usize, K::Local)>>,
+    aborted: bool,
 }
 
 impl<S: Source, O: Operator, K: Sink> WorkerGroup<'_, S, O, K> {
     fn abort(&mut self) {
-        self.shared.stop();
-        self.join_set.abort_all();
+        if !self.aborted {
+            self.aborted = true;
+            self.shared.stop();
+            self.join_set.abort_all();
+        }
     }
 }
 
@@ -567,7 +578,7 @@ impl<S: Source, O: Operator, K: Sink> Drop for WorkerGroup<'_, S, O, K> {
 }
 
 enum WorkerOutcome<L> {
-    Ok(Vec<L>),
+    Ok(Vec<Option<L>>),
     Err(EngineError),
     Panic(Box<dyn Any + Send>),
 }
@@ -601,21 +612,30 @@ pub async fn drive_async<S: Source, O: Operator, K: Sink>(
         let mut group = WorkerGroup {
             shared: &shared,
             join_set: JoinSet::new(),
+            aborted: false,
         };
-        for _ in 0..worker_count {
+        for worker_id in 0..worker_count {
             let shared = shared.clone();
             group.join_set.spawn_on(
-                async move { PipelineWorker::new(&shared).run().await },
+                async move {
+                    let local = PipelineWorker::new(&shared, worker_id).run().await?;
+                    Ok((worker_id, local))
+                },
                 runtime.handle(),
             );
         }
 
-        let mut outcome = WorkerOutcome::Ok(Vec::with_capacity(worker_count));
+        let mut locals = Vec::with_capacity(worker_count);
+        locals.resize_with(worker_count, || None);
+        let mut outcome = WorkerOutcome::Ok(locals);
         while let Some(joined) = group.join_set.join_next().await {
             match joined {
-                Ok(Ok(local)) => {
+                Ok(Ok((worker_id, local))) => {
                     if let WorkerOutcome::Ok(locals) = &mut outcome {
-                        locals.push(local);
+                        assert!(
+                            locals[worker_id].replace(local).is_none(),
+                            "duplicate completion for worker {worker_id}"
+                        );
                     }
                 }
                 Ok(Err(err)) => {
@@ -657,6 +677,7 @@ pub async fn drive_async<S: Source, O: Operator, K: Sink>(
     finalize.spawn_on(
         async move {
             for local in locals {
+                let local = local.expect("every spawned worker completed");
                 sink.combine(&mut sink_global, local)?;
             }
             sink.finalize(sink_global)
@@ -684,8 +705,8 @@ struct PipelineWorker<'a, S: Source, O: Operator, K: Sink> {
 }
 
 impl<'a, S: Source, O: Operator, K: Sink> PipelineWorker<'a, S, O, K> {
-    fn new(shared: &'a SharedPipeline<S, O, K>) -> Self {
-        let source_local = shared.source.init_local(&shared.source_global);
+    fn new(shared: &'a SharedPipeline<S, O, K>, worker_id: usize) -> Self {
+        let source_local = shared.source.init_local(&shared.source_global, worker_id);
         let op_locals = shared
             .operators
             .iter()

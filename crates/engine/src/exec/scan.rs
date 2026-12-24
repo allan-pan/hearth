@@ -54,7 +54,7 @@ impl Source for ScanSource {
     async fn init_global(
         &self,
         _slots: &[SlotValue],
-        target_workers: usize,
+        worker_count: usize,
     ) -> EngineResult<Self::Global> {
         Ok(stream::scan_parallel_async(
             &self.runtime,
@@ -62,12 +62,12 @@ impl Source for ScanSource {
             &self.projection,
             &self.predicate,
             self.limit,
-            target_workers,
+            worker_count,
         )
         .await?)
     }
 
-    fn init_local(&self, global: &Self::Global) -> Self::Local {
+    fn init_local(&self, global: &Self::Global, _worker_id: usize) -> Self::Local {
         global.worker()
     }
 
@@ -147,7 +147,7 @@ mod tests {
         let source = ScanSource::all_columns("people", runtime.clone(), snapshot);
         let mut ids = runtime.handle().block_on(async {
             let global = source.init_global(&[], 1).await.unwrap();
-            let mut local = source.init_local(&global);
+            let mut local = source.init_local(&global, 0);
             let mut ids = Vec::new();
             while let Some(batch) = source.next(&global, &mut local).await.unwrap() {
                 assert_eq!(batch.schema(), schema);
@@ -196,7 +196,7 @@ mod tests {
             .handle()
             .block_on(async {
                 let global = source.init_global(&[], 1).await.unwrap();
-                let mut local = source.init_local(&global);
+                let mut local = source.init_local(&global, 0);
                 source.next(&global, &mut local).await
             })
             .unwrap()
@@ -236,7 +236,7 @@ mod tests {
         assert!(matches!(
             runtime.handle().block_on(async {
                 let global = source.init_global(&[], 1).await?;
-                let mut local = source.init_local(&global);
+                let mut local = source.init_local(&global, 0);
                 source.next(&global, &mut local).await
             }),
             Err(EngineError::Storage(_))
@@ -262,10 +262,10 @@ mod tests {
         let mut ids = runtime.handle().block_on(async {
             let global = Arc::new(source.init_global(&[], 4).await.unwrap());
             let mut join_set = tokio::task::JoinSet::new();
-            for _ in 0..4 {
+            for worker_id in 0..4 {
                 let source = source.clone();
                 let global = global.clone();
-                let mut local = source.init_local(&global);
+                let mut local = source.init_local(&global, worker_id);
                 join_set.spawn(async move {
                     let mut out = Vec::new();
                     while let Some(batch) = source.next(&global, &mut local).await.unwrap() {
@@ -308,7 +308,7 @@ mod tests {
 
         runtime.handle().block_on(async {
             let global = source.init_global(&[], 1).await.unwrap();
-            let mut local = source.init_local(&global);
+            let mut local = source.init_local(&global, 0);
             assert!(source.next(&global, &mut local).await.unwrap().is_some());
             source.cancel(&global);
             assert!(source.next(&global, &mut local).await.unwrap().is_none());

@@ -39,11 +39,11 @@ impl Source for ThreadRecordingSource {
     type Global = ();
     type Local = ();
 
-    async fn init_global(&self, _slots: &[SlotValue], _target_workers: usize) -> EngineResult<()> {
+    async fn init_global(&self, _slots: &[SlotValue], _worker_count: usize) -> EngineResult<()> {
         Ok(())
     }
 
-    fn init_local(&self, _global: &()) {}
+    fn init_local(&self, _global: &(), _worker_id: usize) {}
 
     async fn next(&self, _global: &(), _local: &mut ()) -> EngineResult<Option<RecordBatch>> {
         if self.cursor.fetch_add(1, Ordering::Relaxed) >= self.total {
@@ -169,7 +169,7 @@ impl Drop for DropGuard {
 
 struct StallingSource {
     started: Arc<Barrier>,
-    cancelled: Arc<AtomicBool>,
+    cancel_calls: Arc<AtomicUsize>,
     dropped_workers: Arc<AtomicUsize>,
     all_dropped: Arc<Mutex<Option<oneshot::Sender<()>>>>,
     expected_workers: usize,
@@ -181,11 +181,11 @@ impl Source for StallingSource {
     type Global = ();
     type Local = DropGuard;
 
-    async fn init_global(&self, _slots: &[SlotValue], _target_workers: usize) -> EngineResult<()> {
+    async fn init_global(&self, _slots: &[SlotValue], _worker_count: usize) -> EngineResult<()> {
         Ok(())
     }
 
-    fn init_local(&self, _global: &()) -> DropGuard {
+    fn init_local(&self, _global: &(), _worker_id: usize) -> DropGuard {
         DropGuard {
             counter: self.dropped_workers.clone(),
             expected: self.expected_workers,
@@ -208,7 +208,7 @@ impl Source for StallingSource {
     }
 
     fn cancel(&self, _global: &()) {
-        self.cancelled.store(true, Ordering::SeqCst);
+        self.cancel_calls.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -217,12 +217,12 @@ fn dropping_drive_async_future_cancels_source_and_aborts_workers() {
     for workers in [1, 3] {
         let rt = Arc::new(StorageRuntime::new(workers).unwrap());
         let started = Arc::new(Barrier::new(workers + 1));
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel_calls = Arc::new(AtomicUsize::new(0));
         let dropped_workers = Arc::new(AtomicUsize::new(0));
         let (done_tx, done_rx) = oneshot::channel();
         let source = StallingSource {
             started: started.clone(),
-            cancelled: cancelled.clone(),
+            cancel_calls: cancel_calls.clone(),
             dropped_workers: dropped_workers.clone(),
             all_dropped: Arc::new(Mutex::new(Some(done_tx))),
             expected_workers: workers,
@@ -249,7 +249,7 @@ fn dropping_drive_async_future_cancels_source_and_aborts_workers() {
             done_rx.await.unwrap();
         });
 
-        assert!(cancelled.load(Ordering::SeqCst));
+        assert_eq!(cancel_calls.load(Ordering::SeqCst), 1);
         assert_eq!(dropped_workers.load(Ordering::SeqCst), workers);
     }
 }
@@ -259,12 +259,12 @@ fn worker_error_aborts_stalled_siblings_immediately() {
     let workers = 3;
     let rt = StorageRuntime::new(workers).unwrap();
     let started = Arc::new(Barrier::new(workers));
-    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancel_calls = Arc::new(AtomicUsize::new(0));
     let dropped_workers = Arc::new(AtomicUsize::new(0));
     let (done_tx, done_rx) = oneshot::channel();
     let source = StallingSource {
         started,
-        cancelled: cancelled.clone(),
+        cancel_calls: cancel_calls.clone(),
         dropped_workers: dropped_workers.clone(),
         all_dropped: Arc::new(Mutex::new(Some(done_tx))),
         expected_workers: workers,
@@ -288,7 +288,7 @@ fn worker_error_aborts_stalled_siblings_immediately() {
     });
 
     assert!(matches!(err, EngineError::Execution(msg) if msg == "sibling error"));
-    assert!(cancelled.load(Ordering::SeqCst));
+    assert_eq!(cancel_calls.load(Ordering::SeqCst), 1);
     assert_eq!(dropped_workers.load(Ordering::SeqCst), workers);
 }
 
@@ -298,21 +298,21 @@ struct TestParallelSource {
     panic_indices: Vec<usize>,
     fail_indices: Vec<usize>,
     barrier: Option<Arc<Barrier>>,
-    cancelled: Arc<AtomicBool>,
+    cancel_calls: Arc<AtomicUsize>,
 }
 
 impl Source for TestParallelSource {
     type Global = ();
     type Local = ();
 
-    async fn init_global(&self, _slots: &[SlotValue], _target_workers: usize) -> EngineResult<()> {
+    async fn init_global(&self, _slots: &[SlotValue], _worker_count: usize) -> EngineResult<()> {
         Ok(())
     }
 
-    fn init_local(&self, _global: &()) {}
+    fn init_local(&self, _global: &(), _worker_id: usize) {}
 
     async fn next(&self, _global: &(), _local: &mut ()) -> EngineResult<Option<RecordBatch>> {
-        if self.cancelled.load(Ordering::Acquire) {
+        if self.cancel_calls.load(Ordering::Acquire) > 0 {
             return Ok(None);
         }
         let idx = self.cursor.fetch_add(1, Ordering::Relaxed);
@@ -329,7 +329,7 @@ impl Source for TestParallelSource {
     }
 
     fn cancel(&self, _global: &()) {
-        self.cancelled.store(true, Ordering::Release);
+        self.cancel_calls.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -383,7 +383,7 @@ fn drive_parallel_combines_results_across_workers() {
         panic_indices: Vec::new(),
         fail_indices: Vec::new(),
         barrier: None,
-        cancelled: Arc::new(AtomicBool::new(false)),
+        cancel_calls: Arc::new(AtomicUsize::new(0)),
     };
     let out = rt
         .handle()
@@ -408,14 +408,14 @@ fn drive_parallel_combines_results_across_workers() {
 fn drive_parallel_early_finish_cancels_source_and_stops() {
     let rt = StorageRuntime::new(4).unwrap();
     let batches: Vec<RecordBatch> = (0..100).map(|i| int_batch(&[i])).collect();
-    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancel_calls = Arc::new(AtomicUsize::new(0));
     let source = TestParallelSource {
         batches,
         cursor: AtomicUsize::new(0),
         panic_indices: Vec::new(),
         fail_indices: Vec::new(),
         barrier: None,
-        cancelled: cancelled.clone(),
+        cancel_calls: cancel_calls.clone(),
     };
     let ops = vec![PhysicalOperator::Limit(LimitOp {
         skip: 0,
@@ -426,7 +426,7 @@ fn drive_parallel_early_finish_cancels_source_and_stops() {
         .block_on(drive_async(source, ops, CollectSink, &[], &rt, 4))
         .unwrap();
 
-    assert!(cancelled.load(Ordering::Acquire));
+    assert_eq!(cancel_calls.load(Ordering::SeqCst), 1);
     assert_eq!(collect_values(&out).len(), 3);
 }
 
@@ -434,7 +434,7 @@ fn drive_parallel_early_finish_cancels_source_and_stops() {
 fn drive_parallel_error_cancels_source_and_skips_combine_and_finalize() {
     let rt = StorageRuntime::new(4).unwrap();
     let batches: Vec<RecordBatch> = (0..20).map(|i| int_batch(&[i])).collect();
-    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancel_calls = Arc::new(AtomicUsize::new(0));
     let combined = Arc::new(AtomicBool::new(false));
     let finalized = Arc::new(AtomicBool::new(false));
     let source = TestParallelSource {
@@ -443,7 +443,7 @@ fn drive_parallel_error_cancels_source_and_skips_combine_and_finalize() {
         panic_indices: Vec::new(),
         fail_indices: vec![2],
         barrier: None,
-        cancelled: cancelled.clone(),
+        cancel_calls: cancel_calls.clone(),
     };
     let sink = TrackingSink {
         combined: combined.clone(),
@@ -462,7 +462,7 @@ fn drive_parallel_error_cancels_source_and_skips_combine_and_finalize() {
         ))
         .unwrap_err();
     assert!(matches!(err, EngineError::Execution(msg) if msg == "boom at 2"));
-    assert!(cancelled.load(Ordering::Acquire));
+    assert_eq!(cancel_calls.load(Ordering::SeqCst), 1);
     assert!(!combined.load(Ordering::SeqCst));
     assert!(!finalized.load(Ordering::SeqCst));
 }
@@ -470,14 +470,14 @@ fn drive_parallel_error_cancels_source_and_skips_combine_and_finalize() {
 #[test]
 fn drive_parallel_double_panic_and_error_unwinds_cleanly_and_keeps_runtime_healthy() {
     let rt = StorageRuntime::new(4).unwrap();
-    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancel_calls = Arc::new(AtomicUsize::new(0));
     let source = TestParallelSource {
         batches: (0..20).map(|i| int_batch(&[i])).collect(),
         cursor: AtomicUsize::new(0),
         panic_indices: vec![0, 1],
         fail_indices: vec![2],
         barrier: Some(Arc::new(Barrier::new(4))),
-        cancelled: cancelled.clone(),
+        cancel_calls: cancel_calls.clone(),
     };
 
     let panicked = catch_unwind(AssertUnwindSafe(|| {
@@ -500,7 +500,7 @@ fn drive_parallel_double_panic_and_error_unwinds_cleanly_and_keeps_runtime_healt
         msg == "worker panic at 0" || msg == "worker panic at 1",
         "unexpected panic: {msg}"
     );
-    assert!(cancelled.load(Ordering::Acquire));
+    assert_eq!(cancel_calls.load(Ordering::SeqCst), 1);
 
     let healthy = TestParallelSource {
         batches: vec![int_batch(&[42])],
@@ -508,7 +508,7 @@ fn drive_parallel_double_panic_and_error_unwinds_cleanly_and_keeps_runtime_healt
         panic_indices: Vec::new(),
         fail_indices: Vec::new(),
         barrier: None,
-        cancelled: Arc::new(AtomicBool::new(false)),
+        cancel_calls: Arc::new(AtomicUsize::new(0)),
     };
     let out = rt
         .handle()
@@ -534,11 +534,11 @@ impl Source for CoopSource {
     type Global = ();
     type Local = ();
 
-    async fn init_global(&self, _slots: &[SlotValue], _target_workers: usize) -> EngineResult<()> {
+    async fn init_global(&self, _slots: &[SlotValue], _worker_count: usize) -> EngineResult<()> {
         Ok(())
     }
 
-    fn init_local(&self, _global: &()) {}
+    fn init_local(&self, _global: &(), _worker_id: usize) {}
 
     async fn next(&self, _global: &(), _local: &mut ()) -> EngineResult<Option<RecordBatch>> {
         let idx = self.processed.fetch_add(1, Ordering::SeqCst);
@@ -599,4 +599,94 @@ fn tight_in_memory_pipeline_yields_cooperatively_to_sibling_tasks() {
         seen_mid_pipeline < total,
         "expected sibling task to run before all {total} batches finished, observed {seen_mid_pipeline}"
     );
+}
+
+struct ReverseOrderLocal {
+    worker_id: usize,
+    emitted: bool,
+    gate: Option<oneshot::Receiver<()>>,
+    release: Option<oneshot::Sender<()>>,
+}
+
+impl Drop for ReverseOrderLocal {
+    fn drop(&mut self) {
+        if let Some(tx) = self.release.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+struct ReverseOrderSource {
+    /// Each worker `w` takes its `(gate, release)` in `init_local`, awaits `gate` before emitting
+    /// its own `worker_id`, and notifies `release` when its worker local drops as `run()` exits —
+    /// forcing completion in reverse worker order `worker_count - 1, ..., 1, 0`.
+    gates: Vec<Mutex<Option<oneshot::Receiver<()>>>>,
+    releases: Vec<Mutex<Option<oneshot::Sender<()>>>>,
+}
+
+impl Source for ReverseOrderSource {
+    type Global = ();
+    type Local = ReverseOrderLocal;
+
+    async fn init_global(&self, _slots: &[SlotValue], _worker_count: usize) -> EngineResult<()> {
+        Ok(())
+    }
+
+    fn init_local(&self, _global: &(), worker_id: usize) -> Self::Local {
+        ReverseOrderLocal {
+            worker_id,
+            emitted: false,
+            gate: self.gates[worker_id].lock().unwrap().take(),
+            release: self.releases[worker_id].lock().unwrap().take(),
+        }
+    }
+
+    async fn next(
+        &self,
+        _global: &(),
+        local: &mut Self::Local,
+    ) -> EngineResult<Option<RecordBatch>> {
+        if local.emitted {
+            return Ok(None);
+        }
+        if let Some(rx) = local.gate.take() {
+            rx.await.unwrap();
+        }
+        local.emitted = true;
+        Ok(Some(int_batch(&[local.worker_id as i64])))
+    }
+}
+
+#[test]
+fn drive_async_passes_worker_ids_and_combines_in_index_order() {
+    let workers = 4;
+    for threads in [1, workers] {
+        let rt = StorageRuntime::new(threads).unwrap();
+
+        let gates: Vec<Mutex<Option<oneshot::Receiver<()>>>> =
+            (0..workers).map(|_| Mutex::new(None)).collect();
+        let releases: Vec<Mutex<Option<oneshot::Sender<()>>>> =
+            (0..workers).map(|_| Mutex::new(None)).collect();
+        // Chain worker 3 -> releases worker 2 -> releases worker 1 -> releases worker 0.
+        for w in 0..(workers - 1) {
+            let (tx, rx) = oneshot::channel();
+            *gates[w].lock().unwrap() = Some(rx);
+            *releases[w + 1].lock().unwrap() = Some(tx);
+        }
+
+        let source = ReverseOrderSource { gates, releases };
+        let out = rt
+            .handle()
+            .block_on(drive_async::<_, PhysicalOperator, _>(
+                source,
+                Vec::new(),
+                CollectSink,
+                &[],
+                &rt,
+                workers,
+            ))
+            .unwrap();
+
+        assert_eq!(collect_values(&out), vec![0, 1, 2, 3]);
+    }
 }

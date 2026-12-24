@@ -65,10 +65,10 @@ impl Source for CountingSource {
     type Global = ();
     type Local = usize;
 
-    async fn init_global(&self, _slots: &[SlotValue], _target_workers: usize) -> EngineResult<()> {
+    async fn init_global(&self, _slots: &[SlotValue], _worker_count: usize) -> EngineResult<()> {
         Ok(())
     }
-    fn init_local(&self, _global: &()) -> usize {
+    fn init_local(&self, _global: &(), _worker_id: usize) -> usize {
         0
     }
     async fn next(&self, _global: &(), index: &mut usize) -> EngineResult<Option<RecordBatch>> {
