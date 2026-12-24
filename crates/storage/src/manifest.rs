@@ -9,9 +9,9 @@ use arrow::datatypes::SchemaRef;
 use arrow::ipc::reader::StreamReader;
 use arrow::ipc::writer::StreamWriter;
 
+use crate::codec::{PayloadReader, PayloadWriter};
 use crate::error::{StorageError, StorageResult};
 use crate::table::{ColumnStats, TableFile, TableSpec};
-use crate::value::Literal;
 
 const MANIFEST_FILENAME: &str = "manifest.log";
 const FRAME_HEADER_LEN: usize = 8;
@@ -19,14 +19,6 @@ const FRAME_HEADER_LEN: usize = 8;
 const TAG_INIT: u8 = 0x01;
 const TAG_ADD_FILE: u8 = 0x02;
 const TAG_REMOVE_FILE: u8 = 0x03;
-
-const LITERAL_NONE: u8 = 0;
-const LITERAL_INT32: u8 = 1;
-const LITERAL_INT64: u8 = 2;
-const LITERAL_UTF8: u8 = 3;
-const LITERAL_DATE32: u8 = 4;
-const LITERAL_DECIMAL128: u8 = 5;
-const LITERAL_TIMESTAMP_NANOS: u8 = 6;
 
 enum ManifestRecord {
     Init(TableSpec),
@@ -287,144 +279,6 @@ fn decode_record(payload: &[u8], dir: &Path) -> StorageResult<ManifestRecord> {
     Ok(record)
 }
 
-struct PayloadWriter {
-    bytes: Vec<u8>,
-}
-
-impl PayloadWriter {
-    fn new() -> Self {
-        Self { bytes: Vec::new() }
-    }
-
-    fn write_u8(&mut self, value: u8) {
-        self.bytes.push(value);
-    }
-
-    fn write_i8(&mut self, value: i8) {
-        self.bytes.extend_from_slice(&value.to_le_bytes());
-    }
-
-    fn write_u32(&mut self, value: u32) {
-        self.bytes.extend_from_slice(&value.to_le_bytes());
-    }
-
-    fn write_u64(&mut self, value: u64) {
-        self.bytes.extend_from_slice(&value.to_le_bytes());
-    }
-
-    fn write_i32(&mut self, value: i32) {
-        self.bytes.extend_from_slice(&value.to_le_bytes());
-    }
-
-    fn write_i64(&mut self, value: i64) {
-        self.bytes.extend_from_slice(&value.to_le_bytes());
-    }
-
-    fn write_i128(&mut self, value: i128) {
-        self.bytes.extend_from_slice(&value.to_le_bytes());
-    }
-
-    fn write_bytes(&mut self, bytes: &[u8]) -> StorageResult<()> {
-        let len = u32::try_from(bytes.len())
-            .map_err(|_| StorageError::Internal("manifest field exceeds u32 length".into()))?;
-        self.write_u32(len);
-        self.bytes.extend_from_slice(bytes);
-        Ok(())
-    }
-
-    fn write_str(&mut self, value: &str) -> StorageResult<()> {
-        self.write_bytes(value.as_bytes())
-    }
-
-    fn into_bytes(self) -> Vec<u8> {
-        self.bytes
-    }
-}
-
-struct PayloadReader<'a> {
-    remaining: &'a [u8],
-}
-
-impl<'a> PayloadReader<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { remaining: bytes }
-    }
-
-    fn take(&mut self, len: usize) -> StorageResult<&'a [u8]> {
-        let (head, tail) = self
-            .remaining
-            .split_at_checked(len)
-            .ok_or_else(|| StorageError::Internal("truncated manifest payload".into()))?;
-        self.remaining = tail;
-        Ok(head)
-    }
-
-    fn read_array<const N: usize>(&mut self) -> StorageResult<[u8; N]> {
-        Ok(self.take(N)?.try_into().unwrap())
-    }
-
-    fn read_u8(&mut self) -> StorageResult<u8> {
-        Ok(self.read_array::<1>()?[0])
-    }
-
-    fn read_i8(&mut self) -> StorageResult<i8> {
-        Ok(i8::from_le_bytes(self.read_array::<1>()?))
-    }
-
-    fn read_u32(&mut self) -> StorageResult<u32> {
-        Ok(u32::from_le_bytes(self.read_array::<4>()?))
-    }
-
-    fn read_u64(&mut self) -> StorageResult<u64> {
-        Ok(u64::from_le_bytes(self.read_array::<8>()?))
-    }
-
-    fn read_i32(&mut self) -> StorageResult<i32> {
-        Ok(i32::from_le_bytes(self.read_array::<4>()?))
-    }
-
-    fn read_i64(&mut self) -> StorageResult<i64> {
-        Ok(i64::from_le_bytes(self.read_array::<8>()?))
-    }
-
-    fn read_i128(&mut self) -> StorageResult<i128> {
-        Ok(i128::from_le_bytes(self.read_array::<16>()?))
-    }
-
-    fn read_bytes(&mut self) -> StorageResult<&'a [u8]> {
-        let len = self.read_u32()? as usize;
-        self.take(len)
-    }
-
-    fn read_str(&mut self) -> StorageResult<String> {
-        let bytes = self.read_bytes()?;
-        std::str::from_utf8(bytes)
-            .map(str::to_owned)
-            .map_err(|_| StorageError::Internal("invalid utf-8 in manifest".into()))
-    }
-
-    fn read_list<T>(
-        &mut self,
-        mut read_item: impl FnMut(&mut Self) -> StorageResult<T>,
-    ) -> StorageResult<Vec<T>> {
-        let count = self.read_u32()? as usize;
-        let mut items = Vec::with_capacity(count.min(self.remaining.len()));
-        for _ in 0..count {
-            items.push(read_item(self)?);
-        }
-        Ok(items)
-    }
-
-    fn finish(self) -> StorageResult<()> {
-        if !self.remaining.is_empty() {
-            return Err(StorageError::Internal(
-                "unexpected trailing bytes in manifest payload".into(),
-            ));
-        }
-        Ok(())
-    }
-}
-
 fn encode_schema(schema: &SchemaRef) -> StorageResult<Vec<u8>> {
     let mut stream_writer = StreamWriter::try_new(Vec::new(), schema.as_ref())
         .map_err(|e| StorageError::Internal(format!("failed to create IPC writer: {e}")))?;
@@ -442,75 +296,19 @@ fn decode_schema(bytes: &[u8]) -> StorageResult<SchemaRef> {
     Ok(stream_reader.schema())
 }
 
-fn write_opt_literal(writer: &mut PayloadWriter, literal: Option<&Literal>) -> StorageResult<()> {
-    match literal {
-        None => writer.write_u8(LITERAL_NONE),
-        Some(Literal::Int32(v)) => {
-            writer.write_u8(LITERAL_INT32);
-            writer.write_i32(*v);
-        }
-        Some(Literal::Int64(v)) => {
-            writer.write_u8(LITERAL_INT64);
-            writer.write_i64(*v);
-        }
-        Some(Literal::Utf8(s)) => {
-            writer.write_u8(LITERAL_UTF8);
-            writer.write_str(s)?;
-        }
-        Some(Literal::Date32(days)) => {
-            writer.write_u8(LITERAL_DATE32);
-            writer.write_i32(*days);
-        }
-        Some(Literal::Decimal128 {
-            value,
-            precision,
-            scale,
-        }) => {
-            writer.write_u8(LITERAL_DECIMAL128);
-            writer.write_i128(*value);
-            writer.write_u8(*precision);
-            writer.write_i8(*scale);
-        }
-        Some(Literal::TimestampNanos(nanos)) => {
-            writer.write_u8(LITERAL_TIMESTAMP_NANOS);
-            writer.write_i64(*nanos);
-        }
-    }
-    Ok(())
-}
-
-fn read_opt_literal(reader: &mut PayloadReader<'_>) -> StorageResult<Option<Literal>> {
-    match reader.read_u8()? {
-        LITERAL_NONE => Ok(None),
-        LITERAL_INT32 => Ok(Some(Literal::Int32(reader.read_i32()?))),
-        LITERAL_INT64 => Ok(Some(Literal::Int64(reader.read_i64()?))),
-        LITERAL_UTF8 => Ok(Some(Literal::Utf8(reader.read_str()?))),
-        LITERAL_DATE32 => Ok(Some(Literal::Date32(reader.read_i32()?))),
-        LITERAL_DECIMAL128 => Ok(Some(Literal::Decimal128 {
-            value: reader.read_i128()?,
-            precision: reader.read_u8()?,
-            scale: reader.read_i8()?,
-        })),
-        LITERAL_TIMESTAMP_NANOS => Ok(Some(Literal::TimestampNanos(reader.read_i64()?))),
-        tag => Err(StorageError::Internal(format!(
-            "invalid literal tag in manifest: {tag}"
-        ))),
-    }
-}
-
 fn write_stats(writer: &mut PayloadWriter, stats: &ColumnStats) -> StorageResult<()> {
     writer.write_str(&stats.name)?;
     writer.write_u64(stats.null_count);
-    write_opt_literal(writer, stats.min.as_ref())?;
-    write_opt_literal(writer, stats.max.as_ref())?;
+    writer.write_opt_literal(stats.min.as_ref())?;
+    writer.write_opt_literal(stats.max.as_ref())?;
     Ok(())
 }
 
 fn read_stats(reader: &mut PayloadReader<'_>) -> StorageResult<ColumnStats> {
     let name = reader.read_str()?;
     let null_count = reader.read_u64()?;
-    let min = read_opt_literal(reader)?;
-    let max = read_opt_literal(reader)?;
+    let min = reader.read_opt_literal()?;
+    let max = reader.read_opt_literal()?;
     Ok(ColumnStats {
         name,
         min,
@@ -522,13 +320,7 @@ fn read_stats(reader: &mut PayloadReader<'_>) -> StorageResult<ColumnStats> {
 fn write_spec(writer: &mut PayloadWriter, spec: &TableSpec) -> StorageResult<()> {
     let schema_ipc = encode_schema(spec.schema())?;
     writer.write_bytes(&schema_ipc)?;
-    let count = u32::try_from(spec.sort_key().len())
-        .map_err(|_| StorageError::Internal("sort_key length exceeds u32".into()))?;
-    writer.write_u32(count);
-    for col in spec.sort_key() {
-        writer.write_str(col)?;
-    }
-    Ok(())
+    writer.write_list(spec.sort_key(), |w, col| w.write_str(col))
 }
 
 fn read_spec(reader: &mut PayloadReader<'_>) -> StorageResult<TableSpec> {
@@ -542,13 +334,7 @@ fn write_file(writer: &mut PayloadWriter, file: &TableFile) -> StorageResult<()>
     writer.write_u64(file.id);
     writer.write_u64(file.row_count);
     writer.write_u64(file.size_bytes);
-    let count = u32::try_from(file.stats.len())
-        .map_err(|_| StorageError::Internal("stats count exceeds u32".into()))?;
-    writer.write_u32(count);
-    for stat in &file.stats {
-        write_stats(writer, stat)?;
-    }
-    Ok(())
+    writer.write_list(&file.stats, write_stats)
 }
 
 fn read_file(reader: &mut PayloadReader<'_>, dir: &Path) -> StorageResult<TableFile> {
@@ -573,6 +359,7 @@ mod tests {
     use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 
     use super::*;
+    use crate::value::Literal;
 
     fn sample_spec() -> TableSpec {
         let schema = Arc::new(Schema::new(vec![

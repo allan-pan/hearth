@@ -17,6 +17,7 @@ pub mod table;
 pub mod value;
 pub mod write;
 
+pub(crate) mod codec;
 pub(crate) mod manifest;
 mod mem_filter;
 mod pushdown;
