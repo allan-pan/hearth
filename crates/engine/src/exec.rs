@@ -26,6 +26,7 @@ mod result;
 mod scan;
 mod sort;
 mod streaming_agg;
+mod streaming_asof;
 #[cfg(test)]
 mod tests;
 
@@ -44,6 +45,12 @@ pub use sort::{SortSink, TopNSink};
 )]
 pub use streaming_agg::StreamingAggMode;
 pub use streaming_agg::StreamingAggregateSink;
+pub use streaming_asof::StreamingAsofSource;
+#[cfg_attr(
+    not(test),
+    expect(unused_imports, reason = "wired by physical planner")
+)]
+pub use streaming_asof::{AsofInputOp, AsofScanInput, StreamingAsofMode};
 
 const DEFAULT_BATCH_SIZE: usize = 8_192;
 
@@ -313,6 +320,8 @@ pub enum PhysicalSource {
     Scan(ScanSource),
     #[cfg_attr(not(test), expect(dead_code, reason = "wired by physical planner"))]
     OrderedScan(OrderedScanSource),
+    #[cfg_attr(not(test), expect(dead_code, reason = "wired by physical planner"))]
+    StreamingAsof(Box<StreamingAsofSource>),
     Empty,
     Slot(SlotSource),
 }
@@ -337,7 +346,7 @@ impl PhysicalSource {
     fn read_slot(&self) -> Option<SlotId> {
         match self {
             Self::Slot(source) => Some(source.slot),
-            Self::Scan(_) | Self::OrderedScan(_) | Self::Empty => None,
+            Self::Scan(_) | Self::OrderedScan(_) | Self::StreamingAsof(_) | Self::Empty => None,
         }
     }
 }
@@ -379,7 +388,7 @@ impl Pipeline {
                 true
             }
             PhysicalSink::Collect(_) => match &self.source {
-                PhysicalSource::OrderedScan(_) => true,
+                PhysicalSource::OrderedScan(_) | PhysicalSource::StreamingAsof(_) => true,
                 PhysicalSource::Slot(slot) => {
                     upstream[slot.slot.0].produces_ordered(&upstream[..slot.slot.0])
                 }
@@ -395,6 +404,9 @@ impl Pipeline {
             // LimitOp shares a single global counter across workers, so an ordered pipeline with
             // Limit must stay single-worker to preserve global prefix semantics.
             PhysicalSource::OrderedScan(_) => !self.has_limit(),
+            PhysicalSource::StreamingAsof(source) => {
+                source.supports_parallel() && !self.has_limit()
+            }
             PhysicalSource::Empty => false,
             PhysicalSource::Slot(slot) => {
                 !(upstream[slot.slot.0].produces_ordered(&upstream[..slot.slot.0])
@@ -409,6 +421,7 @@ impl fmt::Display for PhysicalSource {
         match self {
             Self::Scan(scan) => write!(f, "{scan}"),
             Self::OrderedScan(scan) => write!(f, "{scan}"),
+            Self::StreamingAsof(asof) => write!(f, "{asof}"),
             Self::Empty => write!(f, "Empty"),
             Self::Slot(source) => write!(f, "SlotSource({})", source.slot),
         }
@@ -532,6 +545,9 @@ async fn run_async(
         }
         PhysicalSource::OrderedScan(source) => {
             run_sink_async(source, ops, pipeline.sink, slots, runtime, worker_count).await
+        }
+        PhysicalSource::StreamingAsof(source) => {
+            run_sink_async(*source, ops, pipeline.sink, slots, runtime, worker_count).await
         }
         PhysicalSource::Empty => {
             run_sink_async(

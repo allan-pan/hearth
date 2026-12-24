@@ -56,7 +56,6 @@ impl GroupTable {
         }
     }
 
-    #[cfg(test)]
     pub fn converter(&self) -> &GroupConverter {
         &self.converter
     }

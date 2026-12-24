@@ -4,7 +4,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, AsArray, BooleanArray, UInt32Array, new_null_array};
-use arrow::buffer::NullBuffer;
+use arrow::buffer::{NullBuffer, ScalarBuffer};
 use arrow::compute::{concat_batches, filter, filter_record_batch, take};
 use arrow::datatypes::{
     DataType, Date32Type, Int32Type, Int64Type, SchemaRef, TimestampNanosecondType, UInt32Type,
@@ -82,20 +82,20 @@ impl Partition {
     }
 }
 
-fn validate_asof_types(
-    probe_ts: &DataType,
-    index_ts: &DataType,
-    probe_keys: &[DataType],
-    index_keys: &[DataType],
+pub(crate) fn validate_asof_types(
+    left_ts: &DataType,
+    right_ts: &DataType,
+    left_keys: &[DataType],
+    right_keys: &[DataType],
 ) -> EngineResult<()> {
-    if probe_ts != index_ts {
+    if left_ts != right_ts {
         return Err(EngineError::Execution(format!(
-            "ASOF probe timestamp type {probe_ts} does not match index timestamp type {index_ts}"
+            "ASOF left timestamp type {left_ts} does not match right timestamp type {right_ts}"
         )));
     }
-    if probe_keys != index_keys {
+    if left_keys != right_keys {
         return Err(EngineError::Execution(format!(
-            "ASOF probe key types {probe_keys:?} do not match index key types {index_keys:?}"
+            "ASOF left key types {left_keys:?} do not match right key types {right_keys:?}"
         )));
     }
     Ok(())
@@ -132,31 +132,26 @@ impl AsofIndex {
         match_op: AsofMatchOp,
     ) -> EngineResult<UInt32Array> {
         let num_rows = probe_batch.num_rows();
-        let ts_array = eval::evaluate(left_ts, probe_batch)?.into_array(num_rows)?;
-        let timestamps = Timestamps::from_array(ts_array.as_ref())?;
-        let key_arrays = eval_keys(left_keys, probe_batch)?;
-        let valid = NullBuffer::union_many(
-            std::iter::once(ts_array.nulls()).chain(key_arrays.iter().map(|a| a.nulls())),
-        );
+        let side = eval_asof_side(probe_batch, left_ts, left_keys)?;
 
         let matches: UInt32Array = match &self.table {
             None => (0..num_rows)
                 .map(|i| {
-                    if valid.as_ref().is_some_and(|nb| nb.is_null(i)) {
+                    if side.valid.as_ref().is_some_and(|nb| nb.is_null(i)) {
                         return None;
                     }
-                    self.partitions[0].find(timestamps.value(i), match_op)
+                    self.partitions[0].find(side.timestamps.value(i), match_op)
                 })
                 .collect(),
             Some(table) => {
-                let rows = table.convert_columns(&key_arrays)?;
+                let rows = table.convert_columns(&side.key_arrays)?;
                 (0..num_rows)
                     .map(|i| {
-                        if valid.as_ref().is_some_and(|nb| nb.is_null(i)) {
+                        if side.valid.as_ref().is_some_and(|nb| nb.is_null(i)) {
                             return None;
                         }
                         let part_id = table.get(rows.row(i))? as usize;
-                        self.partitions[part_id].find(timestamps.value(i), match_op)
+                        self.partitions[part_id].find(side.timestamps.value(i), match_op)
                     })
                     .collect()
             }
@@ -263,12 +258,7 @@ impl Sink for AsofBuildSink {
             ));
         }
 
-        let ts_array = eval::evaluate(&self.right_ts, &right_batch)?.into_array(num_rows)?;
-        let timestamps = Timestamps::from_array(ts_array.as_ref())?;
-        let key_arrays = eval_keys(&self.right_keys, &right_batch)?;
-        let valid = NullBuffer::union_many(
-            std::iter::once(ts_array.nulls()).chain(key_arrays.iter().map(|a| a.nulls())),
-        );
+        let side = eval_asof_side(&right_batch, &self.right_ts, &self.right_keys)?;
 
         let mut table = self
             .converter
@@ -276,12 +266,12 @@ impl Sink for AsofBuildSink {
             .map(|c| GroupTable::with_converter(Arc::clone(c)));
         let rows = table
             .as_ref()
-            .map(|t| t.convert_columns(&key_arrays))
+            .map(|t| t.convert_columns(&side.key_arrays))
             .transpose()?;
 
         let mut partitions: Vec<Partition> = Vec::new();
         for i in 0..num_rows {
-            if valid.as_ref().is_some_and(|nb| nb.is_null(i)) {
+            if side.valid.as_ref().is_some_and(|nb| nb.is_null(i)) {
                 continue;
             }
             let part_id = match (&mut table, &rows) {
@@ -291,7 +281,7 @@ impl Sink for AsofBuildSink {
             if part_id == partitions.len() {
                 partitions.push(Partition::default());
             }
-            partitions[part_id].push(timestamps.value(i), i as u32);
+            partitions[part_id].push(side.timestamps.value(i), i as u32);
         }
         if partitions.is_empty() {
             return Ok(self.empty_index());
@@ -474,27 +464,36 @@ impl fmt::Display for AsofProbeOp {
     }
 }
 
-enum Timestamps<'a> {
-    I64(&'a [i64]),
-    I32(&'a [i32]),
+pub(crate) enum TimestampsBuffer {
+    I64(ScalarBuffer<i64>),
+    I32(ScalarBuffer<i32>),
 }
 
-impl<'a> Timestamps<'a> {
-    fn from_array(array: &'a dyn Array) -> EngineResult<Self> {
+impl TimestampsBuffer {
+    pub(crate) fn from_array(array: &dyn Array) -> EngineResult<Self> {
         match array.data_type() {
             dt if is_timestamp_nanos(dt) => Ok(Self::I64(
-                array.as_primitive::<TimestampNanosecondType>().values(),
+                array
+                    .as_primitive::<TimestampNanosecondType>()
+                    .values()
+                    .clone(),
             )),
-            DataType::Int64 => Ok(Self::I64(array.as_primitive::<Int64Type>().values())),
-            DataType::Int32 => Ok(Self::I32(array.as_primitive::<Int32Type>().values())),
-            DataType::Date32 => Ok(Self::I32(array.as_primitive::<Date32Type>().values())),
+            DataType::Int64 => Ok(Self::I64(
+                array.as_primitive::<Int64Type>().values().clone(),
+            )),
+            DataType::Int32 => Ok(Self::I32(
+                array.as_primitive::<Int32Type>().values().clone(),
+            )),
+            DataType::Date32 => Ok(Self::I32(
+                array.as_primitive::<Date32Type>().values().clone(),
+            )),
             other => Err(EngineError::Execution(format!(
                 "unsupported ASOF timestamp type {other}"
             ))),
         }
     }
 
-    fn value(&self, index: usize) -> i64 {
+    pub(crate) fn value(&self, index: usize) -> i64 {
         match self {
             Self::I64(s) => s[index],
             Self::I32(s) => i64::from(s[index]),
@@ -502,9 +501,30 @@ impl<'a> Timestamps<'a> {
     }
 }
 
-fn eval_keys(keys: &[Expr], batch: &RecordBatch) -> EngineResult<Vec<ArrayRef>> {
+pub(crate) struct EvaluatedAsofSide {
+    pub(crate) timestamps: TimestampsBuffer,
+    pub(crate) key_arrays: Vec<ArrayRef>,
+    pub(crate) valid: Option<NullBuffer>,
+}
+
+pub(crate) fn eval_asof_side(
+    batch: &RecordBatch,
+    ts_expr: &Expr,
+    key_exprs: &[Expr],
+) -> EngineResult<EvaluatedAsofSide> {
     let num_rows = batch.num_rows();
-    keys.iter()
+    let ts_array = eval::evaluate(ts_expr, batch)?.into_array(num_rows)?;
+    let timestamps = TimestampsBuffer::from_array(ts_array.as_ref())?;
+    let key_arrays: Vec<ArrayRef> = key_exprs
+        .iter()
         .map(|expr| eval::evaluate(expr, batch)?.into_array(num_rows))
-        .collect()
+        .collect::<EngineResult<_>>()?;
+    let valid = NullBuffer::union_many(
+        std::iter::once(ts_array.nulls()).chain(key_arrays.iter().map(|a| a.nulls())),
+    );
+    Ok(EvaluatedAsofSide {
+        timestamps,
+        key_arrays,
+        valid,
+    })
 }
