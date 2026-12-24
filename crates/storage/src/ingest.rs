@@ -9,7 +9,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use arrow::array::UInt32Array;
-use arrow::compute::{concat_batches, take_record_batch};
+use arrow::compute::{SortOptions, concat_batches, take_record_batch};
 use arrow::record_batch::RecordBatch;
 use arrow::row::{RowConverter, SortField};
 
@@ -523,7 +523,13 @@ fn sort_batches(spec: &TableSpec, batches: &[RecordBatch]) -> StorageResult<Reco
     let mut key_columns = Vec::with_capacity(spec.sort_key().len());
     for col_name in spec.sort_key() {
         let idx = spec.schema().index_of(col_name)?;
-        sort_fields.push(SortField::new(spec.schema().field(idx).data_type().clone()));
+        sort_fields.push(SortField::new_with_options(
+            spec.schema().field(idx).data_type().clone(),
+            SortOptions {
+                descending: false,
+                nulls_first: false,
+            },
+        ));
         key_columns.push(batch.column(idx).clone());
     }
 

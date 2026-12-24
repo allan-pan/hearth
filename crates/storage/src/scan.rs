@@ -1,5 +1,6 @@
 //! Scan requests: which columns to read ([`Projection`]) and which rows to keep ([`Predicate`]).
 
+use std::cmp::Ordering;
 use std::fmt;
 
 use arrow::datatypes::{Field, Schema};
@@ -201,6 +202,59 @@ fn field<'a>(schema: &'a Schema, column: &str) -> StorageResult<&'a Field> {
     schema
         .field_with_name(column)
         .map_err(|_| StorageError::Plan(format!("unknown column {column}")))
+}
+
+pub(crate) struct ColumnStatView<'a> {
+    pub bounds: Option<(&'a Literal, &'a Literal)>,
+    pub null_count: u64,
+}
+
+pub(crate) fn can_match_stats<'a>(
+    predicate: &Predicate,
+    row_count: u64,
+    lookup: &impl Fn(&str) -> Option<ColumnStatView<'a>>,
+) -> bool {
+    let check_bounds = |column: &str, check: &dyn Fn(&Literal, &Literal) -> bool| {
+        lookup(column).is_none_or(|stat| {
+            if stat.null_count >= row_count {
+                return false;
+            }
+            stat.bounds.is_none_or(|(min, max)| check(min, max))
+        })
+    };
+
+    match predicate {
+        Predicate::Compare { column, op, value } => {
+            check_bounds(column, &|min, max| may_hold(*op, min, max, value))
+        }
+        Predicate::In { column, values } => {
+            if values.is_empty() {
+                return false;
+            }
+            check_bounds(column, &|min, max| {
+                values.iter().any(|v| may_hold(CmpOp::Eq, min, max, v))
+            })
+        }
+        Predicate::IsNull { column } => lookup(column).is_none_or(|stat| stat.null_count > 0),
+        Predicate::And(parts) => parts.iter().all(|p| can_match_stats(p, row_count, lookup)),
+        Predicate::Or(parts) => parts.iter().any(|p| can_match_stats(p, row_count, lookup)),
+        Predicate::Not(_) => true,
+        Predicate::True => true,
+    }
+}
+
+fn may_hold(op: CmpOp, min: &Literal, max: &Literal, value: &Literal) -> bool {
+    let min_vs_value = min.compare(value);
+    let max_vs_value = max.compare(value);
+    match op {
+        CmpOp::Lt => min_vs_value.is_none_or(Ordering::is_lt),
+        CmpOp::Le => min_vs_value.is_none_or(Ordering::is_le),
+        CmpOp::Gt => max_vs_value.is_none_or(Ordering::is_gt),
+        CmpOp::Ge => max_vs_value.is_none_or(Ordering::is_ge),
+        CmpOp::Eq => {
+            min_vs_value.is_none_or(Ordering::is_le) && max_vs_value.is_none_or(Ordering::is_ge)
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1,15 +1,14 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use arrow::array::Array;
 use arrow::record_batch::RecordBatch;
 use vortex::arrow::ArrowSessionExt;
 use vortex::file::WriteOptionsSessionExt;
 
+use crate::block_index::{BLOCK_INDEX_METADATA_KEY, BlockIndex, DEFAULT_BLOCK_ROWS};
 use crate::error::StorageResult;
 use crate::runtime::StorageRuntime;
-use crate::table::{ColumnStats, TableFile};
-use crate::value::min_max;
+use crate::table::TableFile;
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -31,7 +30,9 @@ pub fn write_tablefile(
     batch: RecordBatch,
 ) -> StorageResult<TableFile> {
     let path = TableFile::path_in(dir, id);
-    let stats = compute_stats(&batch);
+    let block_index = BlockIndex::from_batch(&batch, DEFAULT_BLOCK_ROWS);
+    let index_bytes = block_index.encode()?;
+    let stats = block_index.file_stats();
     let row_count = batch.num_rows() as u64;
 
     // hard_link fails with AlreadyExists instead of overwriting like rename.
@@ -40,7 +41,7 @@ pub fn write_tablefile(
         std::process::id(),
         NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
     ));
-    let written = write_vortex(runtime, &temp, batch)
+    let written = write_vortex(runtime, &temp, batch, index_bytes)
         .and_then(|()| std::fs::hard_link(&temp, &path).map_err(Into::into));
     let cleaned = match std::fs::remove_file(&temp) {
         Ok(()) => Ok(()),
@@ -60,7 +61,12 @@ pub fn write_tablefile(
     })
 }
 
-fn write_vortex(runtime: &StorageRuntime, path: &Path, batch: RecordBatch) -> StorageResult<()> {
+fn write_vortex(
+    runtime: &StorageRuntime,
+    path: &Path,
+    batch: RecordBatch,
+    index_bytes: Vec<u8>,
+) -> StorageResult<()> {
     let session = runtime.session();
     runtime.handle().block_on(async {
         let schema = batch.schema();
@@ -68,29 +74,12 @@ fn write_vortex(runtime: &StorageRuntime, path: &Path, batch: RecordBatch) -> St
         let mut file = tokio::fs::File::create_new(path).await?;
         session
             .write_options()
+            .with_metadata_segment(BLOCK_INDEX_METADATA_KEY, index_bytes)
             .write(&mut file, array.to_array_stream())
             .await?;
         file.sync_all().await?;
         Ok(())
     })
-}
-
-fn compute_stats(batch: &RecordBatch) -> Vec<ColumnStats> {
-    batch
-        .schema()
-        .fields()
-        .iter()
-        .zip(batch.columns())
-        .map(|(field, column)| {
-            let (min, max) = min_max(column).unzip();
-            ColumnStats {
-                name: field.name().clone(),
-                min,
-                max,
-                null_count: column.null_count() as u64,
-            }
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -102,9 +91,12 @@ mod tests {
     use arrow::array::{ArrayRef, Date32Array, Decimal128Array};
     use arrow::datatypes::{DataType, Field, Schema};
     use std::sync::Arc;
+    use vortex::file::OpenOptionsSessionExt;
 
     #[test]
     fn date_and_decimal_stats_skip_nulls_and_keep_column_type() {
+        let rt = StorageRuntime::new(1).unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let schema = Arc::new(Schema::new(vec![
             Field::new("day", DataType::Date32, true),
             Field::new("price", DataType::Decimal128(15, 2), true),
@@ -117,7 +109,7 @@ mod tests {
         ) as ArrayRef;
         let batch = RecordBatch::try_new(schema, vec![days, prices]).unwrap();
 
-        let stats = compute_stats(&batch);
+        let stats = write_tablefile(&rt, dir.path(), 1, batch).unwrap().stats;
 
         assert!(matches!(stats[0].min, Some(Literal::Date32(1))));
         assert!(matches!(stats[0].max, Some(Literal::Date32(3))));
@@ -143,7 +135,7 @@ mod tests {
     }
 
     #[test]
-    fn writes_file_and_reports_size_and_rows() {
+    fn writes_file_and_reports_size_rows_stats_and_block_index() {
         let rt = StorageRuntime::new(1).unwrap();
         let dir = tempfile::tempdir().unwrap();
 
@@ -156,6 +148,28 @@ mod tests {
             std::fs::metadata(&file.path).unwrap().len()
         );
         assert!(file.size_bytes > 0);
+        assert!(matches!(file.stats[0].min, Some(Literal::Int64(1))));
+        assert!(matches!(file.stats[0].max, Some(Literal::Int64(3))));
+        assert_eq!(file.stats[0].null_count, 0);
+        assert!(matches!(&file.stats[1].min, Some(Literal::Utf8(s)) if s == "a"));
+        assert!(matches!(&file.stats[1].max, Some(Literal::Utf8(s)) if s == "c"));
+        assert_eq!(file.stats[1].null_count, 1);
+
+        let opened = rt
+            .handle()
+            .block_on(
+                rt.session()
+                    .open_options()
+                    .include_metadata()
+                    .open_path(&file.path),
+            )
+            .unwrap();
+        let segment = opened
+            .metadata_segment(BLOCK_INDEX_METADATA_KEY)
+            .expect("block index metadata segment present");
+        let index = BlockIndex::decode(segment.as_slice()).unwrap();
+        assert_eq!(index.row_count(), 3);
+        assert_eq!(index.num_blocks(), 1);
     }
 
     #[test]
@@ -176,18 +190,5 @@ mod tests {
         );
         let entries: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
         assert_eq!(entries.len(), 1, "temporary file left behind");
-    }
-
-    #[test]
-    fn stats_skip_nulls_and_count_them() {
-        let stats = compute_stats(&sample_batch());
-
-        assert!(matches!(stats[0].min, Some(Literal::Int64(1))));
-        assert!(matches!(stats[0].max, Some(Literal::Int64(3))));
-        assert_eq!(stats[0].null_count, 0);
-
-        assert!(matches!(&stats[1].min, Some(Literal::Utf8(s)) if s == "a"));
-        assert!(matches!(&stats[1].max, Some(Literal::Utf8(s)) if s == "c"));
-        assert_eq!(stats[1].null_count, 1);
     }
 }

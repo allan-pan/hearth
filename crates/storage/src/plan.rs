@@ -1,16 +1,15 @@
 //! Scan planning: validates a request against a snapshot, slices in-memory batches into morsels,
 //! prunes files by their stats, and cuts surviving files into adaptive block-aligned splits.
 
-use std::cmp::Ordering;
 use std::ops::Range;
 use std::path::PathBuf;
 
 use arrow::record_batch::RecordBatch;
 
+use crate::block_index::BLOCK_ROWS;
 use crate::error::StorageResult;
-use crate::scan::{CmpOp, Predicate, Projection};
+use crate::scan::{ColumnStatView, Predicate, Projection, can_match_stats};
 use crate::table::{ColumnStats, Snapshot};
-use crate::value::Literal;
 
 #[derive(Debug, Clone)]
 pub struct PruningReport {
@@ -18,9 +17,9 @@ pub struct PruningReport {
     pub files_skipped: u64,
 }
 
-const BLOCK_ROWS: u64 = 8_192;
+const BLOCK_ROWS_U64: u64 = BLOCK_ROWS as u64;
 const MAX_SPLIT_BLOCKS: u64 = 16;
-const MAX_SPLIT_ROWS: u64 = MAX_SPLIT_BLOCKS * BLOCK_ROWS;
+const MAX_SPLIT_ROWS: u64 = MAX_SPLIT_BLOCKS * BLOCK_ROWS_U64;
 const TARGET_SPLITS_PER_WORKER: u64 = 4;
 const MEM_MORSEL_ROWS: usize = 8_192;
 
@@ -88,7 +87,10 @@ pub(crate) fn plan(
         if remaining == Some(0) {
             break;
         }
-        if filter.as_ref().is_some_and(|f| !can_match(f, &file.stats)) {
+        if filter
+            .as_ref()
+            .is_some_and(|f| !can_match(f, file.row_count, &file.stats))
+        {
             files_skipped += 1;
             continue;
         }
@@ -105,8 +107,8 @@ pub(crate) fn plan(
         MAX_SPLIT_ROWS
     } else {
         let target_splits = (target_workers as u64).saturating_mul(TARGET_SPLITS_PER_WORKER);
-        let raw_blocks = disk_rows.div_ceil(target_splits).div_ceil(BLOCK_ROWS);
-        raw_blocks.clamp(1, MAX_SPLIT_BLOCKS) * BLOCK_ROWS
+        let raw_blocks = disk_rows.div_ceil(target_splits).div_ceil(BLOCK_ROWS_U64);
+        raw_blocks.clamp(1, MAX_SPLIT_BLOCKS) * BLOCK_ROWS_U64
     };
 
     for (file_index, rows) in file_rows.into_iter().enumerate() {
@@ -131,48 +133,23 @@ pub(crate) fn plan(
     })
 }
 
-fn can_match(predicate: &Predicate, stats: &[ColumnStats]) -> bool {
-    match predicate {
-        Predicate::Compare { column, op, value } => {
-            bounds(stats, column).is_none_or(|(min, max)| may_hold(*op, min, max, value))
-        }
-        Predicate::In { column, values } => bounds(stats, column)
-            .is_none_or(|(min, max)| values.iter().any(|v| may_hold(CmpOp::Eq, min, max, v))),
-        Predicate::IsNull { column } => stats
-            .iter()
-            .find(|s| s.name == *column)
-            .is_none_or(|s| s.null_count > 0),
-        Predicate::And(parts) => parts.iter().all(|p| can_match(p, stats)),
-        Predicate::Or(parts) => parts.iter().any(|p| can_match(p, stats)),
-        Predicate::Not(_) => true,
-        Predicate::True => true,
-    }
-}
-
-fn bounds<'a>(stats: &'a [ColumnStats], column: &str) -> Option<(&'a Literal, &'a Literal)> {
-    let stat = stats.iter().find(|s| s.name == column)?;
-    Some((stat.min.as_ref()?, stat.max.as_ref()?))
-}
-
-fn may_hold(op: CmpOp, min: &Literal, max: &Literal, value: &Literal) -> bool {
-    let min_vs_value = min.compare(value);
-    let max_vs_value = max.compare(value);
-    match op {
-        CmpOp::Lt => min_vs_value.is_none_or(Ordering::is_lt),
-        CmpOp::Le => min_vs_value.is_none_or(Ordering::is_le),
-        CmpOp::Gt => max_vs_value.is_none_or(Ordering::is_gt),
-        CmpOp::Ge => max_vs_value.is_none_or(Ordering::is_ge),
-        CmpOp::Eq => {
-            min_vs_value.is_none_or(Ordering::is_le) && max_vs_value.is_none_or(Ordering::is_ge)
-        }
-    }
+fn can_match(predicate: &Predicate, row_count: u64, stats: &[ColumnStats]) -> bool {
+    can_match_stats(predicate, row_count, &|column| {
+        let stat = stats.iter().find(|s| s.name == column)?;
+        Some(ColumnStatView {
+            bounds: stat.min.as_ref().zip(stat.max.as_ref()),
+            null_count: stat.null_count,
+        })
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scan::CmpOp;
     use crate::table::TableFile;
     use crate::test_util::sample_batch;
+    use crate::value::Literal;
     use arrow::array::{ArrayRef, Int64Array};
     use arrow::datatypes::{DataType, Field, Schema};
     use std::sync::Arc;
@@ -291,9 +268,9 @@ mod tests {
             let splits = splits_for_file(&plan, 0);
             assert!(!splits.is_empty());
             for split in &splits {
-                assert_eq!(split.start % BLOCK_ROWS, 0);
+                assert_eq!(split.start % BLOCK_ROWS_U64, 0);
                 if split.end != 1_000_000 {
-                    assert_eq!(split.end % BLOCK_ROWS, 0);
+                    assert_eq!(split.end % BLOCK_ROWS_U64, 0);
                 }
             }
         }
@@ -311,7 +288,7 @@ mod tests {
         // Small table with many workers bottoms out at one 8,192-row block per split.
         let small = plan_with_workers(vec![file(1, 50_000)], &Predicate::True, None, 8);
         let small_splits = splits_for_file(&small, 0);
-        assert_eq!(small_splits[0], 0..BLOCK_ROWS);
+        assert_eq!(small_splits[0], 0..BLOCK_ROWS_U64);
         assert_eq!(small_splits.len(), 7);
 
         // Large table caps at MAX_SPLIT_ROWS (131,072) even with multiple workers.
@@ -477,7 +454,7 @@ mod tests {
         let plan = plan_with_workers(vec![huge_pruned, small_kept], &id(CmpOp::Ge, 100), None, 8);
         assert_eq!(plan.pruning_report.files_skipped, 1);
         assert_eq!(plan.files, vec![PathBuf::from("2.vortex")]);
-        assert_eq!(splits_for_file(&plan, 0)[0], 0..BLOCK_ROWS);
+        assert_eq!(splits_for_file(&plan, 0)[0], 0..BLOCK_ROWS_U64);
     }
 
     #[test]

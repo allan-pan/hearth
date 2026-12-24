@@ -48,6 +48,10 @@ impl PayloadWriter {
         self.bytes.extend_from_slice(&value.to_le_bytes());
     }
 
+    pub(crate) fn write_raw(&mut self, bytes: &[u8]) {
+        self.bytes.extend_from_slice(bytes);
+    }
+
     pub(crate) fn write_bytes(&mut self, bytes: &[u8]) -> StorageResult<()> {
         let len = u32::try_from(bytes.len())
             .map_err(|_| StorageError::Internal("binary field exceeds u32 length".into()))?;
@@ -134,7 +138,7 @@ impl<'a> PayloadReader<'a> {
         Ok(head)
     }
 
-    fn read_array<const N: usize>(&mut self) -> StorageResult<[u8; N]> {
+    pub(crate) fn read_exact<const N: usize>(&mut self) -> StorageResult<[u8; N]> {
         let (&chunk, tail) = self
             .remaining
             .split_first_chunk::<N>()
@@ -144,31 +148,31 @@ impl<'a> PayloadReader<'a> {
     }
 
     pub(crate) fn read_u8(&mut self) -> StorageResult<u8> {
-        Ok(self.read_array::<1>()?[0])
+        Ok(self.read_exact::<1>()?[0])
     }
 
     fn read_i8(&mut self) -> StorageResult<i8> {
-        Ok(i8::from_le_bytes(self.read_array::<1>()?))
+        Ok(i8::from_le_bytes(self.read_exact::<1>()?))
     }
 
     pub(crate) fn read_u32(&mut self) -> StorageResult<u32> {
-        Ok(u32::from_le_bytes(self.read_array::<4>()?))
+        Ok(u32::from_le_bytes(self.read_exact::<4>()?))
     }
 
     pub(crate) fn read_u64(&mut self) -> StorageResult<u64> {
-        Ok(u64::from_le_bytes(self.read_array::<8>()?))
+        Ok(u64::from_le_bytes(self.read_exact::<8>()?))
     }
 
     fn read_i32(&mut self) -> StorageResult<i32> {
-        Ok(i32::from_le_bytes(self.read_array::<4>()?))
+        Ok(i32::from_le_bytes(self.read_exact::<4>()?))
     }
 
     fn read_i64(&mut self) -> StorageResult<i64> {
-        Ok(i64::from_le_bytes(self.read_array::<8>()?))
+        Ok(i64::from_le_bytes(self.read_exact::<8>()?))
     }
 
     fn read_i128(&mut self) -> StorageResult<i128> {
-        Ok(i128::from_le_bytes(self.read_array::<16>()?))
+        Ok(i128::from_le_bytes(self.read_exact::<16>()?))
     }
 
     pub(crate) fn read_bytes(&mut self) -> StorageResult<&'a [u8]> {

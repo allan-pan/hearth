@@ -379,3 +379,99 @@ fn backpressure_handles_burst_appends_exceeding_double_buffer_capacity() {
     assert_eq!(total_rows, 20_000);
     assert!(snap.files.len() >= 2);
 }
+
+#[test]
+fn flush_sorts_nullable_sort_keys_nulls_last_and_embeds_block_index() {
+    use arrow::array::Array;
+    use vortex::file::OpenOptionsSessionExt;
+
+    use crate::block_index::{BLOCK_INDEX_METADATA_KEY, BlockIndex};
+
+    let dir = tempfile::tempdir().unwrap();
+    let rt = test_runtime();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("sym", DataType::Utf8View, true),
+        Field::new("ts", DataType::Int64, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(StringViewArray::from(vec![
+                None,
+                Some("MSFT"),
+                Some("AAPL"),
+                Some("AAPL"),
+                None,
+            ])) as ArrayRef,
+            Arc::new(Int64Array::from(vec![
+                Some(2),
+                Some(1),
+                None,
+                Some(5),
+                None,
+            ])) as ArrayRef,
+        ],
+    )
+    .unwrap();
+
+    let writer = TableWriter::create(
+        rt.clone(),
+        dir.path().join("sorted"),
+        TableSpec::new(schema, ["sym", "ts"]).unwrap(),
+        cfg(SyncPolicy::None, 100),
+    )
+    .unwrap();
+    writer.append(batch).unwrap();
+    writer.flush().unwrap();
+    let snap = writer.snapshot();
+
+    let rt_single = Arc::new(StorageRuntime::new(1).unwrap());
+    let rows: Vec<(Option<String>, Option<i64>)> = scan(
+        &rt_single,
+        &snap,
+        &Projection::new(["sym", "ts"]),
+        &Predicate::True,
+        None,
+    )
+    .unwrap()
+    .map(|b| b.unwrap())
+    .flat_map(|b| {
+        let syms = b.column(0).as_string_view().clone();
+        let ts = b
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .clone();
+        (0..b.num_rows()).map(move |i| {
+            let s = (!syms.is_null(i)).then(|| syms.value(i).to_owned());
+            let t = (!ts.is_null(i)).then(|| ts.value(i));
+            (s, t)
+        })
+    })
+    .collect();
+    assert_eq!(
+        rows,
+        vec![
+            (Some("AAPL".into()), Some(5)),
+            (Some("AAPL".into()), None),
+            (Some("MSFT".into()), Some(1)),
+            (None, Some(2)),
+            (None, None),
+        ]
+    );
+
+    let opened = rt
+        .handle()
+        .block_on(
+            rt.session()
+                .open_options()
+                .include_metadata()
+                .open_path(&snap.files[0].path),
+        )
+        .unwrap();
+    let seg = opened.metadata_segment(BLOCK_INDEX_METADATA_KEY).unwrap();
+    let index = BlockIndex::decode(seg.as_slice()).unwrap();
+    assert_eq!(index.row_count(), 5);
+    assert_eq!(index.num_blocks(), 1);
+}

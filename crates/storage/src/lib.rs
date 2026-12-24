@@ -6,6 +6,7 @@
 //! - [`value::Literal`] literal values and their type rules
 //! - [`runtime::StorageRuntime`] shared worker thread pool
 
+pub mod block_index;
 pub mod error;
 pub mod ingest;
 pub mod plan;
