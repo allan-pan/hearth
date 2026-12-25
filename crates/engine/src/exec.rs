@@ -39,18 +39,13 @@ pub use project::ProjectOp;
 pub use result::CollectSink;
 pub use scan::{OrderedScanSource, ScanSource};
 pub use sort::{SortSink, TopNSink};
+pub use streaming_agg::{StreamingAggMode, StreamingAggregateSink};
 #[cfg_attr(
     not(test),
     expect(unused_imports, reason = "wired by physical planner")
 )]
-pub use streaming_agg::StreamingAggMode;
-pub use streaming_agg::StreamingAggregateSink;
-pub use streaming_asof::StreamingAsofSource;
-#[cfg_attr(
-    not(test),
-    expect(unused_imports, reason = "wired by physical planner")
-)]
-pub use streaming_asof::{AsofInputOp, AsofScanInput, StreamingAsofMode};
+pub use streaming_asof::{AsofInputOp, AsofScanInput};
+pub use streaming_asof::{StreamingAsofMode, StreamingAsofSource};
 
 const DEFAULT_BATCH_SIZE: usize = 8_192;
 

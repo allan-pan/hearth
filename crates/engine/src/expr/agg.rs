@@ -56,6 +56,17 @@ impl AggExpr {
                 }
         )
     }
+
+    pub fn eq_ignoring_column_names(&self, other: &Self) -> bool {
+        match self {
+            AggExpr::CountAll => matches!(other, AggExpr::CountAll),
+            AggExpr::Call { func, expr } => matches!(
+                other,
+                AggExpr::Call { func: f2, expr: e2 }
+                    if func == f2 && expr.eq_ignoring_column_names(e2)
+            ),
+        }
+    }
 }
 impl fmt::Display for AggExpr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

@@ -15,6 +15,8 @@ use crate::exec::{
 };
 use crate::logical::{LogicalPlan, aggregate_schema, asof_join_schema, project_schema};
 
+#[cfg_attr(not(test), expect(dead_code, reason = "wired by physical planner"))]
+mod order;
 mod pushdown;
 
 use pushdown::pushdown_predicate;

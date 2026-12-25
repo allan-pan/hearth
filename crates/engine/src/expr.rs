@@ -34,6 +34,10 @@ impl PositiveNanos {
         (nanos > 0).then_some(Self(nanos))
     }
 
+    pub fn as_nanos(self) -> i64 {
+        self.0
+    }
+
     pub fn floor_timestamp(self, ts: i64) -> Option<i64> {
         ts.checked_div_euclid(self.0)?.checked_mul(self.0)
     }
@@ -139,6 +143,60 @@ impl Expr {
 
     pub fn contains_aggregate(&self) -> bool {
         matches!(self, Expr::Aggregate(_)) || self.any_child(Expr::contains_aggregate)
+    }
+
+    pub fn eq_ignoring_column_names(&self, other: &Self) -> bool {
+        match self {
+            Expr::Column { index, .. } => {
+                matches!(other, Expr::Column { index: j, .. } if index == j)
+            }
+            Expr::Literal(x) => matches!(other, Expr::Literal(y) if x == y),
+            Expr::Binary { left, op, right } => matches!(
+                other,
+                Expr::Binary { left: l2, op: o2, right: r2 }
+                    if op == o2
+                        && left.eq_ignoring_column_names(l2)
+                        && right.eq_ignoring_column_names(r2)
+            ),
+            Expr::Not(x) => matches!(other, Expr::Not(y) if x.eq_ignoring_column_names(y)),
+            Expr::IsNull { expr, negated } => matches!(
+                other,
+                Expr::IsNull { expr: e2, negated: n2 }
+                    if negated == n2 && expr.eq_ignoring_column_names(e2)
+            ),
+            Expr::InList {
+                expr,
+                list,
+                negated,
+            } => matches!(
+                other,
+                Expr::InList { expr: e2, list: l2, negated: n2 }
+                    if negated == n2
+                        && list.len() == l2.len()
+                        && expr.eq_ignoring_column_names(e2)
+                        && list
+                            .iter()
+                            .zip(l2)
+                            .all(|(a, b)| a.eq_ignoring_column_names(b))
+            ),
+            Expr::Cast { expr, to } => matches!(
+                other,
+                Expr::Cast { expr: e2, to: t2 } if to == t2 && expr.eq_ignoring_column_names(e2)
+            ),
+            Expr::Aggregate(a) => {
+                matches!(other, Expr::Aggregate(b) if a.eq_ignoring_column_names(b))
+            }
+            Expr::AddInterval { expr, interval } => matches!(
+                other,
+                Expr::AddInterval { expr: e2, interval: i2 }
+                    if interval == i2 && expr.eq_ignoring_column_names(e2)
+            ),
+            Expr::TimeBucket { interval, expr } => matches!(
+                other,
+                Expr::TimeBucket { interval: i2, expr: e2 }
+                    if interval == i2 && expr.eq_ignoring_column_names(e2)
+            ),
+        }
     }
 
     pub fn is_infallible(&self) -> bool {
