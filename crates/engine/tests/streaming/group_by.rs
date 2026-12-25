@@ -3,7 +3,8 @@ use arrow::record_batch::RecordBatch;
 use storage::ordered::SplitAlignment;
 
 use crate::helpers::{
-    ExpectedRows, MIN, RowOrder, SEC, TestDb, TickRow, make_ticks_batch, ticks_schema,
+    ExpectedRows, MIN, RowOrder, SEC, TS_FILE_STARTS, TestDb, TickRow, make_ticks_batch,
+    ticks_schema,
 };
 
 fn overlapping_symbol_batches(schema: &SchemaRef) -> (Vec<RecordBatch>, Vec<RecordBatch>) {
@@ -87,21 +88,11 @@ fn disjoint_symbol_batches(schema: &SchemaRef) -> Vec<RecordBatch> {
 
 fn overlapping_ts_batches(schema: &SchemaRef) -> (Vec<RecordBatch>, Vec<RecordBatch>) {
     let symbols: [&str; 6] = ["S00", "S01", "S02", "S03", "S04", "S05"];
-    let starts: [i64; 8] = [
-        -5 * MIN + 17 * SEC,
-        -3 * MIN + 41 * SEC,
-        -MIN + 59 * SEC,
-        MIN + 23 * SEC,
-        3 * MIN + 15 * SEC,
-        5 * MIN + 37 * SEC,
-        7 * MIN + 51 * SEC,
-        9 * MIN + 11 * SEC,
-    ];
     let offsets: [i64; 5] = [0, 35 * SEC, 95 * SEC, 130 * SEC, 160 * SEC];
 
     let mut flushed = Vec::with_capacity(8);
     let mut seq = 0_i64;
-    for (f, &start) in starts.iter().enumerate() {
+    for (f, &start) in TS_FILE_STARTS.iter().enumerate() {
         let mut rows: Vec<TickRow<'_>> = Vec::new();
         for &delta in &offsets {
             for &sym in &symbols {
@@ -209,9 +200,9 @@ fn streaming_full_key_group_by_matches_unsorted_across_files_live_wal_and_thread
     );
     db.add_table("empty_ticks", schema, &["symbol", "ts"], vec![], vec![]);
 
-    db.assert_full_partitions("ticks", SplitAlignment::Exact);
-    db.assert_full_partitions("disjoint_ticks", SplitAlignment::Exact);
-    db.assert_partition_counts("multi_block_ticks", SplitAlignment::Exact, 3);
+    db.assert_full_partitions(&["ticks"], SplitAlignment::Exact);
+    db.assert_full_partitions(&["disjoint_ticks"], SplitAlignment::Exact);
+    db.assert_partition_counts(&["multi_block_ticks"], SplitAlignment::Exact, 3);
 
     db.assert_matches_unsorted(
         "SELECT symbol, time_bucket('1m', ts) AS bucket, \
@@ -377,9 +368,9 @@ fn streaming_prefix_hash_and_time_bucket_alignment_match_unsorted_across_threads
     db.add_table("ts_ticks", schema.clone(), &["ts"], ts_flushed, ts_live);
     db.add_table("sym_ticks", schema, &["symbol"], sym_flushed, sym_live);
 
-    db.assert_full_partitions("ts_ticks", SplitAlignment::TimeBucketNanos(MIN));
-    db.assert_full_partitions("ts_ticks", SplitAlignment::TimeBucketNanos(2 * MIN));
-    db.assert_full_partitions("sym_ticks", SplitAlignment::Exact);
+    db.assert_full_partitions(&["ts_ticks"], SplitAlignment::TimeBucketNanos(MIN));
+    db.assert_full_partitions(&["ts_ticks"], SplitAlignment::TimeBucketNanos(2 * MIN));
+    db.assert_full_partitions(&["sym_ticks"], SplitAlignment::Exact);
 
     db.assert_matches_unsorted(
         "SELECT symbol, time_bucket('1m', ts) AS bucket, \

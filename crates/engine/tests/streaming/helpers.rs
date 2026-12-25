@@ -20,6 +20,16 @@ pub const TS_NS: DataType = DataType::Timestamp(TimeUnit::Nanosecond, None);
 pub const SEC: i64 = 1_000_000_000;
 pub const MIN: i64 = 60 * SEC;
 pub const THREAD_COUNTS: [usize; 4] = [1, 2, 4, 8];
+pub const TS_FILE_STARTS: [i64; 8] = [
+    -5 * MIN + 17 * SEC,
+    -3 * MIN + 41 * SEC,
+    -MIN + 59 * SEC,
+    MIN + 23 * SEC,
+    3 * MIN + 15 * SEC,
+    5 * MIN + 37 * SEC,
+    7 * MIN + 51 * SEC,
+    9 * MIN + 11 * SEC,
+];
 
 pub type TickRow<'a> = (Option<i64>, Option<&'a str>, Option<i64>, Option<i64>);
 
@@ -116,34 +126,33 @@ impl TestDb {
 
     pub fn assert_partition_counts(
         &self,
-        table: &str,
+        tables: &[&str],
         alignment: SplitAlignment,
         max_distinct_blocks: usize,
     ) {
-        let snapshot = self.sorted.table(table).unwrap();
+        let snapshots: Vec<_> = tables
+            .iter()
+            .map(|name| self.sorted.table(name).unwrap())
+            .collect();
+        let refs: Vec<_> = snapshots.iter().collect();
         for threads in THREAD_COUNTS {
             let expected = threads.min(max_distinct_blocks).max(1);
             let ranges = self
                 .runtime
                 .handle()
-                .block_on(plan_key_ranges(
-                    &self.runtime,
-                    &[&snapshot],
-                    alignment,
-                    threads,
-                ))
+                .block_on(plan_key_ranges(&self.runtime, &refs, alignment, threads))
                 .unwrap();
             assert_eq!(
                 ranges.len(),
                 expected,
-                "expected {expected} key-range partitions for `{table}` ({alignment:?}, threads={threads}), got {}",
+                "expected {expected} key-range partitions for `{tables:?}` ({alignment:?}, threads={threads}), got {}",
                 ranges.len()
             );
         }
     }
 
-    pub fn assert_full_partitions(&self, table: &str, alignment: SplitAlignment) {
-        self.assert_partition_counts(table, alignment, *THREAD_COUNTS.last().unwrap());
+    pub fn assert_full_partitions(&self, tables: &[&str], alignment: SplitAlignment) {
+        self.assert_partition_counts(tables, alignment, *THREAD_COUNTS.last().unwrap());
     }
 
     pub fn assert_matches_unsorted(

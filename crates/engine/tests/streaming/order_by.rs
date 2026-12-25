@@ -84,7 +84,7 @@ fn eliminated_sort_and_top_n_match_unsorted_across_threads() {
             ),
         ],
     );
-    db.assert_full_partitions("ticks", SplitAlignment::Exact);
+    db.assert_full_partitions(&["ticks"], SplitAlignment::Exact);
 
     db.assert_matches_unsorted(
         "SELECT symbol, ts, price FROM ticks ORDER BY symbol, ts",
