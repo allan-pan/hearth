@@ -43,6 +43,18 @@ pub enum SplitAlignment {
     TimeBucketNanos(i64),
 }
 
+impl SplitAlignment {
+    /// Returns `true` when `dt` is compatible with this split alignment strategy.
+    pub fn supports_type(self, dt: &DataType) -> bool {
+        match self {
+            Self::Exact => true,
+            Self::TimeBucketNanos(_) => {
+                matches!(dt, DataType::Timestamp(TimeUnit::Nanosecond, None))
+            }
+        }
+    }
+}
+
 /// Plans up to `target_workers` disjoint key-range partitions on each snapshot's leading sort key
 /// (`snapshot.sort_key[0]`) using per-block minimum bounds from the snapshots' block indexes.
 ///
@@ -201,9 +213,7 @@ fn validate_leading_sort_keys(
         }
     }
     let dt = expected_type.expect("snapshots validated non-empty");
-    if matches!(alignment, SplitAlignment::TimeBucketNanos(_))
-        && !matches!(dt, DataType::Timestamp(TimeUnit::Nanosecond, None))
-    {
+    if !alignment.supports_type(dt) {
         return Err(StorageError::Plan(format!(
             "time bucket split alignment requires Timestamp(Nanosecond, None) leading sort key, got {dt}"
         )));

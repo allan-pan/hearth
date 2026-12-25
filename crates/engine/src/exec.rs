@@ -349,6 +349,14 @@ impl PhysicalSource {
             Self::Scan(_) | Self::OrderedScan(_) | Self::StreamingAsof(_) | Self::Empty => None,
         }
     }
+
+    pub(crate) fn predicate_mut(&mut self) -> Option<&mut storage::scan::Predicate> {
+        match self {
+            Self::Scan(scan) => Some(&mut scan.predicate),
+            Self::OrderedScan(scan) => Some(&mut scan.predicate),
+            Self::StreamingAsof(_) | Self::Slot(_) | Self::Empty => None,
+        }
+    }
 }
 
 impl PhysicalOperator {
@@ -356,6 +364,57 @@ impl PhysicalOperator {
         match self {
             Self::Filter(_) | Self::Project(_) | Self::Limit(_) => None,
             Self::AsofProbe(op) => Some(op.build_slot),
+        }
+    }
+}
+
+/// How a pipeline's workers partition an ordered stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OrderedPartitioning {
+    /// Runs on a single worker; no group or ordering boundary can split across workers.
+    SingleWorker,
+    /// Runs on parallel key-range workers aligned to [`storage::ordered::SplitAlignment`].
+    KeyRange(storage::ordered::SplitAlignment),
+    /// Unordered source (parallel file scan or unordered upstream slot).
+    Unordered,
+}
+
+pub(crate) fn ordered_partitioning(
+    source: &PhysicalSource,
+    operators: &[PhysicalOperator],
+    upstream: &[Pipeline],
+) -> OrderedPartitioning {
+    let has_limit = operators
+        .iter()
+        .any(|op| matches!(op, PhysicalOperator::Limit(_)));
+    match source {
+        PhysicalSource::Scan(_) => OrderedPartitioning::Unordered,
+        PhysicalSource::Empty => OrderedPartitioning::SingleWorker,
+        // LimitOp shares a single global counter across workers, so an ordered pipeline with
+        // Limit must stay single-worker to preserve global prefix semantics.
+        PhysicalSource::OrderedScan(scan) => {
+            if has_limit {
+                OrderedPartitioning::SingleWorker
+            } else {
+                OrderedPartitioning::KeyRange(scan.alignment)
+            }
+        }
+        PhysicalSource::StreamingAsof(asof) => {
+            if !asof.supports_parallel() || has_limit {
+                OrderedPartitioning::SingleWorker
+            } else {
+                OrderedPartitioning::KeyRange(asof.alignment())
+            }
+        }
+        PhysicalSource::Slot(slot) => {
+            if upstream
+                .get(slot.slot.0)
+                .is_some_and(|p| p.produces_ordered(&upstream[..slot.slot.0]))
+            {
+                OrderedPartitioning::SingleWorker
+            } else {
+                OrderedPartitioning::Unordered
+            }
         }
     }
 }
@@ -389,9 +448,9 @@ impl Pipeline {
             }
             PhysicalSink::Collect(_) => match &self.source {
                 PhysicalSource::OrderedScan(_) | PhysicalSource::StreamingAsof(_) => true,
-                PhysicalSource::Slot(slot) => {
-                    upstream[slot.slot.0].produces_ordered(&upstream[..slot.slot.0])
-                }
+                PhysicalSource::Slot(slot) => upstream
+                    .get(slot.slot.0)
+                    .is_some_and(|p| p.produces_ordered(&upstream[..slot.slot.0])),
                 PhysicalSource::Scan(_) | PhysicalSource::Empty => false,
             },
             PhysicalSink::Aggregate(_) | PhysicalSink::AsofBuild(_) => false,
@@ -399,18 +458,10 @@ impl Pipeline {
     }
 
     pub fn is_parallelizable(&self, upstream: &[Pipeline]) -> bool {
-        match &self.source {
-            PhysicalSource::Scan(_) => true,
-            // LimitOp shares a single global counter across workers, so an ordered pipeline with
-            // Limit must stay single-worker to preserve global prefix semantics.
-            PhysicalSource::OrderedScan(_) => !self.has_limit(),
-            PhysicalSource::StreamingAsof(source) => {
-                source.supports_parallel() && !self.has_limit()
-            }
-            PhysicalSource::Empty => false,
-            PhysicalSource::Slot(slot) => {
-                !(upstream[slot.slot.0].produces_ordered(&upstream[..slot.slot.0])
-                    && self.requires_ordered_input())
+        match ordered_partitioning(&self.source, &self.operators, upstream) {
+            OrderedPartitioning::Unordered | OrderedPartitioning::KeyRange(_) => true,
+            OrderedPartitioning::SingleWorker => {
+                matches!(self.source, PhysicalSource::Slot(_)) && !self.requires_ordered_input()
             }
         }
     }

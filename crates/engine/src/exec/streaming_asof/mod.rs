@@ -176,6 +176,7 @@ pub struct StreamingAsofSource {
     pub(super) left: AsofScanInput,
     pub(super) right: AsofScanInput,
     mode: ModeState,
+    alignment: SplitAlignment,
     can_parallelize: bool,
     pub(super) join_type: AsofJoinType,
     pub(super) match_op: AsofMatchOp,
@@ -191,6 +192,7 @@ pub struct StreamingAsofConfig {
     pub left: AsofScanInput,
     pub right: AsofScanInput,
     pub mode: StreamingAsofMode,
+    pub alignment: SplitAlignment,
     pub join_type: AsofJoinType,
     pub match_op: AsofMatchOp,
     pub left_ts: Expr,
@@ -268,7 +270,7 @@ impl StreamingAsofSource {
                             config.left.unmodified_leading_sort_key_type(lk),
                             config.right.unmodified_leading_sort_key_type(rk),
                         ) {
-                            (Some(lt), Some(rt)) => lt == rt,
+                            (Some(lt), Some(rt)) if lt == rt => config.alignment.supports_type(lt),
                             _ => false,
                         }
                     }
@@ -306,6 +308,7 @@ impl StreamingAsofSource {
             left: config.left,
             right: config.right,
             mode,
+            alignment: config.alignment,
             can_parallelize,
             join_type: config.join_type,
             match_op: config.match_op,
@@ -319,6 +322,10 @@ impl StreamingAsofSource {
 
     pub fn supports_parallel(&self) -> bool {
         self.can_parallelize
+    }
+
+    pub fn alignment(&self) -> SplitAlignment {
+        self.alignment
     }
 }
 
@@ -356,7 +363,7 @@ impl Source for StreamingAsofSource {
             ordered::plan_key_ranges(
                 &self.runtime,
                 &[&self.left.snapshot, &self.right.snapshot],
-                SplitAlignment::Exact,
+                self.alignment,
                 worker_count,
             )
             .await?
@@ -489,6 +496,11 @@ impl fmt::Display for StreamingAsofSource {
         write!(f, "]")?;
         fmt_scan_input_details(f, "left", &self.left)?;
         fmt_scan_input_details(f, "right", &self.right)?;
+        if self.can_parallelize
+            && let SplitAlignment::TimeBucketNanos(interval) = self.alignment
+        {
+            write!(f, ", align={interval}ns")?;
+        }
         write!(f, ")")
     }
 }

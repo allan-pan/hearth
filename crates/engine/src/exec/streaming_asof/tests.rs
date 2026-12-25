@@ -131,6 +131,7 @@ fn make_config(
         left,
         right,
         mode,
+        alignment: storage::ordered::SplitAlignment::Exact,
         join_type,
         match_op,
         left_ts,
