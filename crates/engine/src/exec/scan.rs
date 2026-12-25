@@ -113,7 +113,6 @@ pub struct OrderedScanSource {
 }
 
 impl OrderedScanSource {
-    #[cfg_attr(not(test), expect(dead_code, reason = "wired by physical planner"))]
     pub fn new(
         table: impl Into<String>,
         runtime: Arc<StorageRuntime>,

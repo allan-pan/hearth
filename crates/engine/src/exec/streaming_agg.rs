@@ -22,7 +22,6 @@ use crate::expr::{AggExpr, Expr};
 mod tests;
 
 /// Streaming grouping strategy selected by the physical planner based on input sort order.
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by physical planner"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamingAggMode {
     /// Input is already ordered by all `group_by` expressions (in any permutation).
@@ -72,7 +71,6 @@ pub struct StreamingAggLocal {
 }
 
 impl StreamingAggregateSink {
-    #[cfg_attr(not(test), expect(dead_code, reason = "wired by physical planner"))]
     pub fn new(
         group_by: Vec<Expr>,
         aggregates: Vec<AggExpr>,

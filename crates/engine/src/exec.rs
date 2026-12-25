@@ -40,12 +40,9 @@ pub use result::CollectSink;
 pub use scan::{OrderedScanSource, ScanSource};
 pub use sort::{SortSink, TopNSink};
 pub use streaming_agg::{StreamingAggMode, StreamingAggregateSink};
-#[cfg_attr(
-    not(test),
-    expect(unused_imports, reason = "wired by physical planner")
-)]
-pub use streaming_asof::{AsofInputOp, AsofScanInput};
-pub use streaming_asof::{StreamingAsofMode, StreamingAsofSource};
+pub use streaming_asof::{
+    AsofInputOp, AsofScanInput, StreamingAsofConfig, StreamingAsofMode, StreamingAsofSource,
+};
 
 const DEFAULT_BATCH_SIZE: usize = 8_192;
 
@@ -313,9 +310,7 @@ impl Source for EmptySource {
 
 pub enum PhysicalSource {
     Scan(ScanSource),
-    #[cfg_attr(not(test), expect(dead_code, reason = "wired by physical planner"))]
     OrderedScan(OrderedScanSource),
-    #[cfg_attr(not(test), expect(dead_code, reason = "wired by physical planner"))]
     StreamingAsof(Box<StreamingAsofSource>),
     Empty,
     Slot(SlotSource),
@@ -324,7 +319,6 @@ pub enum PhysicalSource {
 pub enum PhysicalSink {
     Collect(CollectSink),
     Aggregate(AggregateSink),
-    #[cfg_attr(not(test), expect(dead_code, reason = "wired by physical planner"))]
     StreamingAggregate(StreamingAggregateSink),
     Sort(SortSink),
     TopN(TopNSink),

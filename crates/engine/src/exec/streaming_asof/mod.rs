@@ -40,7 +40,6 @@ pub(super) const MAX_POOLED_BATCHES: usize = 64;
 const COMPACTED_BATCH_ID: u64 = 0;
 
 /// Stateless residual operator allowed between an ordered scan and a streaming ASOF join.
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by physical planner"))]
 pub enum AsofInputOp {
     Filter(FilterOp),
     Project(ProjectOp),
@@ -72,7 +71,6 @@ pub struct AsofScanInput {
 }
 
 impl AsofScanInput {
-    #[cfg_attr(not(test), expect(dead_code, reason = "wired by physical planner"))]
     pub fn new(
         table: impl Into<String>,
         snapshot: Snapshot,
@@ -145,7 +143,6 @@ impl AsofScanInput {
 }
 
 /// Streaming ASOF join strategy chosen by the physical planner based on input sort orders.
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by physical planner"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamingAsofMode {
     /// Both inputs are ordered `ASC NULLS LAST` on `(eq_keys, ts)` (or `(ts)` when `eq_keys` is
@@ -203,7 +200,6 @@ pub struct StreamingAsofConfig {
 }
 
 impl StreamingAsofSource {
-    #[cfg_attr(not(test), expect(dead_code, reason = "wired by physical planner"))]
     pub fn new(config: StreamingAsofConfig) -> EngineResult<Self> {
         let left_ts_type = config.left_ts.data_type(config.left.schema());
         let right_ts_type = config.right_ts.data_type(config.right.schema());
