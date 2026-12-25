@@ -11,11 +11,11 @@ use vortex::expr::Expression;
 use crate::block_index::BLOCK_ROWS;
 use crate::error::{StorageError, StorageResult};
 use crate::ordered::OrderedScanShared;
-use crate::ordered::reader::{FileRunSpec, spawn_file_run};
-use crate::stream::PrefetchReader;
+use crate::ordered::reader::{FileRunSpec, SequentialRunReader};
 use crate::table::sort_key_converter;
 
 const MERGE_OUTPUT_BATCH_ROWS: usize = BLOCK_ROWS as usize;
+const ZERO_COPY_STREAK_ROWS: usize = 1_024;
 
 struct ActiveBatch {
     batch: RecordBatch,
@@ -86,7 +86,7 @@ impl ActiveBatch {
 }
 
 struct MergeRun {
-    reader: Option<PrefetchReader>,
+    reader: Option<SequentialRunReader>,
     active: Option<ActiveBatch>,
 }
 
@@ -136,7 +136,7 @@ pub(super) struct KWayMerger {
 
 impl KWayMerger {
     pub(super) fn new(
-        shared: &Arc<OrderedScanShared>,
+        shared: &OrderedScanShared,
         file_runs: Vec<FileRunSpec>,
         filter_expr: Option<Expression>,
         mem_batch: Option<RecordBatch>,
@@ -147,12 +147,8 @@ impl KWayMerger {
         let mut pending_refills = Vec::with_capacity(file_runs.len());
 
         for spec in file_runs {
-            let reader = spawn_file_run(
-                shared,
-                spec,
-                shared.merge_projection.clone(),
-                filter_expr.clone(),
-            );
+            let reader =
+                SequentialRunReader::new(spec, &shared.merge_projection, filter_expr.as_ref())?;
             pending_refills.push(runs.len());
             runs.push(MergeRun {
                 reader: Some(reader),
@@ -293,12 +289,15 @@ impl KWayMerger {
             active.cursor = streak_end;
             let exhausted = active.is_exhausted();
 
-            // Zero-copy fast path when output is empty and the streak fills a batch (or is the
-            // sole surviving run).
-            if out_indices.is_empty() && (take_len == MERGE_OUTPUT_BATCH_ROWS || sole_run) {
+            // Zero-copy fast path when output is empty and the streak is large enough to amortize
+            // downstream batch overhead (or is the sole surviving run).
+            if out_indices.is_empty() && (take_len >= ZERO_COPY_STREAK_ROWS || sole_run) {
                 let sliced = active.batch.slice(start, take_len);
                 if exhausted {
-                    self.pending_refills.push(run_idx);
+                    self.runs[run_idx].active = None;
+                    if self.runs[run_idx].reader.is_some() {
+                        self.pending_refills.push(run_idx);
+                    }
                 } else {
                     self.push_min(run_idx);
                 }
@@ -313,12 +312,14 @@ impl KWayMerger {
             out_indices.extend((start..streak_end).map(|r| (batch_slot, r)));
 
             if exhausted {
-                // Defer the next chunk refill to the top of the following `next_batch` call so
-                // ready rows are yielded immediately and future drops remain cancellation-safe.
-                self.pending_refills.push(run_idx);
-                break;
+                self.runs[run_idx].active = None;
+                if self.runs[run_idx].reader.is_some() {
+                    self.pending_refills.push(run_idx);
+                    break;
+                }
+            } else {
+                self.push_min(run_idx);
             }
-            self.push_min(run_idx);
             if out_indices.len() >= MERGE_OUTPUT_BATCH_ROWS {
                 break;
             }

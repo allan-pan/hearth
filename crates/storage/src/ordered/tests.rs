@@ -793,3 +793,142 @@ fn kway_merger_is_cancellation_safe_across_dropped_futures() {
     let expected: Vec<i64> = (0..24_000i64).collect();
     assert_eq!(got, expected);
 }
+
+#[test]
+fn multi_block_ordered_scan_bounds_batch_sizes_on_disjoint_and_merge_paths() {
+    use crate::block_index::BLOCK_ROWS;
+
+    let rt = Arc::new(StorageRuntime::new(2).unwrap());
+    let schema = sym_ts_schema(false);
+    let max_rows = BLOCK_ROWS as usize;
+
+    let aapl_even: Vec<_> = (0..20_000i64)
+        .map(|i| (Some("AAPL"), Some(i * 2), i * 2))
+        .collect();
+    let aapl_odd: Vec<_> = (0..20_000i64)
+        .map(|i| (Some("AAPL"), Some(i * 2 + 1), i * 2 + 1))
+        .collect();
+    let msft_rows: Vec<_> = (0..20_000i64)
+        .map(|i| (Some("MSFT"), Some(i), 100_000 + i))
+        .collect();
+
+    // Disjoint path: two multi-block files on non-overlapping symbols.
+    let (disjoint_snap, _dir1) = flush_sorted_files(
+        &rt,
+        schema.clone(),
+        &["sym", "ts"],
+        vec![
+            sym_ts_batch(&schema, &aapl_even),
+            sym_ts_batch(&schema, &msft_rows),
+        ],
+        vec![],
+    );
+    let disjoint_handle = rt
+        .handle()
+        .block_on(scan_ordered_async(
+            &rt,
+            &disjoint_snap,
+            &Projection::all(&schema),
+            &Predicate::True,
+            vec![KeyRange::full()],
+        ))
+        .unwrap();
+    assert!(partition_is_disjoint(&disjoint_handle, 0));
+
+    let disjoint_total = rt.handle().block_on(async {
+        let mut w = disjoint_handle.take_worker(0).unwrap();
+        let mut total = 0usize;
+        while let Some(batch) = w.next_batch().await {
+            let len = batch.unwrap().num_rows();
+            assert!(len > 0 && len <= max_rows, "batch size {len} > {max_rows}");
+            total += len;
+        }
+        total
+    });
+    assert_eq!(disjoint_total, 40_000);
+
+    // Non-contiguous surviving blocks (block 0 and block 2) with middle block skipped.
+    let skip_middle = Predicate::Or(vec![
+        Predicate::compare("val", CmpOp::Lt, 200i64),
+        Predicate::compare("val", CmpOp::Ge, 36_000i64),
+    ]);
+    let pruned_handle = rt
+        .handle()
+        .block_on(scan_ordered_async(
+            &rt,
+            &disjoint_snap,
+            &Projection::new(["val"]),
+            &skip_middle,
+            vec![KeyRange::full()],
+        ))
+        .unwrap();
+    assert!(partition_is_disjoint(&pruned_handle, 0));
+    assert!(pruned_handle.pruning_report().blocks_skipped > 0);
+    let pruned_count: usize = rt.handle().block_on(async {
+        let mut w = pruned_handle.take_worker(0).unwrap();
+        let mut total = 0;
+        while let Some(batch) = w.next_batch().await {
+            let len = batch.unwrap().num_rows();
+            assert!(len > 0 && len <= max_rows);
+            total += len;
+        }
+        total
+    });
+    // aapl_even has values 0, 2, ..., 39998 (100 < 200 and 2000 >= 36000); msft_rows has 20000 >= 36000.
+    assert_eq!(pruned_count, 100 + 2_000 + 20_000);
+
+    // Merge path: two interleaved multi-block files plus a small unsorted in-memory batch
+    // so in-memory run exhaustion mid-merge is exercised too.
+    let mem = sym_ts_batch(
+        &schema,
+        &[
+            (Some("AAPL"), Some(50_000), 50_000),
+            (Some("AAPL"), Some(-1), -1),
+        ],
+    );
+    let (merge_snap, _dir2) = flush_sorted_files(
+        &rt,
+        schema.clone(),
+        &["sym", "ts"],
+        vec![
+            sym_ts_batch(&schema, &aapl_even),
+            sym_ts_batch(&schema, &aapl_odd),
+        ],
+        vec![mem],
+    );
+    let merge_handle = rt
+        .handle()
+        .block_on(scan_ordered_async(
+            &rt,
+            &merge_snap,
+            &Projection::new(["val"]),
+            &Predicate::True,
+            vec![KeyRange::full()],
+        ))
+        .unwrap();
+    assert!(partition_is_merge(&merge_handle, 0));
+
+    let vals = rt.handle().block_on(async {
+        let mut w = merge_handle.take_worker(0).unwrap();
+        let mut out = Vec::with_capacity(40_002);
+        while let Some(batch) = w.next_batch().await {
+            let batch = batch.unwrap();
+            assert!(
+                batch.num_rows() > 0 && batch.num_rows() <= max_rows,
+                "merge batch size {} > {max_rows}",
+                batch.num_rows()
+            );
+            let col = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            out.extend_from_slice(col.values());
+        }
+        out
+    });
+    assert_eq!(vals.len(), 40_002);
+    assert_eq!(vals[0], -1);
+    assert_eq!(vals[1..40_001], (0..40_000i64).collect::<Vec<_>>()[..]);
+    assert_eq!(vals[40_001], 50_000);
+}

@@ -59,13 +59,17 @@ pub(crate) struct PrefetchReader {
 
 impl Drop for PrefetchReader {
     fn drop(&mut self) {
-        if let Some(task) = self.task.take() {
-            task.abort();
-        }
+        self.abort();
     }
 }
 
 impl PrefetchReader {
+    fn abort(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+
     pub(crate) fn spawn<F>(
         runtime: &StorageRuntime,
         producer: impl FnOnce(mpsc::Sender<vortex::array::ArrayRef>) -> F,
@@ -87,9 +91,7 @@ impl PrefetchReader {
     ) -> Option<StorageResult<vortex::array::ArrayRef>> {
         self.task.as_ref()?;
         let Some(item) = cancel.or_cancel(self.rx.recv()).await else {
-            if let Some(task) = self.task.take() {
-                task.abort();
-            }
+            self.abort();
             return None;
         };
         match item {
@@ -97,9 +99,7 @@ impl PrefetchReader {
             None => {
                 let task = self.task.as_mut()?;
                 let Some(joined) = cancel.or_cancel(task).await else {
-                    if let Some(task) = self.task.take() {
-                        task.abort();
-                    }
+                    self.abort();
                     return None;
                 };
                 self.task = None;
@@ -129,49 +129,14 @@ impl PrefetchReader {
                 Ok(batch) if batch.num_rows() == 0 => {
                     tokio::task::consume_budget().await;
                 }
-                res => return Some(res),
-            }
-        }
-    }
-}
-
-pub(crate) async fn stream_vortex_ranges(
-    file: &VortexFile,
-    ranges: &[Range<u64>],
-    proj: &BoundExpression,
-    filter: Option<&BoundExpression>,
-    cancel: &CancelToken,
-    tx: &mpsc::Sender<vortex::array::ArrayRef>,
-    mut on_chunk: impl FnMut(),
-) -> StorageResult<()> {
-    for range in ranges {
-        if cancel.stopped() {
-            return Ok(());
-        }
-        let mut builder = file
-            .scan()?
-            .with_row_range(range.clone())
-            .with_projection(proj.clone());
-        if let Some(f) = filter {
-            builder = builder.with_filter(f.clone());
-        }
-        let mut chunks = Box::pin(builder.into_array_stream()?);
-        loop {
-            let Some(Ok(permit)) = cancel.or_cancel(tx.reserve()).await else {
-                return Ok(());
-            };
-            match cancel.or_cancel(chunks.next()).await {
-                None => return Ok(()),
-                Some(None) => break,
-                Some(Some(chunk)) => {
-                    let array = chunk?;
-                    on_chunk();
-                    permit.send(array);
+                Ok(batch) => return Some(Ok(batch)),
+                Err(e) => {
+                    self.abort();
+                    return Some(Err(e));
                 }
             }
         }
     }
-    Ok(())
 }
 
 enum WorkerState {
@@ -532,6 +497,9 @@ async fn prefetch_split(
     rows: Range<u64>,
     tx: mpsc::Sender<vortex::array::ArrayRef>,
 ) -> StorageResult<()> {
+    if shared.stopped() {
+        return Ok(());
+    }
     let Some(opened) = shared
         .or_cancel(shared.files[file_index].open(&shared))
         .await
@@ -539,22 +507,36 @@ async fn prefetch_split(
         return Ok(());
     };
     let opened = opened?;
-    stream_vortex_ranges(
-        &opened.file,
-        std::slice::from_ref(&rows),
-        &opened.projection,
-        opened.filter.as_ref(),
-        &shared.cancel,
-        &tx,
-        || {
-            #[cfg(test)]
-            shared.chunks_read.fetch_add(1, Ordering::SeqCst);
-        },
-    )
-    .await
+    let mut builder = opened
+        .file
+        .scan()?
+        .with_row_range(rows)
+        .with_projection(opened.projection.clone());
+    if let Some(ref f) = opened.filter {
+        builder = builder.with_filter(f.clone());
+    }
+    let mut chunks = Box::pin(builder.into_array_stream()?);
+    loop {
+        let Some(Ok(permit)) = shared.or_cancel(tx.reserve()).await else {
+            return Ok(());
+        };
+        match shared.or_cancel(chunks.next()).await {
+            None | Some(None) => return Ok(()),
+            Some(Some(chunk)) => {
+                let array = chunk?;
+                #[cfg(test)]
+                shared.chunks_read.fetch_add(1, Ordering::SeqCst);
+                if array.is_empty() {
+                    tokio::task::consume_budget().await;
+                    continue;
+                }
+                permit.send(array);
+            }
+        }
+    }
 }
 
-fn to_record_batch(
+pub(crate) fn to_record_batch(
     session: &VortexSession,
     array: vortex::array::ArrayRef,
     schema: &SchemaRef,

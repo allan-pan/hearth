@@ -88,8 +88,8 @@ impl BlockIndex {
         }
     }
 
-    pub fn block_rows(&self) -> u32 {
-        self.block_rows.get()
+    pub fn block_rows(&self) -> NonZeroU32 {
+        self.block_rows
     }
 
     pub fn row_count(&self) -> u64 {
@@ -453,7 +453,7 @@ mod tests {
     use super::*;
     use crate::scan::CmpOp;
 
-    fn nz(v: u32) -> NonZeroU32 {
+    fn nonzero(v: u32) -> NonZeroU32 {
         NonZeroU32::new(v).unwrap()
     }
 
@@ -531,7 +531,7 @@ mod tests {
     #[test]
     fn round_trips_all_types_all_null_and_partial_blocks() {
         let batch = all_types_batch();
-        let index = BlockIndex::from_batch(&batch, nz(2));
+        let index = BlockIndex::from_batch(&batch, nonzero(2));
         assert_eq!(index.num_blocks(), 3);
         assert_eq!(index.block_row_range(0), 0..2);
         assert_eq!(index.block_row_range(1), 2..4);
@@ -540,7 +540,7 @@ mod tests {
         let encoded = index.encode().unwrap();
         let decoded = BlockIndex::decode(&encoded).unwrap();
 
-        assert_eq!(decoded.block_rows(), 2);
+        assert_eq!(decoded.block_rows(), nonzero(2));
         assert_eq!(decoded.row_count(), 5);
         assert_eq!(decoded.columns(), index.columns());
         assert_eq!(decoded.num_blocks(), 3);
@@ -598,7 +598,7 @@ mod tests {
 
     #[test]
     fn file_stats_aggregates_multi_block_bounds_and_null_counts() {
-        let index = BlockIndex::from_batch(&all_types_batch(), nz(2));
+        let index = BlockIndex::from_batch(&all_types_batch(), nonzero(2));
         let stats = index.file_stats();
         assert_eq!(stats.len(), 8);
 
@@ -702,7 +702,7 @@ mod tests {
             ],
         )
         .unwrap();
-        let idx = BlockIndex::from_batch(&batch, nz(2));
+        let idx = BlockIndex::from_batch(&batch, nonzero(2));
 
         // Coalesces b0 and b1 into 0..4, skips b2 (all-null), b3, b4.
         assert_eq!(
@@ -804,7 +804,7 @@ mod tests {
     #[test]
     fn column_bounds_handles_non_null_all_null_empty_ranges_and_unsupported_types() {
         let batch = all_types_batch();
-        let idx = BlockIndex::from_batch(&batch, nz(2));
+        let idx = BlockIndex::from_batch(&batch, nonzero(2));
 
         // b0 (0..2): sym in ["AAPL", "GOOG"], no nulls
         assert!(matches!(
@@ -869,13 +869,13 @@ mod tests {
         assert!(BlockIndex::decode(b"BAD!").is_err());
 
         let batch = all_types_batch();
-        let mut bytes = BlockIndex::from_batch(&batch, nz(2)).encode().unwrap();
+        let mut bytes = BlockIndex::from_batch(&batch, nonzero(2)).encode().unwrap();
         // Corrupt num_blocks (bytes 16..20: 4 magic + 4 block_rows + 8 row_count).
         bytes[16..20].copy_from_slice(&99u32.to_le_bytes());
         assert!(BlockIndex::decode(&bytes).is_err());
 
         // Trailing bytes rejected.
-        let mut with_tail = BlockIndex::from_batch(&batch, nz(2)).encode().unwrap();
+        let mut with_tail = BlockIndex::from_batch(&batch, nonzero(2)).encode().unwrap();
         with_tail.push(0);
         assert!(BlockIndex::decode(&with_tail).is_err());
 
@@ -939,7 +939,7 @@ mod tests {
             vec![Arc::new(Int64Array::from(vec![1, 2, 10, 20, 30, 40])) as ArrayRef],
         )
         .unwrap();
-        let idx = BlockIndex::from_batch(&batch, nz(2));
+        let idx = BlockIndex::from_batch(&batch, nonzero(2));
 
         // Pred matches blocks 1 ([10..20]) and 2 ([30..40]); restricting to [0..4] keeps only [2..4].
         let pred = Predicate::Compare {

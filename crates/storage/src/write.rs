@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use arrow::record_batch::RecordBatch;
 use vortex::arrow::ArrowSessionExt;
-use vortex::file::WriteOptionsSessionExt;
+use vortex::file::{WriteOptionsSessionExt, WriteStrategyBuilder};
 
 use crate::block_index::{BLOCK_INDEX_METADATA_KEY, BlockIndex, DEFAULT_BLOCK_ROWS};
 use crate::error::StorageResult;
@@ -71,9 +71,14 @@ fn write_vortex(
     runtime.handle().block_on(async {
         let schema = batch.schema();
         let array = session.arrow().from_arrow_record_batch(batch, &schema)?;
+        let strategy = WriteStrategyBuilder::from_session(&session)
+            .with_row_block_size(DEFAULT_BLOCK_ROWS.get() as usize)
+            .with_data_block_target_bytes(None)
+            .build();
         let mut file = tokio::fs::File::create_new(path).await?;
         session
             .write_options()
+            .with_strategy(strategy)
             .with_metadata_segment(BLOCK_INDEX_METADATA_KEY, index_bytes)
             .write(&mut file, array.to_array_stream())
             .await?;
@@ -190,5 +195,50 @@ mod tests {
         );
         let entries: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
         assert_eq!(entries.len(), 1, "temporary file left behind");
+    }
+
+    #[test]
+    fn multi_block_file_preserves_block_row_granularity() {
+        use arrow::array::Int64Array;
+        use futures::StreamExt;
+
+        let rt = StorageRuntime::new(1).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let block_rows = DEFAULT_BLOCK_ROWS.get() as usize;
+        let total_rows = block_rows * 2 + 123;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let ids = Arc::new(Int64Array::from_iter_values(0..total_rows as i64)) as ArrayRef;
+        let batch = RecordBatch::try_new(schema, vec![ids]).unwrap();
+
+        let file = write_tablefile(&rt, dir.path(), 1, batch).unwrap();
+        assert_eq!(file.row_count, total_rows as u64);
+
+        let chunk_lens: Vec<usize> = rt.handle().block_on(async {
+            let opened = rt
+                .session()
+                .open_options()
+                .include_metadata()
+                .open_path(&file.path)
+                .await
+                .unwrap();
+            let index = BlockIndex::decode(
+                opened
+                    .metadata_segment(BLOCK_INDEX_METADATA_KEY)
+                    .unwrap()
+                    .as_slice(),
+            )
+            .unwrap();
+            assert_eq!(index.num_blocks(), 3);
+
+            let mut stream = Box::pin(opened.scan().unwrap().into_array_stream().unwrap());
+            let mut lens = Vec::new();
+            while let Some(chunk) = stream.next().await {
+                lens.push(chunk.unwrap().len());
+            }
+            lens
+        });
+
+        assert_eq!(chunk_lens, vec![block_rows, block_rows, 123]);
     }
 }

@@ -267,6 +267,7 @@ pub async fn scan_ordered_async(
                 FileRunSpec {
                     file: cached.file.clone(),
                     ranges: surviving_ranges,
+                    block_rows: cached.block_index.block_rows(),
                 },
                 bounds,
             ));
