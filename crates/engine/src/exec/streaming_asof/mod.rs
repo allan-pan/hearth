@@ -700,6 +700,8 @@ pub(super) struct MatchBuffer {
     batch_rows: usize,
     matches: Vec<Option<(usize, usize)>>,
     right_col_count: usize,
+    #[cfg(test)]
+    compactions: usize,
 }
 
 impl MatchBuffer {
@@ -709,6 +711,8 @@ impl MatchBuffer {
             batch_rows: 0,
             matches: Vec::with_capacity(num_rows),
             right_col_count,
+            #[cfg(test)]
+            compactions: 0,
         }
     }
 
@@ -731,6 +735,16 @@ impl MatchBuffer {
             _ => match self.batches.iter().position(|&(id, _)| id == batch_id) {
                 Some(idx) => idx,
                 None => {
+                    let has_compacted = self
+                        .batches
+                        .first()
+                        .is_some_and(|&(id, _)| id == COMPACTED_BATCH_ID);
+                    let uncompacted_batches = self.batches.len() - usize::from(has_compacted);
+                    if self.batches.len() >= MAX_POOLED_BATCHES
+                        || (uncompacted_batches >= 4 && self.batch_rows > 4 * DEFAULT_BATCH_SIZE)
+                    {
+                        self.compact()?;
+                    }
                     let idx = self.batches.len();
                     self.batch_rows += batch.num_rows();
                     self.batches.push((batch_id, batch.clone()));
@@ -739,14 +753,14 @@ impl MatchBuffer {
             },
         };
         self.matches.push(Some((slot, row_idx)));
-
-        if self.batches.len() >= MAX_POOLED_BATCHES || self.batch_rows > 4 * DEFAULT_BATCH_SIZE {
-            self.compact()?;
-        }
         Ok(())
     }
 
     fn compact(&mut self) -> EngineResult<()> {
+        #[cfg(test)]
+        {
+            self.compactions += 1;
+        }
         let mut live_pairs: Vec<(usize, usize)> = Vec::new();
         for m in &mut self.matches {
             if let Some(pair) = m.as_mut() {

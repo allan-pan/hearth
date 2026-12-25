@@ -1026,6 +1026,54 @@ fn int32_and_date32_timestamps_and_zero_column_match_buffer() {
         assert_eq!(out.num_columns(), 2);
         assert_eq!(out.num_rows(), expect_rows);
     }
+
+    let r_schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+    let make_big = |offset: i64| {
+        RecordBatch::try_new(
+            Arc::clone(&r_schema),
+            vec![Arc::new(Int64Array::from_iter_values(offset..offset + 40_000)) as ArrayRef],
+        )
+        .unwrap()
+    };
+    let big_a = make_big(0);
+    let big_b = make_big(100_000);
+
+    let mut single_buf = MatchBuffer::with_capacity(8_192, 1);
+    for i in 0..8_192 {
+        single_buf.push_match(1, &big_a, i * 4).unwrap();
+    }
+    assert_eq!(single_buf.compactions, 0);
+
+    let mut alternating_buf = MatchBuffer::with_capacity(200, 1);
+    for i in 0..200 {
+        let (id, batch) = if i % 2 == 0 { (1, &big_a) } else { (2, &big_b) };
+        alternating_buf.push_match(id, batch, i).unwrap();
+    }
+    assert_eq!(alternating_buf.compactions, 0);
+
+    let mut multi_buf = MatchBuffer::with_capacity(5, 1);
+    for id in 1..=5u64 {
+        let batch = make_big(id as i64 * 100_000);
+        multi_buf.push_match(id, &batch, 7).unwrap();
+    }
+    assert_eq!(multi_buf.compactions, 1);
+    let out_schema = Arc::new(Schema::new(vec![
+        Field::new("l", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let l5 = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new("l", DataType::Int64, false)])),
+        vec![Arc::new(Int64Array::from(vec![1, 2, 3, 4, 5])) as ArrayRef],
+    )
+    .unwrap();
+    let out = multi_buf
+        .finish(&l5, &r_schema, &out_schema, AsofJoinType::Left)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        out.column(1).as_primitive::<Int64Type>().values(),
+        &[100_007, 200_007, 300_007, 400_007, 500_007]
+    );
 }
 
 #[test]
