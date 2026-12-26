@@ -544,7 +544,7 @@ fn narrow_filter_keeps_only_matching_file() {
 #[test]
 fn block_pruning_cuts_splits_only_over_surviving_ranges_and_counts_skipped_blocks() {
     let batch = id_batch(40_960); // 5 full blocks of 8,192 rows: [0..8192), ..., [32768..40960)
-    let idx = BlockIndex::from_batch(&batch, DEFAULT_BLOCK_ROWS);
+    let idx = BlockIndex::from_batch(&batch, DEFAULT_BLOCK_ROWS).unwrap();
     let tf = TableFile {
         id: 1,
         path: PathBuf::from("1.vortex"),
@@ -583,7 +583,7 @@ fn block_pruning_cuts_splits_only_over_surviving_ranges_and_counts_skipped_block
         )) as ArrayRef],
     )
     .unwrap();
-    let gapped_idx = BlockIndex::from_batch(&gapped, DEFAULT_BLOCK_ROWS);
+    let gapped_idx = BlockIndex::from_batch(&gapped, DEFAULT_BLOCK_ROWS).unwrap();
     let gapped_tf = TableFile {
         id: 2,
         path: PathBuf::from("2.vortex"),

@@ -30,7 +30,7 @@ pub fn write_tablefile(
     batch: RecordBatch,
 ) -> StorageResult<TableFile> {
     let path = TableFile::path_in(dir, id);
-    let block_index = BlockIndex::from_batch(&batch, DEFAULT_BLOCK_ROWS);
+    let block_index = BlockIndex::from_batch(&batch, DEFAULT_BLOCK_ROWS)?;
     let index_bytes = block_index.encode()?;
     let stats = block_index.file_stats();
     let row_count = batch.num_rows() as u64;
