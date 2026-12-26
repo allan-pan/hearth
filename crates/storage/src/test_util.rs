@@ -8,6 +8,7 @@ use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use tempfile::TempDir;
 
+use crate::compact::CompactionConfig;
 use crate::ingest::{SyncPolicy, WriteConfig};
 use crate::runtime::StorageRuntime;
 use crate::table::Snapshot;
@@ -17,6 +18,7 @@ pub(crate) fn write_config(sync: SyncPolicy, flush_rows: usize) -> WriteConfig {
     WriteConfig {
         sync,
         flush_rows: NonZeroUsize::new(flush_rows).unwrap(),
+        compaction: CompactionConfig::disabled(),
     }
 }
 

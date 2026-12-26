@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::error::{StorageError, StorageResult};
-use crate::ingest::{TableWriter, WriteConfig, load_table_readonly};
+use crate::ingest::{TableWriter, ValidatedWriteConfig, WriteConfig, load_table_readonly};
 use crate::manifest::ManifestLog;
 use crate::runtime::StorageRuntime;
 use crate::table::{Snapshot, TableSpec};
@@ -19,7 +19,7 @@ const STAGING_SUFFIX: &str = ".tmp";
 pub struct TableStore {
     runtime: Arc<StorageRuntime>,
     root_dir: PathBuf,
-    config: WriteConfig,
+    config: ValidatedWriteConfig,
     create_lock: Mutex<()>,
     tables: RwLock<HashMap<String, Arc<TableWriter>>>,
 }
@@ -30,6 +30,7 @@ impl TableStore {
         root_dir: PathBuf,
         config: WriteConfig,
     ) -> StorageResult<Self> {
+        let config = config.validated()?;
         std::fs::create_dir_all(&root_dir)?;
 
         let discovered = discover_entries(&root_dir)?;
@@ -39,7 +40,7 @@ impl TableStore {
         }
         let mut tables = HashMap::with_capacity(discovered.tables.len());
         for (table_name, path) in discovered.tables {
-            let writer = TableWriter::open(runtime.clone(), path, config)?;
+            let writer = TableWriter::open_validated(runtime.clone(), path, config)?;
             tables.insert(table_name, Arc::new(writer));
         }
 
@@ -89,7 +90,7 @@ impl TableStore {
             return Err(err);
         }
 
-        let writer = Arc::new(TableWriter::open(
+        let writer = Arc::new(TableWriter::open_validated(
             self.runtime.clone(),
             table_dir,
             self.config,
@@ -406,5 +407,38 @@ mod tests {
         assert_eq!(snap.files.len(), 1);
         assert_eq!(snap.files[0].row_count, 4);
         assert!(snap.mem_batches.is_empty());
+    }
+
+    #[test]
+    fn open_and_writer_reject_invalid_compaction_config_before_touching_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = Arc::new(StorageRuntime::new(1).unwrap());
+        let bad_config = WriteConfig {
+            compaction: crate::compact::CompactionConfig {
+                min_files: 1,
+                ..crate::compact::CompactionConfig::default()
+            },
+            ..write_config(SyncPolicy::None, 100)
+        };
+
+        let store_path = dir.path().join("store");
+        assert!(matches!(
+            TableStore::open(rt.clone(), store_path.clone(), bad_config),
+            Err(StorageError::Plan(_))
+        ));
+        assert!(!store_path.exists());
+
+        let writer_parent = dir.path().join("nested");
+        let writer_path = writer_parent.join("table");
+        assert!(matches!(
+            TableWriter::create(rt.clone(), writer_path.clone(), test_spec(), bad_config),
+            Err(StorageError::Plan(_))
+        ));
+        assert!(!writer_parent.exists());
+
+        assert!(matches!(
+            TableWriter::open(rt, writer_path, bad_config),
+            Err(StorageError::Plan(_))
+        ));
     }
 }

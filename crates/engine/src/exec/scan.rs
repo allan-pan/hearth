@@ -411,6 +411,7 @@ mod tests {
     #[test]
     fn ordered_scan_source_streams_sorted_partitions_handles_extra_workers_and_respects_limit() {
         use std::num::NonZeroUsize;
+        use storage::compact::CompactionConfig;
         use storage::ingest::{SyncPolicy, TableWriter, WriteConfig};
         use storage::table::TableSpec;
 
@@ -434,6 +435,7 @@ mod tests {
             WriteConfig {
                 sync: SyncPolicy::None,
                 flush_rows: NonZeroUsize::new(10_000_000).unwrap(),
+                compaction: CompactionConfig::disabled(),
             },
         )
         .unwrap();

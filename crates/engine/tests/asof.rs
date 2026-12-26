@@ -14,6 +14,7 @@ use arrow::record_batch::RecordBatch;
 use arrow::util::display::array_value_to_string;
 
 use engine::{Engine, QueryResult};
+use storage::compact::CompactionConfig;
 use storage::ingest::{SyncPolicy, WriteConfig};
 use storage::runtime::StorageRuntime;
 use storage::store::TableStore;
@@ -35,6 +36,7 @@ fn write_config() -> WriteConfig {
     WriteConfig {
         sync: SyncPolicy::EveryBatch,
         flush_rows: NonZeroUsize::new(10_000).unwrap(),
+        compaction: CompactionConfig::default(),
     }
 }
 

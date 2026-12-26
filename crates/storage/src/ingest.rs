@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use arrow::compute::concat_batches;
 use arrow::record_batch::RecordBatch;
 
+use crate::compact::{CompactionConfig, ValidatedCompactionConfig};
 use crate::error::{StorageError, StorageResult};
 use crate::manifest::{ManifestLog, ManifestRecovered};
 use crate::runtime::StorageRuntime;
@@ -29,6 +30,29 @@ pub enum SyncPolicy {
 pub struct WriteConfig {
     pub sync: SyncPolicy,
     pub flush_rows: NonZeroUsize,
+    pub compaction: CompactionConfig,
+}
+
+impl WriteConfig {
+    pub fn validate(&self) -> StorageResult<()> {
+        (*self).validated().map(|_| ())
+    }
+
+    pub(crate) fn validated(self) -> StorageResult<ValidatedWriteConfig> {
+        Ok(ValidatedWriteConfig {
+            sync: self.sync,
+            flush_rows: self.flush_rows,
+            compaction: self.compaction.validated()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ValidatedWriteConfig {
+    sync: SyncPolicy,
+    flush_rows: NonZeroUsize,
+    #[allow(dead_code)]
+    compaction: ValidatedCompactionConfig,
 }
 
 struct ActiveBuffer {
@@ -208,6 +232,7 @@ impl TableWriter {
         spec: TableSpec,
         config: WriteConfig,
     ) -> StorageResult<Self> {
+        let config = config.validated()?;
         if let Some(parent) = dir.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -230,6 +255,15 @@ impl TableWriter {
         dir: PathBuf,
         config: WriteConfig,
     ) -> StorageResult<Self> {
+        let config = config.validated()?;
+        Self::open_validated(runtime, dir, config)
+    }
+
+    pub(crate) fn open_validated(
+        runtime: Arc<StorageRuntime>,
+        dir: PathBuf,
+        config: ValidatedWriteConfig,
+    ) -> StorageResult<Self> {
         let (manifest, recovered) = ManifestLog::open(&dir)?;
         Self::finish_open(runtime, dir, config, manifest, recovered)
     }
@@ -237,7 +271,7 @@ impl TableWriter {
     fn finish_open(
         runtime: Arc<StorageRuntime>,
         dir: PathBuf,
-        config: WriteConfig,
+        config: ValidatedWriteConfig,
         manifest: ManifestLog,
         recovered: ManifestRecovered,
     ) -> StorageResult<Self> {

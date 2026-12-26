@@ -8,6 +8,7 @@ use arrow::datatypes::{
     DataType, Field, Float64Type, Int64Type, Schema, SchemaRef, TimeUnit, TimestampNanosecondType,
 };
 use arrow::record_batch::RecordBatch;
+use storage::compact::CompactionConfig;
 use storage::ingest::{SyncPolicy, TableWriter, WriteConfig};
 use storage::ordered::SplitAlignment;
 use storage::runtime::StorageRuntime;
@@ -574,6 +575,7 @@ fn multi_worker_ordered_scan_and_streaming_agg_preserve_order_with_nulls_live_me
         WriteConfig {
             sync: SyncPolicy::None,
             flush_rows: NonZeroUsize::new(10_000_000).unwrap(),
+            compaction: CompactionConfig::disabled(),
         },
     )
     .unwrap();
@@ -738,6 +740,7 @@ fn multi_worker_prefix_hash_with_time_bucket_alignment_never_splits_a_bucket() {
         WriteConfig {
             sync: SyncPolicy::None,
             flush_rows: NonZeroUsize::new(10_000_000).unwrap(),
+            compaction: CompactionConfig::disabled(),
         },
     )
     .unwrap();

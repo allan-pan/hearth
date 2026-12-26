@@ -7,6 +7,7 @@ use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use arrow::record_batch::RecordBatch;
 
 use engine::Engine;
+use storage::compact::CompactionConfig;
 use storage::ingest::{SyncPolicy, WriteConfig};
 use storage::runtime::StorageRuntime;
 use storage::store::TableStore;
@@ -20,6 +21,7 @@ fn write_config(sync: SyncPolicy, flush_rows: usize) -> WriteConfig {
     WriteConfig {
         sync,
         flush_rows: NonZeroUsize::new(flush_rows).unwrap(),
+        compaction: CompactionConfig::default(),
     }
 }
 

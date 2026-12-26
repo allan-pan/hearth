@@ -10,6 +10,7 @@ use arrow::util::display::array_value_to_string;
 
 use engine::catalog::Catalog;
 use engine::{Engine, QueryResult};
+use storage::compact::CompactionConfig;
 use storage::ingest::{SyncPolicy, WriteConfig};
 use storage::ordered::{SplitAlignment, plan_key_ranges};
 use storage::runtime::StorageRuntime;
@@ -50,6 +51,7 @@ fn write_config() -> WriteConfig {
     WriteConfig {
         sync: SyncPolicy::None,
         flush_rows: NonZeroUsize::new(100_000).unwrap(),
+        compaction: CompactionConfig::disabled(),
     }
 }
 

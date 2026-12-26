@@ -1,4 +1,3 @@
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use arrow::array::{
@@ -9,9 +8,10 @@ use arrow::record_batch::RecordBatch;
 use futures::FutureExt;
 
 use super::*;
-use crate::ingest::{SyncPolicy, TableWriter, WriteConfig};
+use crate::ingest::{SyncPolicy, TableWriter};
 use crate::scan::CmpOp;
 use crate::table::TableSpec;
+use crate::test_util::write_config;
 use crate::value::Literal;
 
 fn partition_is_merge(handle: &OrderedScanHandle, idx: usize) -> bool {
@@ -61,10 +61,7 @@ fn flush_sorted_files(
         Arc::clone(rt),
         dir.path().join("tbl"),
         spec,
-        WriteConfig {
-            sync: SyncPolicy::None,
-            flush_rows: NonZeroUsize::new(10_000_000).unwrap(),
-        },
+        write_config(SyncPolicy::None, 10_000_000),
     )
     .unwrap();
     for batch in file_batches {

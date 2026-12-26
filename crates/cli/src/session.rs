@@ -254,6 +254,7 @@ mod tests {
 
     use arrow::array::{ArrayRef, Int64Array, StringViewArray};
     use arrow::datatypes::{DataType, Field, Schema};
+    use storage::compact::CompactionConfig;
     use storage::ingest::{SyncPolicy, WriteConfig};
     use storage::runtime::StorageRuntime;
     use storage::store::TableStore;
@@ -276,6 +277,7 @@ mod tests {
             WriteConfig {
                 sync: SyncPolicy::EveryBatch,
                 flush_rows: NonZeroUsize::new(100).unwrap(),
+                compaction: CompactionConfig::default(),
             },
         )
         .unwrap();

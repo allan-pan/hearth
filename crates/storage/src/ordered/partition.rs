@@ -276,7 +276,6 @@ pub(super) fn range_to_predicate(column: &str, nullable: bool, range: &KeyRange)
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroUsize;
     use std::sync::Arc;
 
     use arrow::array::{ArrayRef, Int64Array, StringViewArray, TimestampNanosecondArray};
@@ -284,8 +283,9 @@ mod tests {
     use arrow::record_batch::RecordBatch;
 
     use super::*;
-    use crate::ingest::{SyncPolicy, TableWriter, WriteConfig};
+    use crate::ingest::{SyncPolicy, TableWriter};
     use crate::table::TableSpec;
+    use crate::test_util::write_config;
 
     fn sym_ts_schema(sym_col: &str) -> SchemaRef {
         Arc::new(Schema::new(vec![
@@ -322,10 +322,7 @@ mod tests {
             Arc::clone(rt),
             dir.path().join("tbl"),
             spec,
-            WriteConfig {
-                sync: SyncPolicy::None,
-                flush_rows: NonZeroUsize::new(10_000_000).unwrap(),
-            },
+            write_config(SyncPolicy::None, 10_000_000),
         )
         .unwrap();
         for batch in batches {

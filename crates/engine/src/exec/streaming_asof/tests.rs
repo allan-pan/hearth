@@ -10,6 +10,7 @@ use arrow::datatypes::{
     TimestampNanosecondType,
 };
 use arrow::record_batch::RecordBatch;
+use storage::compact::CompactionConfig;
 use storage::ingest::{SyncPolicy, TableWriter, WriteConfig};
 use storage::ordered::{SplitAlignment, plan_key_ranges};
 use storage::runtime::StorageRuntime;
@@ -79,6 +80,7 @@ fn flush_sorted(
         WriteConfig {
             sync: SyncPolicy::None,
             flush_rows: NonZeroUsize::new(10_000_000).unwrap(),
+            compaction: CompactionConfig::disabled(),
         },
     )
     .unwrap();
