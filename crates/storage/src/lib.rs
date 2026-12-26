@@ -7,6 +7,7 @@
 //! - [`runtime::StorageRuntime`] shared worker thread pool
 
 pub mod block_index;
+pub mod compact;
 pub mod error;
 pub mod ingest;
 pub mod ordered;
