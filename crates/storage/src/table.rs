@@ -82,6 +82,17 @@ impl Snapshot {
         }
     }
 
+    pub(crate) fn for_spec(spec: &TableSpec, files: &[TableFile]) -> Self {
+        Snapshot {
+            version: 0,
+            files: Arc::from(files),
+            schema: spec.schema().clone(),
+            sort_key: spec.sort_key_arc(),
+            mem_batches: Arc::new([]),
+            pin: None,
+        }
+    }
+
     pub fn row_count(&self) -> u64 {
         let file_rows: u64 = self.files.iter().map(|f| f.row_count).sum();
         let mem_rows: u64 = self.mem_batches.iter().map(|b| b.num_rows() as u64).sum();

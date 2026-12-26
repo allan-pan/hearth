@@ -89,6 +89,17 @@ impl OrderedScanHandle {
     pub fn pruning_report(&self) -> &PruningReport {
         &self.pruning_report
     }
+
+    #[cfg(test)]
+    pub(crate) fn is_partition_disjoint(&self, partition_id: usize) -> bool {
+        let guard = self.partitions[partition_id]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        matches!(
+            guard.as_ref().expect("partition already taken"),
+            PartitionPlan::Disjoint { .. }
+        )
+    }
 }
 
 pub(super) struct OrderedScanShared {

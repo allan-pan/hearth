@@ -14,13 +14,6 @@ use crate::scan::CmpOp;
 use crate::table::TableSpec;
 use crate::value::Literal;
 
-fn partition_is_disjoint(handle: &OrderedScanHandle, idx: usize) -> bool {
-    matches!(
-        *handle.partitions[idx].lock().unwrap(),
-        Some(PartitionPlan::Disjoint { .. })
-    )
-}
-
 fn partition_is_merge(handle: &OrderedScanHandle, idx: usize) -> bool {
     matches!(
         *handle.partitions[idx].lock().unwrap(),
@@ -174,7 +167,7 @@ fn disjoint_fast_path_activates_for_non_overlapping_files_and_merges_on_composit
             vec![KeyRange::full()],
         ))
         .unwrap();
-    assert!(partition_is_disjoint(&handle, 0));
+    assert!(handle.is_partition_disjoint(0));
     let rows = collect_ordered(&rt, &handle);
     assert_eq!(
         rows,
@@ -240,7 +233,7 @@ fn disjoint_fast_path_activates_for_non_overlapping_files_and_merges_on_composit
             vec![KeyRange::full()],
         ))
         .unwrap();
-    assert!(partition_is_disjoint(&single_handle, 0));
+    assert!(single_handle.is_partition_disjoint(0));
 }
 
 #[test]
@@ -534,7 +527,7 @@ fn per_partition_mem_filter_preserves_disjoint_fast_path_for_unaffected_partitio
 
     // Partition 0 (AAPL) has a surviving mem row -> Merge; Partition 1 (MSFT) has none -> Disjoint.
     assert!(partition_is_merge(&handle, 0));
-    assert!(partition_is_disjoint(&handle, 1));
+    assert!(handle.is_partition_disjoint(1));
 
     let rows = collect_ordered(&rt, &handle);
     assert_eq!(
@@ -586,7 +579,7 @@ fn empty_projection_preserves_row_counts_on_disjoint_and_merge_paths() {
                 vec![KeyRange::full()],
             ))
             .unwrap();
-        assert_eq!(partition_is_disjoint(&handle, 0), expect_disjoint);
+        assert_eq!(handle.is_partition_disjoint(0), expect_disjoint);
         let count: usize = rt.handle().block_on(async {
             let mut worker = handle.take_worker(0).unwrap();
             let mut total = 0;
@@ -833,7 +826,7 @@ fn multi_block_ordered_scan_bounds_batch_sizes_on_disjoint_and_merge_paths() {
             vec![KeyRange::full()],
         ))
         .unwrap();
-    assert!(partition_is_disjoint(&disjoint_handle, 0));
+    assert!(disjoint_handle.is_partition_disjoint(0));
 
     let disjoint_total = rt.handle().block_on(async {
         let mut w = disjoint_handle.take_worker(0).unwrap();
@@ -862,7 +855,7 @@ fn multi_block_ordered_scan_bounds_batch_sizes_on_disjoint_and_merge_paths() {
             vec![KeyRange::full()],
         ))
         .unwrap();
-    assert!(partition_is_disjoint(&pruned_handle, 0));
+    assert!(pruned_handle.is_partition_disjoint(0));
     assert!(pruned_handle.pruning_report().blocks_skipped > 0);
     let pruned_count: usize = rt.handle().block_on(async {
         let mut w = pruned_handle.take_worker(0).unwrap();

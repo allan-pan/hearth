@@ -1,8 +1,20 @@
 use std::num::NonZeroU64;
+use std::ops::ControlFlow;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use arrow::record_batch::RecordBatch;
+use arrow::row::{OwnedRow, RowConverter};
 
 use crate::block_index::BLOCK_ROWS;
 use crate::error::{StorageError, StorageResult};
-use crate::table::TableFile;
+use crate::ordered::{KeyRange, OrderedScanHandle, OrderedScanWorker, scan_ordered_async};
+use crate::runtime::StorageRuntime;
+use crate::scan::{Predicate, Projection};
+use crate::stream::{BatchStream, scan};
+use crate::table::{Snapshot, TableFile, TableSpec, sort_key_converter};
+use crate::write::write_tablefile_batches;
 
 const DEFAULT_MIN_FILES: usize = 4;
 const DEFAULT_MAX_FILES_PER_JOB: usize = 32;
@@ -147,188 +159,374 @@ pub(crate) fn pick_tier_job(
     None
 }
 
-#[cfg(test)]
-mod tests {
-    use std::path::Path;
+#[allow(dead_code)]
+pub(crate) struct CompactionOutput {
+    pub(crate) files: Vec<TableFile>,
+    pub(crate) stats: CompactionStats,
+}
 
-    use super::*;
+enum CompactionStream {
+    Sorted {
+        worker: OrderedScanWorker,
+        handle: OrderedScanHandle,
+    },
+    Unsorted(BatchStream),
+}
 
-    fn fake_file(id: u64, row_count: u64) -> TableFile {
-        TableFile {
-            id,
-            path: TableFile::path_in(Path::new("."), id),
-            row_count,
-            size_bytes: row_count * 8,
-            stats: Vec::new(),
+impl CompactionStream {
+    fn open(runtime: &Arc<StorageRuntime>, snapshot: &Snapshot) -> StorageResult<Self> {
+        let projection = Projection::all(&snapshot.schema);
+        if snapshot.sort_key.is_empty() {
+            Ok(Self::Unsorted(scan(
+                runtime,
+                snapshot,
+                &projection,
+                &Predicate::True,
+                None,
+            )?))
+        } else {
+            let handle = runtime.handle().block_on(scan_ordered_async(
+                runtime,
+                snapshot,
+                &projection,
+                &Predicate::True,
+                vec![KeyRange::full()],
+            ))?;
+            let worker = handle
+                .take_worker(0)
+                .ok_or_else(|| StorageError::Internal("ordered scan missing partition 0".into()))?;
+            Ok(Self::Sorted { worker, handle })
         }
     }
 
-    #[test]
-    fn config_defaults_and_validation() {
-        let default = CompactionConfig::default();
-        assert!(default.enabled);
-        assert_eq!(default.min_files, 4);
-        assert_eq!(default.max_files_per_job, 32);
-        assert_eq!(default.tier_size_ratio.get(), 2);
-        assert_eq!(default.target_file_rows.get(), 2_097_152);
-        assert_eq!(default.max_file_rows.get(), 4_194_304);
-        default.validate().unwrap();
-
-        let disabled = CompactionConfig::disabled();
-        assert!(!disabled.enabled);
-        disabled.validate().unwrap();
-
-        for min_files in [0, 1] {
-            let bad = CompactionConfig {
-                min_files,
-                ..default
-            };
-            assert!(matches!(bad.validate(), Err(StorageError::Plan(_))));
+    fn next_batch(&mut self, runtime: &StorageRuntime) -> Option<StorageResult<RecordBatch>> {
+        match self {
+            Self::Sorted { worker, .. } => runtime.handle().block_on(worker.next_batch()),
+            Self::Unsorted(stream) => stream.next(),
         }
-
-        let bad_max_files = CompactionConfig {
-            min_files: 4,
-            max_files_per_job: 3,
-            ..default
-        };
-        assert!(matches!(
-            bad_max_files.validate(),
-            Err(StorageError::Plan(_))
-        ));
-
-        let bad_max_rows = CompactionConfig {
-            target_file_rows: NonZeroU64::new(1_000).unwrap(),
-            max_file_rows: NonZeroU64::new(1_999).unwrap(),
-            ..default
-        };
-        assert!(matches!(
-            bad_max_rows.validate(),
-            Err(StorageError::Plan(_))
-        ));
-
-        let overflow_target = CompactionConfig {
-            target_file_rows: NonZeroU64::new(u64::MAX).unwrap(),
-            max_file_rows: NonZeroU64::new(u64::MAX).unwrap(),
-            ..default
-        };
-        assert!(matches!(
-            overflow_target.validate(),
-            Err(StorageError::Plan(_))
-        ));
-    }
-
-    #[test]
-    fn pick_tier_job_selects_lowest_eligible_tier_caps_max_files_and_breaks_ties_by_id() {
-        let cfg = CompactionConfig {
-            min_files: 3,
-            max_files_per_job: 4,
-            tier_size_ratio: NonZeroU64::new(2).unwrap(),
-            target_file_rows: NonZeroU64::new(10_000).unwrap(),
-            max_file_rows: NonZeroU64::new(20_000).unwrap(),
-            enabled: true,
-        }
-        .validated()
-        .unwrap();
-
-        let files = vec![
-            fake_file(20, 5_000),
-            fake_file(21, 6_000),
-            fake_file(22, 7_000),
-            fake_file(1, 100),
-            fake_file(2, 150),
-            fake_file(14, 1_500),
-            fake_file(12, 1_000),
-            fake_file(10, 1_000),
-            fake_file(15, 2_000),
-            fake_file(13, 1_200),
-        ];
-
-        let picked = pick_tier_job(&files, &cfg).unwrap();
-        let picked_ids: Vec<u64> = picked.iter().map(|f| f.id).collect();
-        assert_eq!(picked_ids, vec![10, 12, 13, 14]);
-    }
-
-    #[test]
-    fn pick_tier_job_does_not_starve_tier_after_stray_smaller_file() {
-        let cfg = CompactionConfig {
-            min_files: 4,
-            max_files_per_job: 8,
-            tier_size_ratio: NonZeroU64::new(2).unwrap(),
-            target_file_rows: NonZeroU64::new(100_000).unwrap(),
-            max_file_rows: NonZeroU64::new(200_000).unwrap(),
-            enabled: true,
-        }
-        .validated()
-        .unwrap();
-
-        let files = vec![
-            fake_file(1, 5_500),
-            fake_file(2, 10_000),
-            fake_file(3, 10_000),
-            fake_file(4, 12_000),
-            fake_file(5, 12_000),
-        ];
-        let picked = pick_tier_job(&files, &cfg).unwrap();
-        let picked_ids: Vec<u64> = picked.iter().map(|f| f.id).collect();
-        assert_eq!(picked_ids, vec![2, 3, 4, 5]);
-    }
-
-    #[test]
-    fn pick_tier_job_respects_disabled_target_rows_ratio_one_and_zero_row_files() {
-        let disabled = CompactionConfig::disabled().validated().unwrap();
-        let small = vec![
-            fake_file(1, 10),
-            fake_file(2, 10),
-            fake_file(3, 10),
-            fake_file(4, 10),
-        ];
-        assert!(pick_tier_job(&small, &disabled).is_none());
-
-        let cfg = CompactionConfig {
-            min_files: 3,
-            max_files_per_job: 8,
-            tier_size_ratio: NonZeroU64::new(2).unwrap(),
-            target_file_rows: NonZeroU64::new(1_000).unwrap(),
-            max_file_rows: NonZeroU64::new(2_000).unwrap(),
-            enabled: true,
-        }
-        .validated()
-        .unwrap();
-
-        let large_only = vec![
-            fake_file(1, 1_000),
-            fake_file(2, 1_000),
-            fake_file(3, 1_500),
-            fake_file(4, 2_000),
-        ];
-        assert!(pick_tier_job(&large_only, &cfg).is_none());
-
-        let with_zero_rows = vec![
-            fake_file(1, 0),
-            fake_file(2, 1),
-            fake_file(3, 2),
-            fake_file(4, 5),
-        ];
-        let picked = pick_tier_job(&with_zero_rows, &cfg).unwrap();
-        let picked_ids: Vec<u64> = picked.iter().map(|f| f.id).collect();
-        assert_eq!(picked_ids, vec![1, 2, 3]);
-
-        let exact_ratio = CompactionConfig {
-            min_files: 3,
-            tier_size_ratio: NonZeroU64::new(1).unwrap(),
-            ..CompactionConfig::default()
-        }
-        .validated()
-        .unwrap();
-        let mixed = vec![
-            fake_file(1, 100),
-            fake_file(2, 101),
-            fake_file(3, 200),
-            fake_file(4, 200),
-            fake_file(5, 200),
-        ];
-        let picked = pick_tier_job(&mixed, &exact_ratio).unwrap();
-        let picked_ids: Vec<u64> = picked.iter().map(|f| f.id).collect();
-        assert_eq!(picked_ids, vec![3, 4, 5]);
     }
 }
+
+impl Drop for CompactionStream {
+    fn drop(&mut self) {
+        if let Self::Sorted { handle, .. } = self {
+            handle.cancel();
+        }
+    }
+}
+
+struct OutputGuard {
+    files: Vec<TableFile>,
+    rows_written: u64,
+}
+
+impl OutputGuard {
+    fn new() -> Self {
+        Self {
+            files: Vec::new(),
+            rows_written: 0,
+        }
+    }
+
+    fn push(&mut self, file: TableFile) {
+        self.rows_written += file.row_count;
+        self.files.push(file);
+    }
+
+    fn disarm(mut self) -> Vec<TableFile> {
+        std::mem::take(&mut self.files)
+    }
+}
+
+impl Drop for OutputGuard {
+    fn drop(&mut self) {
+        for file in &self.files {
+            let _ = std::fs::remove_file(&file.path);
+        }
+    }
+}
+
+enum SplitMode {
+    FixedTarget,
+    LeadingKey {
+        col_idx: usize,
+        converter: RowConverter,
+        last_key: Option<OwnedRow>,
+    },
+}
+
+struct FileSplitter {
+    target: u64,
+    max: u64,
+    mode: SplitMode,
+}
+
+impl FileSplitter {
+    fn new(spec: &TableSpec, config: &ValidatedCompactionConfig) -> StorageResult<Self> {
+        let mode = match spec.sort_key().first() {
+            None => SplitMode::FixedTarget,
+            Some(leading_col) => {
+                let col_idx = spec.schema().index_of(leading_col)?;
+                let converter = sort_key_converter(spec.schema(), &[col_idx])?;
+                SplitMode::LeadingKey {
+                    col_idx,
+                    converter,
+                    last_key: None,
+                }
+            }
+        };
+        Ok(Self {
+            target: config.get().target_file_rows.get(),
+            max: config.get().max_file_rows.get(),
+            mode,
+        })
+    }
+
+    fn reset_file(&mut self) {
+        if let SplitMode::LeadingKey { last_key, .. } = &mut self.mode {
+            *last_key = None;
+        }
+    }
+
+    fn next_cut(
+        &mut self,
+        batch: &RecordBatch,
+        offset: usize,
+        current_rows: u64,
+        remaining_from_file_start: u64,
+    ) -> StorageResult<Option<usize>> {
+        if remaining_from_file_start <= self.max {
+            return Ok(None);
+        }
+
+        let rem_in_batch = batch.num_rows() - offset;
+        let rem_u64 = rem_in_batch as u64;
+        let min_take = self.target.saturating_sub(current_rows);
+        if min_take > rem_u64 {
+            return Ok(None);
+        }
+
+        let lo = min_take as usize;
+        let SplitMode::LeadingKey {
+            col_idx,
+            converter,
+            last_key,
+        } = &mut self.mode
+        else {
+            return Ok(Some(lo));
+        };
+
+        let col = batch.column(*col_idx);
+        if lo == 0 {
+            debug_assert!(offset == 0 && last_key.is_some());
+            let first = converter.convert_columns(&[col.slice(offset, 1)])?;
+            if last_key
+                .as_ref()
+                .is_some_and(|prev| prev.row() != first.row(0))
+            {
+                return Ok(Some(0));
+            }
+        }
+
+        if lo == rem_in_batch {
+            let tail = converter.convert_columns(&[col.slice(batch.num_rows() - 1, 1)])?;
+            *last_key = Some(tail.row(0).owned());
+            return Ok(None);
+        }
+
+        let max_file_len = self.max.min(remaining_from_file_start - self.target);
+        let max_take = max_file_len.saturating_sub(current_rows);
+        let hi = max_take.min(rem_u64) as usize;
+        let must_cut = max_take <= rem_u64;
+
+        let start = offset + lo.max(1) - 1;
+        let end = offset + hi.min(rem_in_batch - 1);
+        let window = converter.convert_columns(&[col.slice(start, end - start + 1)])?;
+        for i in 1..window.num_rows() {
+            if window.row(i - 1) != window.row(i) {
+                return Ok(Some(start - offset + i));
+            }
+        }
+
+        if must_cut {
+            Ok(Some(hi))
+        } else {
+            *last_key = Some(window.row(window.num_rows() - 1).owned());
+            Ok(None)
+        }
+    }
+}
+
+struct CompactionSink<'a, F> {
+    runtime: &'a StorageRuntime,
+    dir: &'a Path,
+    schema: arrow::datatypes::SchemaRef,
+    total_input_rows: u64,
+    cancel: &'a AtomicBool,
+    alloc_file_id: F,
+    splitter: FileSplitter,
+    current_batches: Vec<RecordBatch>,
+    current_rows: u64,
+    outputs: OutputGuard,
+}
+
+impl<'a, F: FnMut() -> u64> CompactionSink<'a, F> {
+    fn push_batch(&mut self, batch: RecordBatch) -> StorageResult<ControlFlow<()>> {
+        let mut offset = 0usize;
+        while offset < batch.num_rows() {
+            let remaining = self
+                .total_input_rows
+                .saturating_sub(self.outputs.rows_written);
+            match self
+                .splitter
+                .next_cut(&batch, offset, self.current_rows, remaining)?
+            {
+                None => {
+                    let rem = batch.num_rows() - offset;
+                    push_slice(&mut self.current_batches, &batch, offset, rem);
+                    self.current_rows += rem as u64;
+                    break;
+                }
+                Some(take) => {
+                    if take > 0 {
+                        push_slice(&mut self.current_batches, &batch, offset, take);
+                        self.current_rows += take as u64;
+                        offset += take;
+                    }
+                    if self.flush()?.is_break() {
+                        return Ok(ControlFlow::Break(()));
+                    }
+                }
+            }
+        }
+        Ok(ControlFlow::Continue(()))
+    }
+
+    fn flush(&mut self) -> StorageResult<ControlFlow<()>> {
+        if self.current_batches.is_empty() {
+            return Ok(ControlFlow::Continue(()));
+        }
+        if self.cancel.load(Ordering::Acquire) {
+            return Ok(ControlFlow::Break(()));
+        }
+        let file_id = (self.alloc_file_id)();
+        let written = write_tablefile_batches(
+            self.runtime,
+            self.dir,
+            file_id,
+            self.schema.clone(),
+            std::mem::take(&mut self.current_batches),
+        )?;
+        self.outputs.push(written);
+        self.current_rows = 0;
+        self.splitter.reset_file();
+        Ok(ControlFlow::Continue(()))
+    }
+
+    fn finish(mut self, files_in: usize, bytes_in: u64) -> StorageResult<Option<CompactionOutput>> {
+        if self.flush()?.is_break() {
+            return Ok(None);
+        }
+        let rows_out = self.outputs.rows_written;
+        if rows_out != self.total_input_rows {
+            return Err(StorageError::Internal(format!(
+                "compaction row count mismatch: expected {}, wrote {rows_out}",
+                self.total_input_rows
+            )));
+        }
+        if self.cancel.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let files = self.outputs.disarm();
+        let bytes_out: u64 = files.iter().map(|f| f.size_bytes).sum();
+        let stats = CompactionStats {
+            files_in,
+            files_out: files.len(),
+            rows_compacted: rows_out,
+            bytes_in,
+            bytes_out,
+        };
+        Ok(Some(CompactionOutput { files, stats }))
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn execute_compaction(
+    runtime: &Arc<StorageRuntime>,
+    dir: &Path,
+    spec: &TableSpec,
+    inputs: &[TableFile],
+    config: &ValidatedCompactionConfig,
+    cancel: &AtomicBool,
+    alloc_file_id: impl FnMut() -> u64,
+) -> StorageResult<Option<CompactionOutput>> {
+    if cancel.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+
+    let mut total_input_rows = 0u64;
+    let mut bytes_in = 0u64;
+    for file in inputs {
+        total_input_rows = total_input_rows
+            .checked_add(file.row_count)
+            .ok_or_else(|| StorageError::Internal("compaction input row count overflow".into()))?;
+        bytes_in = bytes_in.saturating_add(file.size_bytes);
+    }
+
+    if total_input_rows == 0 {
+        return Ok(Some(CompactionOutput {
+            files: Vec::new(),
+            stats: CompactionStats {
+                files_in: inputs.len(),
+                files_out: 0,
+                rows_compacted: 0,
+                bytes_in,
+                bytes_out: 0,
+            },
+        }));
+    }
+
+    let mut sink = CompactionSink {
+        runtime,
+        dir,
+        schema: spec.schema().clone(),
+        total_input_rows,
+        cancel,
+        alloc_file_id,
+        splitter: FileSplitter::new(spec, config)?,
+        current_batches: Vec::new(),
+        current_rows: 0,
+        outputs: OutputGuard::new(),
+    };
+    let input_snap = Snapshot::for_spec(spec, inputs);
+    let mut stream = CompactionStream::open(runtime, &input_snap)?;
+
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let Some(batch) = stream.next_batch(runtime).transpose()? else {
+            break;
+        };
+        if batch.num_rows() == 0 {
+            continue;
+        }
+        if sink.push_batch(batch)?.is_break() {
+            return Ok(None);
+        }
+    }
+
+    sink.finish(inputs.len(), bytes_in)
+}
+
+fn push_slice(dst: &mut Vec<RecordBatch>, batch: &RecordBatch, offset: usize, len: usize) {
+    if offset == 0 && len == batch.num_rows() {
+        dst.push(batch.clone());
+    } else {
+        dst.push(batch.slice(offset, len));
+    }
+}
+
+#[cfg(test)]
+#[path = "compact_tests.rs"]
+mod tests;
