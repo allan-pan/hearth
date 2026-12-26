@@ -60,24 +60,25 @@ impl FileCache {
         path: &Path,
         size_bytes: u64,
     ) -> StorageResult<Arc<CachedFile>> {
-        let cell = {
+        let (cell, replaced) = {
             let mut entries = self.entries.lock().unwrap();
             if let Some(entry) = entries.get(path)
                 && entry.size_bytes == size_bytes
             {
-                Arc::clone(&entry.cell)
+                (Arc::clone(&entry.cell), None)
             } else {
                 let cell = Arc::new(OnceCell::new());
-                entries.insert(
+                let prev = entries.insert(
                     path.to_path_buf(),
                     CacheEntry {
                         size_bytes,
                         cell: Arc::clone(&cell),
                     },
                 );
-                cell
+                (cell, prev)
             }
         };
+        drop(replaced);
 
         let guard = PendingEntryGuard {
             cache: self,
@@ -90,6 +91,14 @@ impl FileCache {
             .get_or_try_init(|| open_vortex_file(session, path, size_bytes))
             .await
             .map(Arc::clone)
+    }
+
+    fn evict(&self, path: &Path) {
+        let removed = {
+            let mut entries = self.entries.lock().unwrap();
+            entries.remove(path)
+        };
+        drop(removed);
     }
 }
 
@@ -216,6 +225,11 @@ impl StorageRuntime {
         self.file_cache
             .open_cached(&self.session, path, size_bytes)
             .await
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn evict_cached(&self, path: &Path) {
+        self.file_cache.evict(path);
     }
 }
 
@@ -369,5 +383,60 @@ mod tests {
                 .unwrap()
                 .contains_key(&raw_path)
         );
+    }
+
+    #[test]
+    fn evict_cached_removes_only_target_entry_and_is_noop_for_absent_paths() {
+        let rt = StorageRuntime::new(1).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file1 =
+            crate::write::write_tablefile(&rt, dir.path(), 1, crate::test_util::sample_batch())
+                .unwrap();
+        let file2 =
+            crate::write::write_tablefile(&rt, dir.path(), 2, crate::test_util::sample_batch())
+                .unwrap();
+
+        rt.evict_cached(&file1.path);
+
+        let (first, other) = rt.handle().block_on(async {
+            let a = rt.open_cached(&file1.path, file1.size_bytes).await.unwrap();
+            let b = rt.open_cached(&file2.path, file2.size_bytes).await.unwrap();
+            (a, b)
+        });
+        assert_eq!(Arc::strong_count(&first), 2);
+        assert_eq!(Arc::strong_count(&other), 2);
+
+        rt.evict_cached(&file1.path);
+        assert_eq!(Arc::strong_count(&first), 1);
+        let held_rows = rt.handle().block_on(async {
+            first
+                .file
+                .scan()
+                .unwrap()
+                .into_array_stream()
+                .unwrap()
+                .read_all()
+                .await
+                .unwrap()
+                .len()
+        });
+        assert_eq!(held_rows, 3);
+
+        let (reopened, other_again) = rt.handle().block_on(async {
+            let a = rt.open_cached(&file1.path, file1.size_bytes).await.unwrap();
+            let b = rt.open_cached(&file2.path, file2.size_bytes).await.unwrap();
+            (a, b)
+        });
+        assert!(!Arc::ptr_eq(&first, &reopened));
+        assert!(Arc::ptr_eq(&other, &other_again));
+
+        std::fs::remove_file(&file1.path).unwrap();
+        rt.evict_cached(&file1.path);
+        let err = rt
+            .handle()
+            .block_on(rt.open_cached(&file1.path, file1.size_bytes))
+            .err()
+            .expect("evicted and deleted file must fail to reopen");
+        assert!(matches!(err, StorageError::Vortex(_)));
     }
 }
