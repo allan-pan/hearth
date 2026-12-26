@@ -23,6 +23,7 @@ pub(crate) mod codec;
 pub(crate) mod manifest;
 mod mem_filter;
 mod pushdown;
+pub(crate) mod reclaim;
 pub(crate) mod wal;
 
 #[cfg(test)]

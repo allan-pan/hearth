@@ -11,6 +11,7 @@ use arrow::record_batch::RecordBatch;
 use arrow::row::{RowConverter, SortField};
 
 use crate::error::{StorageError, StorageResult};
+use crate::reclaim::SnapshotLease;
 use crate::value::Literal;
 
 #[derive(Debug, Clone)]
@@ -51,6 +52,7 @@ pub struct Snapshot {
     pub schema: SchemaRef,
     pub sort_key: Arc<[String]>,
     pub mem_batches: Arc<[RecordBatch]>,
+    pub(crate) pin: Option<Arc<SnapshotLease>>,
 }
 
 impl Snapshot {
@@ -61,6 +63,7 @@ impl Snapshot {
             schema,
             sort_key: Arc::new([]),
             mem_batches: Arc::new([]),
+            pin: None,
         }
     }
 
@@ -75,6 +78,7 @@ impl Snapshot {
             schema,
             sort_key: Arc::new([]),
             mem_batches: Arc::new([]),
+            pin: None,
         }
     }
 

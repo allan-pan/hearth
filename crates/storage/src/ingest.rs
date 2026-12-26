@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -173,17 +173,26 @@ struct WriterShared {
     flush_rows: usize,
     snapshot: RwLock<Snapshot>,
     state: Mutex<WriterState>,
-    cv: Condvar,
+    condvar: Condvar,
 }
 
 impl WriterShared {
-    fn publish_snapshot(&self, state: &WriterState) {
-        *self.snapshot.write().unwrap() = build_snapshot(&self.spec, state);
+    fn publish_and_unlock(&self, state: MutexGuard<'_, WriterState>, notify: bool) {
+        let next = build_snapshot(&self.spec, &state);
+        let old = {
+            let mut guard = self.snapshot.write().unwrap();
+            std::mem::replace(&mut *guard, next)
+        };
+        if notify {
+            self.condvar.notify_all();
+        }
+        drop(state);
+        drop(old);
     }
 
     fn latch_error(&self, state: &mut WriterState, err: StorageError) {
         state.sticky_error = Some(err.to_string());
-        self.cv.notify_all();
+        self.condvar.notify_all();
     }
 }
 
@@ -281,7 +290,7 @@ impl TableWriter {
             flush_rows: config.flush_rows.get(),
             snapshot: RwLock::new(snapshot),
             state: Mutex::new(state),
-            cv: Condvar::new(),
+            condvar: Condvar::new(),
         });
         let flusher_shared = shared.clone();
         let flusher = thread::spawn(move || flusher_loop(flusher_shared, manifest));
@@ -311,7 +320,7 @@ impl TableWriter {
         }
 
         while state.active.rows() >= self.shared.flush_rows {
-            state = self.shared.cv.wait(state).unwrap();
+            state = self.shared.condvar.wait(state).unwrap();
             state.check_healthy()?;
         }
 
@@ -321,12 +330,9 @@ impl TableWriter {
         state.next_lsn += 1;
         state.active.push(batch);
         state.version += 1;
-        self.shared.publish_snapshot(&state);
-
-        if (state.active.rows() >= self.shared.flush_rows && state.sealed.is_none()) || armed_timer
-        {
-            self.shared.cv.notify_all();
-        }
+        let notify = (state.active.rows() >= self.shared.flush_rows && state.sealed.is_none())
+            || armed_timer;
+        self.shared.publish_and_unlock(state, notify);
         Ok(lsn)
     }
 
@@ -339,10 +345,10 @@ impl TableWriter {
 
         let target = state.next_lsn - 1;
         state.flush_target_lsn = state.flush_target_lsn.max(target);
-        self.shared.cv.notify_all();
+        self.shared.condvar.notify_all();
 
         while state.flushed_lsn < target {
-            state = self.shared.cv.wait(state).unwrap();
+            state = self.shared.condvar.wait(state).unwrap();
             state.check_healthy()?;
         }
         Ok(())
@@ -362,6 +368,7 @@ pub(crate) fn load_table_readonly(dir: &Path) -> StorageResult<Snapshot> {
         schema: manifest.spec.schema().clone(),
         sort_key: manifest.spec.sort_key_arc(),
         mem_batches: Arc::from(wal.batches),
+        pin: None,
     })
 }
 
@@ -370,7 +377,7 @@ impl Drop for TableWriter {
         {
             let mut state = self.shared.state.lock().unwrap();
             state.shutdown = true;
-            self.shared.cv.notify_all();
+            self.shared.condvar.notify_all();
         }
         if let Some(flusher) = self.flusher.take() {
             let _ = flusher.join();
@@ -401,7 +408,7 @@ fn flusher_loop(shared: Arc<WriterShared>, mut manifest: ManifestLog) {
             let file_id = state.next_file_id;
             state.next_file_id += 1;
             state.wal.rotate();
-            shared.cv.notify_all();
+            shared.condvar.notify_all();
             drop(state);
 
             let result = flush_sealed(&shared, &mut manifest, file_id, high_water_lsn, &batches);
@@ -416,9 +423,8 @@ fn flusher_loop(shared: Arc<WriterShared>, mut manifest: ManifestLog) {
                     state.sealed = None;
                     state.flushed_lsn = high_water_lsn;
                     state.version += 1;
-                    shared.publish_snapshot(&state);
                     state.wal.unlink_up_to(high_water_lsn);
-                    shared.cv.notify_all();
+                    shared.publish_and_unlock(state, true);
                 }
                 Err(err) => {
                     shared.latch_error(&mut state, err);
@@ -431,7 +437,7 @@ fn flusher_loop(shared: Arc<WriterShared>, mut manifest: ManifestLog) {
         if let Some(deadline) = state.wal.pending_sync_deadline() {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if !remaining.is_zero() {
-                let _ = shared.cv.wait_timeout(state, remaining).unwrap();
+                let _ = shared.condvar.wait_timeout(state, remaining).unwrap();
                 continue;
             }
             let file_to_sync = state.wal.take_pending_sync_file();
@@ -444,7 +450,7 @@ fn flusher_loop(shared: Arc<WriterShared>, mut manifest: ManifestLog) {
                 break;
             }
         } else {
-            drop(shared.cv.wait(state).unwrap());
+            drop(shared.condvar.wait(state).unwrap());
         }
     }
 }
@@ -477,6 +483,7 @@ fn build_snapshot(spec: &TableSpec, state: &WriterState) -> Snapshot {
         sort_key: spec.sort_key_arc(),
         mem_batches,
         files: state.files.clone(),
+        pin: None,
     }
 }
 

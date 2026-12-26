@@ -170,6 +170,29 @@ impl SequentialRunReader {
     }
 }
 
+async fn prefetch_file_run(
+    shared: Arc<OrderedScanShared>,
+    spec: FileRunSpec,
+    proj_expr: Expression,
+    filter_expr: Option<Expression>,
+    tx: tokio::sync::mpsc::Sender<VortexArrayRef>,
+) -> StorageResult<()> {
+    if shared.cancel.stopped() {
+        return Ok(());
+    }
+    let mut reader = SequentialRunReader::new(spec, &proj_expr, filter_expr.as_ref())?;
+    loop {
+        let Some(Ok(permit)) = shared.cancel.or_cancel(tx.reserve()).await else {
+            return Ok(());
+        };
+        match reader.next_array(&shared.cancel).await {
+            None => return Ok(()),
+            Some(Err(e)) => return Err(e),
+            Some(Ok(array)) => permit.send(array),
+        }
+    }
+}
+
 fn spawn_file_run(
     shared: &Arc<OrderedScanShared>,
     spec: FileRunSpec,
@@ -177,18 +200,8 @@ fn spawn_file_run(
     filter_expr: Option<Expression>,
 ) -> PrefetchReader {
     let shared_task = Arc::clone(shared);
-    PrefetchReader::spawn(&shared.runtime, move |tx| async move {
-        let mut reader = SequentialRunReader::new(spec, &proj_expr, filter_expr.as_ref())?;
-        loop {
-            let Some(Ok(permit)) = shared_task.cancel.or_cancel(tx.reserve()).await else {
-                return Ok(());
-            };
-            match reader.next_array(&shared_task.cancel).await {
-                None => return Ok(()),
-                Some(Err(e)) => return Err(e),
-                Some(Ok(array)) => permit.send(array),
-            }
-        }
+    PrefetchReader::spawn(&shared.runtime, move |tx| {
+        prefetch_file_run(shared_task, spec, proj_expr, filter_expr, tx)
     })
 }
 

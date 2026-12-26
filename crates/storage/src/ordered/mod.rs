@@ -24,6 +24,7 @@ use crate::error::{StorageError, StorageResult};
 use crate::mem_filter::filter_and_project;
 use crate::plan::{PruningReport, can_match};
 use crate::pushdown::{predicate_expr, projection_expr};
+use crate::reclaim::SnapshotLease;
 use crate::runtime::StorageRuntime;
 use crate::scan::{Predicate, Projection};
 use crate::stream::CancelToken;
@@ -37,9 +38,15 @@ use reader::{DisjointReader, FileRunSpec};
 
 /// Shared handle for a key-range partitioned ordered scan.
 pub struct OrderedScanHandle {
-    shared: Arc<OrderedScanShared>,
     partitions: Vec<Mutex<Option<PartitionPlan>>>,
     pruning_report: PruningReport,
+    shared: Arc<OrderedScanShared>,
+}
+
+impl Drop for OrderedScanHandle {
+    fn drop(&mut self) {
+        self.partitions.clear();
+    }
 }
 
 impl OrderedScanHandle {
@@ -95,6 +102,7 @@ pub(super) struct OrderedScanShared {
     /// Positions of `snapshot.sort_key` columns within `merge_schema`.
     sort_key_merge_positions: Vec<usize>,
     cancel: CancelToken,
+    _snapshot_pin: Option<Arc<SnapshotLease>>,
 }
 
 enum PartitionPlan {
@@ -302,6 +310,7 @@ pub async fn scan_ordered_async(
         merge_projection: projection_expr(&merge_projection_columns),
         sort_key_merge_positions,
         cancel: CancelToken::new(false),
+        _snapshot_pin: snapshot.pin.clone(),
     });
 
     Ok(OrderedScanHandle {
@@ -423,8 +432,14 @@ fn try_order_disjoint(
 
 /// Per-partition pull cursor yielding non-empty batches in global `ASC NULLS LAST` sort order.
 pub struct OrderedScanWorker {
-    shared: Arc<OrderedScanShared>,
     state: WorkerMode,
+    shared: Arc<OrderedScanShared>,
+}
+
+impl Drop for OrderedScanWorker {
+    fn drop(&mut self) {
+        self.state = WorkerMode::Done;
+    }
 }
 
 enum WorkerMode {

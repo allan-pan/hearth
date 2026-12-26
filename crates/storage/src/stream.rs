@@ -20,6 +20,7 @@ use crate::error::{StorageError, StorageResult};
 use crate::mem_filter::filter_and_project;
 use crate::plan::{PlannedFile, PruningReport, WorkItem, plan_async};
 use crate::pushdown::{predicate_expr, projection_expr};
+use crate::reclaim::SnapshotLease;
 use crate::runtime::StorageRuntime;
 use crate::scan::{Predicate, Projection};
 use crate::table::Snapshot;
@@ -150,8 +151,8 @@ enum WorkerState {
 /// Yields non-empty Arrow batches in arbitrary order across splits (preserving row order within a
 /// split), enforces exact global row limits, and aborts its private read-ahead task on drop.
 pub struct ScanWorker {
-    shared: Arc<ScanShared>,
     state: WorkerState,
+    shared: Arc<ScanShared>,
 }
 
 impl ScanWorker {
@@ -246,8 +247,8 @@ impl ScanWorker {
 /// Batch order across splits is unspecified (row order holds within a split).
 /// Yields at most `limit` rows, terminates after the first `Err`, and cancels readers on drop.
 pub struct BatchStream {
-    handle: ScanHandle,
     worker: Mutex<ScanWorker>,
+    handle: ScanHandle,
 }
 
 impl BatchStream {
@@ -351,6 +352,7 @@ struct ScanShared {
     cursor: AtomicUsize,
     remaining: RowLimit,
     cancel: CancelToken,
+    _snapshot_pin: Option<Arc<SnapshotLease>>,
     #[cfg(test)]
     chunks_read: AtomicUsize,
 }
@@ -461,6 +463,7 @@ pub async fn scan_parallel_async(
             None => RowLimit::Unlimited,
         },
         cancel: CancelToken::new(limit == Some(0)),
+        _snapshot_pin: snapshot.pin.clone(),
         #[cfg(test)]
         chunks_read: AtomicUsize::new(0),
     });

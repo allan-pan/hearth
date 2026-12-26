@@ -42,7 +42,7 @@ impl Drop for PendingEntryGuard<'_> {
         if self.cell.initialized() {
             return;
         }
-        let mut entries = self.cache.entries.lock().unwrap();
+        let mut entries = self.cache.lock_entries();
         // Remove only when no concurrent waiter holds a clone (strong_count == 2: map + guard).
         if entries
             .get(self.path)
@@ -54,6 +54,10 @@ impl Drop for PendingEntryGuard<'_> {
 }
 
 impl FileCache {
+    fn lock_entries(&self) -> std::sync::MutexGuard<'_, HashMap<PathBuf, CacheEntry>> {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     async fn open_cached(
         &self,
         session: &VortexSession,
@@ -61,7 +65,7 @@ impl FileCache {
         size_bytes: u64,
     ) -> StorageResult<Arc<CachedFile>> {
         let (cell, replaced) = {
-            let mut entries = self.entries.lock().unwrap();
+            let mut entries = self.lock_entries();
             if let Some(entry) = entries.get(path)
                 && entry.size_bytes == size_bytes
             {
@@ -95,7 +99,7 @@ impl FileCache {
 
     fn evict(&self, path: &Path) {
         let removed = {
-            let mut entries = self.entries.lock().unwrap();
+            let mut entries = self.lock_entries();
             entries.remove(path)
         };
         drop(removed);
@@ -227,7 +231,6 @@ impl StorageRuntime {
             .await
     }
 
-    #[allow(dead_code)]
     pub(crate) fn evict_cached(&self, path: &Path) {
         self.file_cache.evict(path);
     }
