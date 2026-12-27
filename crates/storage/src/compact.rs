@@ -98,7 +98,6 @@ impl CompactionConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ValidatedCompactionConfig(CompactionConfig);
 
-#[allow(dead_code)]
 impl ValidatedCompactionConfig {
     pub(crate) fn get(&self) -> &CompactionConfig {
         &self.0
@@ -114,7 +113,6 @@ pub struct CompactionStats {
     pub bytes_out: u64,
 }
 
-#[allow(dead_code)]
 pub(crate) fn pick_tier_job(
     files: &[TableFile],
     config: &ValidatedCompactionConfig,
@@ -159,10 +157,23 @@ pub(crate) fn pick_tier_job(
     None
 }
 
-#[allow(dead_code)]
 pub(crate) struct CompactionOutput {
-    pub(crate) files: Vec<TableFile>,
-    pub(crate) stats: CompactionStats,
+    outputs: OutputGuard,
+    stats: CompactionStats,
+}
+
+impl CompactionOutput {
+    pub(crate) fn files(&self) -> &[TableFile] {
+        &self.outputs.files
+    }
+
+    pub(crate) fn keep_uncommitted(self) {
+        let _ = self.outputs.disarm();
+    }
+
+    pub(crate) fn commit(self) -> (Vec<TableFile>, CompactionStats) {
+        (self.outputs.disarm(), self.stats)
+    }
 }
 
 enum CompactionStream {
@@ -437,20 +448,21 @@ impl<'a, F: FnMut() -> u64> CompactionSink<'a, F> {
         if self.cancel.load(Ordering::Acquire) {
             return Ok(None);
         }
-        let files = self.outputs.disarm();
-        let bytes_out: u64 = files.iter().map(|f| f.size_bytes).sum();
+        let bytes_out: u64 = self.outputs.files.iter().map(|f| f.size_bytes).sum();
         let stats = CompactionStats {
             files_in,
-            files_out: files.len(),
+            files_out: self.outputs.files.len(),
             rows_compacted: rows_out,
             bytes_in,
             bytes_out,
         };
-        Ok(Some(CompactionOutput { files, stats }))
+        Ok(Some(CompactionOutput {
+            outputs: self.outputs,
+            stats,
+        }))
     }
 }
 
-#[allow(dead_code)]
 pub(crate) fn execute_compaction(
     runtime: &Arc<StorageRuntime>,
     dir: &Path,
@@ -475,7 +487,7 @@ pub(crate) fn execute_compaction(
 
     if total_input_rows == 0 {
         return Ok(Some(CompactionOutput {
-            files: Vec::new(),
+            outputs: OutputGuard::new(),
             stats: CompactionStats {
                 files_in: inputs.len(),
                 files_out: 0,

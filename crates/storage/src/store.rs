@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+use crate::compact::CompactionStats;
 use crate::error::{StorageError, StorageResult};
 use crate::ingest::{TableWriter, ValidatedWriteConfig, WriteConfig, load_table_readonly};
 use crate::manifest::ManifestLog;
@@ -108,6 +109,14 @@ impl TableStore {
 
     pub fn snapshot(&self, name: &str) -> Option<Snapshot> {
         self.tables.read().unwrap().get(name).map(|w| w.snapshot())
+    }
+
+    /// Runs a full compaction on the named table and waits for completion.
+    pub fn compact_table(&self, name: &str) -> StorageResult<CompactionStats> {
+        let writer = self
+            .writer(name)
+            .ok_or_else(|| StorageError::Plan(format!("table not found: {name}")))?;
+        writer.compact()
     }
 }
 
@@ -440,5 +449,52 @@ mod tests {
             TableWriter::open(rt, writer_path, bad_config),
             Err(StorageError::Plan(_))
         ));
+    }
+
+    #[test]
+    fn compact_table_merges_flushed_files_and_rejects_missing_table() {
+        let spec = test_spec();
+        for compaction in [
+            crate::compact::CompactionConfig::disabled(),
+            crate::compact::CompactionConfig::default(),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let rt = Arc::new(StorageRuntime::new(1).unwrap());
+            let store = TableStore::open(
+                rt,
+                dir.path().to_path_buf(),
+                WriteConfig {
+                    compaction,
+                    ..write_config(SyncPolicy::None, 100)
+                },
+            )
+            .unwrap();
+
+            assert!(matches!(
+                store.compact_table("missing"),
+                Err(StorageError::Plan(_))
+            ));
+
+            let writer = store.create_table("ticks", spec.clone()).unwrap();
+            for vals in [vec![1, 2], vec![3, 4, 5]] {
+                let batch = RecordBatch::try_new(
+                    spec.schema().clone(),
+                    vec![Arc::new(Int64Array::from(vals)) as ArrayRef],
+                )
+                .unwrap();
+                writer.append(batch).unwrap();
+                writer.flush().unwrap();
+            }
+            assert_eq!(store.snapshot("ticks").unwrap().files.len(), 2);
+
+            let stats = store.compact_table("ticks").unwrap();
+            assert_eq!(stats.files_in, 2);
+            assert_eq!(stats.files_out, 1);
+            assert_eq!(stats.rows_compacted, 5);
+            assert_eq!(store.snapshot("ticks").unwrap().files.len(), 1);
+
+            let noop = store.compact_table("ticks").unwrap();
+            assert_eq!(noop, CompactionStats::default());
+        }
     }
 }

@@ -23,7 +23,6 @@ pub(crate) struct CompactorWake {
     condvar: Condvar,
 }
 
-#[allow(dead_code)]
 impl CompactorWake {
     pub(crate) fn new() -> Self {
         Self {
@@ -127,7 +126,6 @@ pub(crate) struct FileReclaimer {
     state: Mutex<ReclaimState>,
 }
 
-#[allow(dead_code)]
 impl FileReclaimer {
     pub(crate) fn new(
         runtime: Arc<StorageRuntime>,

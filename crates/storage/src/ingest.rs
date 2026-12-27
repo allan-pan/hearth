@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -11,13 +12,19 @@ use std::time::{Duration, Instant};
 use arrow::compute::concat_batches;
 use arrow::record_batch::RecordBatch;
 
-use crate::compact::{CompactionConfig, ValidatedCompactionConfig};
+use crate::compact::{
+    CompactionConfig, CompactionStats, ValidatedCompactionConfig, execute_compaction, pick_tier_job,
+};
 use crate::error::{StorageError, StorageResult};
 use crate::manifest::{ManifestLog, ManifestRecovered};
+use crate::reclaim::{CompactorWake, FileReclaimer, SnapshotLease, WakeOutcome};
 use crate::runtime::StorageRuntime;
 use crate::table::{Snapshot, TableFile, TableSpec, sort_batch_with_converter, sort_key_converter};
 use crate::wal::Wal;
 use crate::write::{is_temp_file_name, write_tablefile};
+
+const COMPACTOR_IDLE_WAIT: Duration = Duration::from_secs(60);
+const COMPACTION_ERROR_BACKOFF: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncPolicy {
@@ -51,7 +58,6 @@ impl WriteConfig {
 pub(crate) struct ValidatedWriteConfig {
     sync: SyncPolicy,
     flush_rows: NonZeroUsize,
-    #[allow(dead_code)]
     compaction: ValidatedCompactionConfig,
 }
 
@@ -169,6 +175,7 @@ struct WriterState {
     active: ActiveBuffer,
     sealed: Option<Arc<[RecordBatch]>>,
     files: Arc<[TableFile]>,
+    snapshot_pin: Arc<SnapshotLease>,
     wal: WalMode,
     next_lsn: u64,
     next_file_id: u64,
@@ -195,6 +202,12 @@ struct WriterShared {
     dir: PathBuf,
     spec: TableSpec,
     flush_rows: usize,
+    compaction: ValidatedCompactionConfig,
+    compaction_lock: Mutex<()>,
+    manifest: Mutex<ManifestLog>,
+    reclaimer: Arc<FileReclaimer>,
+    compactor_wake: Option<Arc<CompactorWake>>,
+    compaction_cancel: AtomicBool,
     snapshot: RwLock<Snapshot>,
     state: Mutex<WriterState>,
     condvar: Condvar,
@@ -223,6 +236,7 @@ impl WriterShared {
 pub struct TableWriter {
     shared: Arc<WriterShared>,
     flusher: Option<JoinHandle<()>>,
+    compactor: Option<JoinHandle<()>>,
 }
 
 impl TableWriter {
@@ -302,10 +316,18 @@ impl TableWriter {
             }
         };
 
+        let compactor_wake = config
+            .compaction
+            .get()
+            .enabled
+            .then(|| Arc::new(CompactorWake::new()));
+        let (reclaimer, initial_pin) = FileReclaimer::new(runtime.clone(), compactor_wake.clone());
+
         let state = WriterState {
             active: ActiveBuffer::from_batches(batches),
             sealed: None,
             files: Arc::from(recovered.files),
+            snapshot_pin: initial_pin,
             wal,
             next_lsn: last_lsn + 1,
             next_file_id: recovered.next_file_id,
@@ -322,16 +344,27 @@ impl TableWriter {
             dir,
             spec: recovered.spec,
             flush_rows: config.flush_rows.get(),
+            compaction: config.compaction,
+            compaction_lock: Mutex::new(()),
+            manifest: Mutex::new(manifest),
+            reclaimer,
+            compactor_wake: compactor_wake.clone(),
+            compaction_cancel: AtomicBool::new(false),
             snapshot: RwLock::new(snapshot),
             state: Mutex::new(state),
             condvar: Condvar::new(),
         });
         let flusher_shared = shared.clone();
-        let flusher = thread::spawn(move || flusher_loop(flusher_shared, manifest));
+        let flusher = thread::spawn(move || flusher_loop(flusher_shared));
+        let compactor = compactor_wake.map(|wake| {
+            let compactor_shared = shared.clone();
+            thread::spawn(move || compactor_loop(compactor_shared, wake))
+        });
 
         Ok(Self {
             shared,
             flusher: Some(flusher),
+            compactor,
         })
     }
 
@@ -388,6 +421,13 @@ impl TableWriter {
         Ok(())
     }
 
+    /// Runs a full compaction across all currently flushed files and waits for completion.
+    pub fn compact(&self) -> StorageResult<CompactionStats> {
+        let stats = run_compaction_once(&self.shared, CompactionMode::Full)?.unwrap_or_default();
+        self.shared.reclaimer.drain_reclaimable();
+        Ok(stats)
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         self.shared.snapshot.read().unwrap().clone()
     }
@@ -408,6 +448,10 @@ pub(crate) fn load_table_readonly(dir: &Path) -> StorageResult<Snapshot> {
 
 impl Drop for TableWriter {
     fn drop(&mut self) {
+        self.shared.compaction_cancel.store(true, Ordering::Release);
+        if let Some(wake) = &self.shared.compactor_wake {
+            wake.shutdown();
+        }
         {
             let mut state = self.shared.state.lock().unwrap();
             state.shutdown = true;
@@ -416,10 +460,14 @@ impl Drop for TableWriter {
         if let Some(flusher) = self.flusher.take() {
             let _ = flusher.join();
         }
+        if let Some(compactor) = self.compactor.take() {
+            let _ = compactor.join();
+        }
+        self.shared.reclaimer.set_background_inactive();
     }
 }
 
-fn flusher_loop(shared: Arc<WriterShared>, mut manifest: ManifestLog) {
+fn flusher_loop(shared: Arc<WriterShared>) {
     loop {
         let mut state = shared.state.lock().unwrap();
 
@@ -445,7 +493,7 @@ fn flusher_loop(shared: Arc<WriterShared>, mut manifest: ManifestLog) {
             shared.condvar.notify_all();
             drop(state);
 
-            let result = flush_sealed(&shared, &mut manifest, file_id, high_water_lsn, &batches);
+            let result = flush_sealed(&shared, file_id, high_water_lsn, &batches);
 
             let mut state = shared.state.lock().unwrap();
             match result {
@@ -459,6 +507,9 @@ fn flusher_loop(shared: Arc<WriterShared>, mut manifest: ManifestLog) {
                     state.version += 1;
                     state.wal.unlink_up_to(high_water_lsn);
                     shared.publish_and_unlock(state, true);
+                    if let Some(wake) = &shared.compactor_wake {
+                        wake.notify();
+                    }
                 }
                 Err(err) => {
                     shared.latch_error(&mut state, err);
@@ -491,15 +542,146 @@ fn flusher_loop(shared: Arc<WriterShared>, mut manifest: ManifestLog) {
 
 fn flush_sealed(
     shared: &WriterShared,
-    manifest: &mut ManifestLog,
     file_id: u64,
     high_water_lsn: u64,
     batches: &[RecordBatch],
 ) -> StorageResult<TableFile> {
     let sorted = sort_batches(&shared.spec, batches)?;
     let file = write_tablefile(&shared.runtime, &shared.dir, file_id, sorted)?;
+    let mut manifest = shared.manifest.lock().unwrap();
     manifest.append_add_file(high_water_lsn, &file)?;
     Ok(file)
+}
+
+enum CompactionMode {
+    AutoTier,
+    Full,
+}
+
+fn compactor_loop(shared: Arc<WriterShared>, wake: Arc<CompactorWake>) {
+    loop {
+        shared.reclaimer.drain_reclaimable();
+        if shared.compaction_cancel.load(Ordering::Acquire) {
+            break;
+        }
+        if is_writer_fatal(&shared) {
+            shared.reclaimer.set_background_inactive();
+            return;
+        }
+        let wait = match run_compaction_once(&shared, CompactionMode::AutoTier) {
+            Ok(Some(_)) => continue,
+            Ok(None) => COMPACTOR_IDLE_WAIT,
+            Err(_) => {
+                if is_writer_fatal(&shared) {
+                    shared.reclaimer.set_background_inactive();
+                    return;
+                }
+                COMPACTION_ERROR_BACKOFF
+            }
+        };
+        if wake.wait_timeout(wait) == WakeOutcome::Shutdown {
+            break;
+        }
+    }
+    shared.reclaimer.drain_reclaimable();
+}
+
+fn is_writer_fatal(shared: &WriterShared) -> bool {
+    shared.manifest.lock().unwrap().is_poisoned()
+        || shared.state.lock().unwrap().sticky_error.is_some()
+}
+
+fn run_compaction_once(
+    shared: &WriterShared,
+    mode: CompactionMode,
+) -> StorageResult<Option<CompactionStats>> {
+    let _compaction_guard = shared.compaction_lock.lock().unwrap();
+
+    if shared.manifest.lock().unwrap().is_poisoned() {
+        return Err(StorageError::Internal(
+            "manifest log is poisoned after a failed write".into(),
+        ));
+    }
+
+    let inputs = {
+        let state = shared.state.lock().unwrap();
+        state.check_healthy()?;
+        match mode {
+            CompactionMode::AutoTier => pick_tier_job(&state.files, &shared.compaction),
+            CompactionMode::Full => (state.files.len() >= 2).then(|| state.files.to_vec()),
+        }
+    };
+    let Some(inputs) = inputs else {
+        return Ok(None);
+    };
+
+    let alloc_file_id = || {
+        let mut state = shared.state.lock().unwrap();
+        let id = state.next_file_id;
+        state.next_file_id += 1;
+        id
+    };
+    let Some(output) = execute_compaction(
+        &shared.runtime,
+        &shared.dir,
+        &shared.spec,
+        &inputs,
+        &shared.compaction,
+        &shared.compaction_cancel,
+        alloc_file_id,
+    )?
+    else {
+        return Ok(None);
+    };
+
+    let removed_ids: Vec<u64> = inputs.iter().map(|f| f.id).collect();
+    let (output_files, stats) = {
+        let mut manifest = shared.manifest.lock().unwrap();
+        if shared.compaction_cancel.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        if manifest.is_poisoned() {
+            return Err(StorageError::Internal(
+                "manifest log is poisoned after a failed write".into(),
+            ));
+        }
+        if let Err(err) = manifest.append_replace_files(output.files(), &removed_ids) {
+            if manifest.is_poisoned() {
+                output.keep_uncommitted();
+            }
+            return Err(err);
+        }
+        output.commit()
+    };
+
+    let removed_set: HashSet<u64> = removed_ids.into_iter().collect();
+    let removed_paths: Vec<PathBuf> = inputs.into_iter().map(|f| f.path).collect();
+    let new_pin = shared.reclaimer.advance(removed_paths);
+
+    let old_pin = {
+        let mut state = shared.state.lock().unwrap();
+        let mut next_files = Vec::with_capacity(
+            state
+                .files
+                .len()
+                .saturating_sub(removed_set.len())
+                .saturating_add(output_files.len()),
+        );
+        for file in state.files.iter() {
+            if !removed_set.contains(&file.id) {
+                next_files.push(file.clone());
+            }
+        }
+        next_files.extend(output_files);
+        state.files = Arc::from(next_files);
+        state.version += 1;
+        let old_pin = std::mem::replace(&mut state.snapshot_pin, new_pin);
+        shared.publish_and_unlock(state, false);
+        old_pin
+    };
+    drop(old_pin);
+
+    Ok(Some(stats))
 }
 
 fn build_snapshot(spec: &TableSpec, state: &WriterState) -> Snapshot {
@@ -517,7 +699,7 @@ fn build_snapshot(spec: &TableSpec, state: &WriterState) -> Snapshot {
         sort_key: spec.sort_key_arc(),
         mem_batches,
         files: state.files.clone(),
-        pin: None,
+        pin: Some(Arc::clone(&state.snapshot_pin)),
     }
 }
 

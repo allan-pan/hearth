@@ -278,6 +278,11 @@ fn compaction_cfg(target: u64, max: u64) -> ValidatedCompactionConfig {
     .unwrap()
 }
 
+struct CommittedCompaction {
+    files: Vec<TableFile>,
+    stats: CompactionStats,
+}
+
 fn run_compaction(
     rt: &Arc<StorageRuntime>,
     dir: &Path,
@@ -285,16 +290,18 @@ fn run_compaction(
     inputs: &[TableFile],
     cfg: &ValidatedCompactionConfig,
     start_id: u64,
-) -> CompactionOutput {
+) -> CommittedCompaction {
     let cancel = AtomicBool::new(false);
     let mut next_id = start_id;
-    execute_compaction(rt, dir, spec, inputs, cfg, &cancel, || {
+    let (files, stats) = execute_compaction(rt, dir, spec, inputs, cfg, &cancel, || {
         let id = next_id;
         next_id += 1;
         id
     })
     .unwrap()
     .unwrap()
+    .commit();
+    CommittedCompaction { files, stats }
 }
 
 #[test]
@@ -582,7 +589,7 @@ fn execute_compaction_cancellation_unlinks_partial_outputs_and_zero_rows_writes_
         write_tablefile(&rt, dir.path(), 2, RecordBatch::new_empty(schema.clone())).unwrap();
     let cfg = compaction_cfg(50, 100);
     let cancel = AtomicBool::new(false);
-    let empty_out = execute_compaction(
+    let (empty_files, empty_stats) = execute_compaction(
         &rt,
         dir.path(),
         &spec,
@@ -592,11 +599,12 @@ fn execute_compaction_cancellation_unlinks_partial_outputs_and_zero_rows_writes_
         || panic!("zero-row compaction should not allocate file IDs"),
     )
     .unwrap()
-    .unwrap();
-    assert!(empty_out.files.is_empty());
-    assert_eq!(empty_out.stats.files_in, 2);
-    assert_eq!(empty_out.stats.files_out, 0);
-    assert_eq!(empty_out.stats.rows_compacted, 0);
+    .unwrap()
+    .commit();
+    assert!(empty_files.is_empty());
+    assert_eq!(empty_stats.files_in, 2);
+    assert_eq!(empty_stats.files_out, 0);
+    assert_eq!(empty_stats.rows_compacted, 0);
 
     let batch = RecordBatch::try_new(
         schema.clone(),
