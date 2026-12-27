@@ -15,6 +15,9 @@ use crate::table::{Snapshot, TableSpec};
 use crate::test_util::{int64_values, write_config as cfg};
 use crate::value::Literal;
 
+#[path = "ingest_compaction_tests.rs"]
+mod compaction;
+
 fn test_runtime() -> Arc<StorageRuntime> {
     Arc::new(StorageRuntime::new(2).unwrap())
 }
@@ -32,6 +35,17 @@ fn make_batch(ids: &[i64], syms: &[&str]) -> RecordBatch {
     let id_col = Arc::new(Int64Array::from(ids.to_vec())) as ArrayRef;
     let sym_col = Arc::new(StringViewArray::from(syms.to_vec())) as ArrayRef;
     RecordBatch::try_new(schema, vec![id_col, sym_col]).unwrap()
+}
+
+fn collect_sym_id_rows(batches: &[RecordBatch]) -> Vec<(String, i64)> {
+    batches
+        .iter()
+        .flat_map(|b| {
+            let syms = b.column(0).as_string_view();
+            let ids = b.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
+            (0..b.num_rows()).map(move |i| (syms.value(i).to_owned(), ids.value(i)))
+        })
+        .collect()
 }
 
 fn scan_ids(rt: &Arc<StorageRuntime>, snap: &Snapshot) -> Vec<i64> {
@@ -193,14 +207,7 @@ fn flush_sorts_by_sort_key_commits_manifest_and_unlinks_wal() {
     .unwrap()
     .map(|b| b.unwrap())
     .collect();
-    let rows: Vec<(String, i64)> = batches
-        .iter()
-        .flat_map(|b| {
-            let syms = b.column(0).as_string_view();
-            let ids = b.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
-            (0..b.num_rows()).map(move |i| (syms.value(i).to_owned(), ids.value(i)))
-        })
-        .collect();
+    let rows = collect_sym_id_rows(&batches);
     assert_eq!(
         rows,
         vec![
