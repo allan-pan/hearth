@@ -1,6 +1,5 @@
 //! Binds sqlparser's AST into a `LogicalPlan`.
 use std::ops::Range;
-use std::sync::Arc;
 
 use arrow::datatypes::{Schema, SchemaRef};
 use sqlparser::ast::{GroupByExpr, Ident, Query, Select, SelectFlavor, SetExpr, Statement};
@@ -8,7 +7,7 @@ use sqlparser::ast::{GroupByExpr, Ident, Query, Select, SelectFlavor, SetExpr, S
 use crate::catalog::Catalog;
 use crate::error::{EngineError, EngineResult};
 use crate::expr::Expr;
-use crate::logical::LogicalPlan;
+use crate::logical::{JoinType, LogicalPlan, join_schema};
 
 mod aggregate;
 mod bind_expr;
@@ -61,11 +60,7 @@ impl BindScope {
             .map(|(_, range)| range.clone())
     }
 
-    pub(super) fn join(
-        mut self,
-        right: BindScope,
-        right_nullable: bool,
-    ) -> EngineResult<BindScope> {
+    pub(super) fn join(mut self, right: BindScope, join_type: JoinType) -> EngineResult<BindScope> {
         for (qualifier, _) in &right.relations {
             if self.relation_range(qualifier).is_some() {
                 return Err(EngineError::Bind(format!(
@@ -74,20 +69,7 @@ impl BindScope {
             }
         }
         let left_len = self.schema.fields().len();
-        let right_fields = right.schema.fields().iter().map(|f| {
-            if right_nullable {
-                Arc::new(f.as_ref().clone().with_nullable(true))
-            } else {
-                f.clone()
-            }
-        });
-        let fields: Vec<_> = self
-            .schema
-            .fields()
-            .iter()
-            .cloned()
-            .chain(right_fields)
-            .collect();
+        let schema = join_schema(&self.schema, &right.schema, join_type);
         self.relations.extend(
             right
                 .relations
@@ -95,7 +77,7 @@ impl BindScope {
                 .map(|(q, range)| (q, (range.start + left_len)..(range.end + left_len))),
         );
         Ok(BindScope {
-            schema: Arc::new(Schema::new(fields)),
+            schema,
             relations: self.relations,
             unselected: None,
         })

@@ -1,7 +1,7 @@
 //! Predicate pushdown: split `AND` conjuncts and move filters as close to `Scan` as valid.
 
 use crate::error::EngineResult;
-use crate::expr::{BinaryOp, Expr};
+use crate::expr::Expr;
 use crate::logical::LogicalPlan;
 use crate::optimizer::Rule;
 
@@ -53,11 +53,7 @@ fn push_down(plan: LogicalPlan, pending: Vec<Expr>) -> LogicalPlan {
 }
 
 fn wrap_filter(input: LogicalPlan, conjuncts: Vec<Expr>) -> LogicalPlan {
-    match conjuncts.into_iter().reduce(|left, right| Expr::Binary {
-        left: Box::new(left),
-        op: BinaryOp::And,
-        right: Box::new(right),
-    }) {
+    match Expr::conjunction(conjuncts) {
         Some(predicate) => LogicalPlan::Filter {
             input: Box::new(input),
             predicate,
@@ -75,7 +71,7 @@ mod tests {
     use arrow::datatypes::{DataType, Field};
 
     use super::*;
-    use crate::expr::{AggExpr, AggFunc, ScalarValue, SortKey};
+    use crate::expr::{AggExpr, AggFunc, BinaryOp, ScalarValue, SortKey};
     use crate::optimizer::Optimizer;
     use crate::optimizer::test_util::{bin, col, scan};
 

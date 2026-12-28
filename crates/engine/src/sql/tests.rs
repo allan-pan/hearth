@@ -14,6 +14,7 @@ mod arithmetic;
 mod asof;
 mod coerce;
 mod dates;
+mod join;
 mod order;
 mod predicates;
 mod select;

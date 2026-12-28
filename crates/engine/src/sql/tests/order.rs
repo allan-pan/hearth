@@ -114,7 +114,7 @@ fn unqualified_lookup_rejects_ambiguous_columns_across_qualifiers() {
         ])),
         "q".into(),
     );
-    let scope = left.join(right, false).unwrap();
+    let scope = left.join(right, crate::logical::JoinType::Inner).unwrap();
     let err = scope.resolve_unqualified("ts").unwrap_err();
     assert!(
         matches!(err, EngineError::Bind(ref msg) if msg.contains("ambiguous") && msg.contains("ts")),

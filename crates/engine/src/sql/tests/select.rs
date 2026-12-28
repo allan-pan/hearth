@@ -70,7 +70,10 @@ fn unsupported_from_items_are_rejected() {
     let cases = [
         ("select 1", "without FROM"),
         ("select id from people, people", "more than one table"),
-        ("select id from people join people on true", "JOIN"),
+        (
+            "select p1.id from people p1 cross join people p2",
+            "CROSS JOIN",
+        ),
         ("select id from people as p(a, b)", "column alias"),
         ("select id from myschema.people", "qualified"),
         (

@@ -335,10 +335,8 @@ fn rejects_unsupported_join_forms() {
         .contains("GLOBAL")
     );
     assert!(
-        asof_not_supported(
-            "SELECT t.price FROM trades t LEFT JOIN quotes q ON t.symbol = q.symbol"
-        )
-        .contains("JOIN")
+        asof_not_supported("SELECT t.price FROM trades t CROSS JOIN quotes q")
+            .contains("CROSS JOIN")
     );
 }
 

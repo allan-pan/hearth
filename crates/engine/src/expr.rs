@@ -343,6 +343,14 @@ impl Expr {
         }
     }
 
+    pub fn conjunction(exprs: impl IntoIterator<Item = Expr>) -> Option<Expr> {
+        exprs.into_iter().reduce(|left, right| Expr::Binary {
+            left: Box::new(left),
+            op: BinaryOp::And,
+            right: Box::new(right),
+        })
+    }
+
     pub fn fmt_aliased(&self, f: &mut fmt::Formatter<'_>, alias: &str) -> fmt::Result {
         write!(f, "{self}")?;
         let same_name = matches!(self, Expr::Column { name, .. } if name == alias);

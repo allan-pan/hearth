@@ -37,18 +37,10 @@ pub enum LogicalPlan {
         fetch: Option<usize>,
     },
     AsofJoin(Box<AsofJoin>),
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "constructed by the SQL join binder")
-    )]
     Join(Box<Join>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "variants constructed by the SQL join binder")
-)]
 pub enum JoinType {
     Inner,
     Left,
@@ -269,6 +261,15 @@ pub enum AsofJoinType {
     Inner,
 }
 
+impl From<AsofJoinType> for JoinType {
+    fn from(join_type: AsofJoinType) -> Self {
+        match join_type {
+            AsofJoinType::Left => Self::Left,
+            AsofJoinType::Inner => Self::Inner,
+        }
+    }
+}
+
 impl fmt::Display for AsofJoinType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -319,35 +320,11 @@ impl fmt::Display for AsofMatchOp {
 }
 
 pub fn join_schema(left_schema: &Schema, right_schema: &Schema, join_type: JoinType) -> SchemaRef {
-    combine_join_schemas(
-        left_schema,
-        right_schema,
-        join_type.left_nullable(),
-        join_type.right_nullable(),
-    )
-}
-
-pub fn asof_join_schema(
-    left_schema: &Schema,
-    right_schema: &Schema,
-    join_type: AsofJoinType,
-) -> SchemaRef {
-    combine_join_schemas(
-        left_schema,
-        right_schema,
-        false,
-        join_type == AsofJoinType::Left,
-    )
-}
-
-fn combine_join_schemas(
-    left_schema: &Schema,
-    right_schema: &Schema,
-    left_nullable: bool,
-    right_nullable: bool,
-) -> SchemaRef {
     let mut fields = Vec::with_capacity(left_schema.fields().len() + right_schema.fields().len());
-    for (schema, make_nullable) in [(left_schema, left_nullable), (right_schema, right_nullable)] {
+    for (schema, make_nullable) in [
+        (left_schema, join_type.left_nullable()),
+        (right_schema, join_type.right_nullable()),
+    ] {
         fields.extend(schema.fields().iter().map(|f| {
             if make_nullable && !f.is_nullable() {
                 Arc::new(f.as_ref().clone().with_nullable(true))
@@ -357,6 +334,14 @@ fn combine_join_schemas(
         }));
     }
     Arc::new(Schema::new(fields))
+}
+
+pub fn asof_join_schema(
+    left_schema: &Schema,
+    right_schema: &Schema,
+    join_type: AsofJoinType,
+) -> SchemaRef {
+    join_schema(left_schema, right_schema, join_type.into())
 }
 
 pub fn project_schema(input: &Schema, exprs: &[(Expr, String)]) -> SchemaRef {
