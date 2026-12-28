@@ -37,6 +37,53 @@ pub enum LogicalPlan {
         fetch: Option<usize>,
     },
     AsofJoin(Box<AsofJoin>),
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "constructed by the SQL join binder")
+    )]
+    Join(Box<Join>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "variants constructed by the SQL join binder")
+)]
+pub enum JoinType {
+    Inner,
+    Left,
+    Right,
+    Full,
+}
+
+impl JoinType {
+    pub fn left_nullable(self) -> bool {
+        matches!(self, Self::Right | Self::Full)
+    }
+
+    pub fn right_nullable(self) -> bool {
+        matches!(self, Self::Left | Self::Full)
+    }
+}
+
+impl fmt::Display for JoinType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Inner => write!(f, "INNER"),
+            Self::Left => write!(f, "LEFT"),
+            Self::Right => write!(f, "RIGHT"),
+            Self::Full => write!(f, "FULL"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Join {
+    pub left: LogicalPlan,
+    pub right: LogicalPlan,
+    pub join_type: JoinType,
+    pub eq_keys: Vec<(Expr, Expr)>,
+    pub filter: Option<Expr>,
 }
 
 #[derive(Debug, Clone)]
@@ -81,6 +128,9 @@ impl LogicalPlan {
             LogicalPlan::AsofJoin(join) => {
                 asof_join_schema(&join.left.schema(), &join.right.schema(), join.join_type)
             }
+            LogicalPlan::Join(join) => {
+                join_schema(&join.left.schema(), &join.right.schema(), join.join_type)
+            }
         }
     }
 
@@ -117,6 +167,11 @@ impl LogicalPlan {
                 join.left = f(join.left);
                 join.right = f(join.right);
                 LogicalPlan::AsofJoin(join)
+            }
+            LogicalPlan::Join(mut join) => {
+                join.left = f(join.left);
+                join.right = f(join.right);
+                LogicalPlan::Join(join)
             }
         }
     }
@@ -187,6 +242,19 @@ impl LogicalPlan {
                 join.left.fmt_indented(f, depth + 1)?;
                 join.right.fmt_indented(f, depth + 1)
             }
+            LogicalPlan::Join(join) => {
+                write!(f, "Join: {}, on [", join.join_type)?;
+                fmt_joined(f, &join.eq_keys, |f, (left_expr, right_expr)| {
+                    write!(f, "{left_expr} = {right_expr}")
+                })?;
+                write!(f, "]")?;
+                if let Some(filter) = &join.filter {
+                    write!(f, ", filter [{filter}]")?;
+                }
+                writeln!(f)?;
+                join.left.fmt_indented(f, depth + 1)?;
+                join.right.fmt_indented(f, depth + 1)
+            }
         }
     }
 }
@@ -250,24 +318,44 @@ impl fmt::Display for AsofMatchOp {
     }
 }
 
+pub fn join_schema(left_schema: &Schema, right_schema: &Schema, join_type: JoinType) -> SchemaRef {
+    combine_join_schemas(
+        left_schema,
+        right_schema,
+        join_type.left_nullable(),
+        join_type.right_nullable(),
+    )
+}
+
 pub fn asof_join_schema(
     left_schema: &Schema,
     right_schema: &Schema,
     join_type: AsofJoinType,
 ) -> SchemaRef {
-    let right_fields = right_schema.fields().iter().map(|f| {
-        if join_type == AsofJoinType::Left {
-            Arc::new(f.as_ref().clone().with_nullable(true))
-        } else {
-            f.clone()
-        }
-    });
-    let fields: Vec<_> = left_schema
-        .fields()
-        .iter()
-        .cloned()
-        .chain(right_fields)
-        .collect();
+    combine_join_schemas(
+        left_schema,
+        right_schema,
+        false,
+        join_type == AsofJoinType::Left,
+    )
+}
+
+fn combine_join_schemas(
+    left_schema: &Schema,
+    right_schema: &Schema,
+    left_nullable: bool,
+    right_nullable: bool,
+) -> SchemaRef {
+    let mut fields = Vec::with_capacity(left_schema.fields().len() + right_schema.fields().len());
+    for (schema, make_nullable) in [(left_schema, left_nullable), (right_schema, right_nullable)] {
+        fields.extend(schema.fields().iter().map(|f| {
+            if make_nullable && !f.is_nullable() {
+                Arc::new(f.as_ref().clone().with_nullable(true))
+            } else {
+                f.clone()
+            }
+        }));
+    }
     Arc::new(Schema::new(fields))
 }
 
@@ -658,5 +746,84 @@ mod tests {
         );
         assert_eq!(AsofMatchOp::Gt.to_string(), ">");
         assert_eq!(AsofMatchOp::LtEq.to_string(), "<=");
+    }
+
+    #[test]
+    fn join_schema_nullability_and_display_cover_all_join_types() {
+        let cases = [
+            (JoinType::Inner, "INNER", [false, true, false, false]),
+            (JoinType::Left, "LEFT", [false, true, true, true]),
+            (JoinType::Right, "RIGHT", [true, true, false, false]),
+            (JoinType::Full, "FULL", [true, true, true, true]),
+        ];
+        for (join_type, label, expected_nullability) in cases {
+            let plan = LogicalPlan::Join(Box::new(Join {
+                left: people(),
+                right: quotes(),
+                join_type,
+                eq_keys: vec![(column(0, "id"), column(1, "bid"))],
+                filter: None,
+            }));
+            let got: Vec<bool> = plan
+                .schema()
+                .fields()
+                .iter()
+                .map(|f| f.is_nullable())
+                .collect();
+            assert_eq!(got, expected_nullability, "join_type={label}");
+            assert_eq!(
+                plan.to_string(),
+                format!("Join: {label}, on [#0 id = #1 bid]\n  Scan: people\n  Scan: quotes\n")
+            );
+        }
+
+        let filtered = LogicalPlan::Join(Box::new(Join {
+            left: people(),
+            right: quotes(),
+            join_type: JoinType::Inner,
+            eq_keys: vec![
+                (column(0, "id"), column(1, "bid")),
+                (column(0, "id"), column(0, "ts")),
+            ],
+            filter: Some(Expr::Binary {
+                left: Box::new(column(0, "id")),
+                op: BinaryOp::Gt,
+                right: Box::new(column(2, "ts")),
+            }),
+        }));
+        assert_eq!(
+            filtered.to_string(),
+            concat!(
+                "Join: INNER, on [#0 id = #1 bid, #0 id = #0 ts], filter [#0 id > #2 ts]\n",
+                "  Scan: people\n",
+                "  Scan: quotes\n",
+            )
+        );
+    }
+
+    #[test]
+    fn join_map_children_transforms_both_sides() {
+        let plan = LogicalPlan::Join(Box::new(Join {
+            left: people(),
+            right: quotes(),
+            join_type: JoinType::Inner,
+            eq_keys: vec![(column(0, "id"), column(1, "bid"))],
+            filter: None,
+        }));
+        let mapped = plan.map_children(|child| LogicalPlan::Limit {
+            input: Box::new(child),
+            skip: 0,
+            fetch: Some(1),
+        });
+        assert_eq!(
+            mapped.to_string(),
+            concat!(
+                "Join: INNER, on [#0 id = #1 bid]\n",
+                "  Limit: skip 0, fetch 1\n",
+                "    Scan: people\n",
+                "  Limit: skip 0, fetch 1\n",
+                "    Scan: quotes\n",
+            )
+        );
     }
 }

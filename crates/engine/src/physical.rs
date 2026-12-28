@@ -7,7 +7,7 @@ use storage::runtime::StorageRuntime;
 use storage::scan::{Predicate, Projection};
 use storage::table::Snapshot;
 
-use crate::error::EngineResult;
+use crate::error::{EngineError, EngineResult};
 use crate::exec::{
     AggregateSink, AsofBuildSink, AsofInputOp, AsofProbeOp, AsofScanInput, CollectSink, FilterOp,
     LimitOp, OrderedPartitioning, OrderedScanSource, PhysicalOperator, PhysicalSink,
@@ -426,6 +426,9 @@ impl PipelineBuilder {
                 left_partial.schema = output_schema;
                 Ok(left_partial)
             }
+            LogicalPlan::Join(_) => Err(EngineError::NotSupported(
+                "hash join execution is not supported yet".to_string(),
+            )),
         }
     }
 }

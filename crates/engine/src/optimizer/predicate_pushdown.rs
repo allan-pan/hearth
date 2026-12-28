@@ -44,7 +44,8 @@ fn push_down(plan: LogicalPlan, pending: Vec<Expr>) -> LogicalPlan {
         LogicalPlan::Limit { .. }
         | LogicalPlan::Aggregate { .. }
         | LogicalPlan::Scan { .. }
-        | LogicalPlan::AsofJoin(_) => wrap_filter(
+        | LogicalPlan::AsofJoin(_)
+        | LogicalPlan::Join(_) => wrap_filter(
             plan.map_children(|child| push_down(child, Vec::new())),
             pending,
         ),

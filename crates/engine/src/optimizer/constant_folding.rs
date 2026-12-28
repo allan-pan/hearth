@@ -120,6 +120,7 @@ fn fold_plan(plan: LogicalPlan) -> LogicalPlan {
             join.right_timestamp = fold_expr(join.right_timestamp, &right_schema, false);
             LogicalPlan::AsofJoin(join)
         }
+        plan @ LogicalPlan::Join(_) => plan.map_children(fold_plan),
     }
 }
 

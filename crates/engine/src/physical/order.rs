@@ -386,6 +386,7 @@ pub fn potential_ordering(logical: &LogicalPlan) -> Ordering {
                 .unwrap_or_default()
         }
         LogicalPlan::AsofJoin(join) => potential_ordering(&join.left),
+        LogicalPlan::Join(_) => Ordering::default(),
     }
 }
 

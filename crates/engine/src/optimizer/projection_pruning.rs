@@ -40,7 +40,7 @@ fn prune(plan: LogicalPlan, required: Option<BTreeSet<usize>>) -> (LogicalPlan, 
         | LogicalPlan::Aggregate { .. }
         | LogicalPlan::Sort { .. }
         | LogicalPlan::Limit { .. }) => prune_unary(plan, required),
-        plan @ LogicalPlan::AsofJoin(_) => (
+        plan @ (LogicalPlan::AsofJoin(_) | LogicalPlan::Join(_)) => (
             plan.map_children(|child| prune(child, None).0),
             OutputChange::None,
         ),
@@ -175,7 +175,7 @@ fn visit_unary_exprs(plan: &LogicalPlan, mut f: impl FnMut(&Expr)) {
             }
         }
         LogicalPlan::Limit { .. } => {}
-        LogicalPlan::Scan { .. } | LogicalPlan::AsofJoin(_) => {
+        LogicalPlan::Scan { .. } | LogicalPlan::AsofJoin(_) | LogicalPlan::Join(_) => {
             unreachable!("visit_unary_exprs only handles unary plans")
         }
     }
@@ -223,7 +223,7 @@ fn map_unary_exprs(plan: LogicalPlan, mut f: impl FnMut(Expr) -> Expr) -> Logica
                 .collect(),
         },
         LogicalPlan::Limit { .. } => plan,
-        LogicalPlan::Scan { .. } | LogicalPlan::AsofJoin(_) => {
+        LogicalPlan::Scan { .. } | LogicalPlan::AsofJoin(_) | LogicalPlan::Join(_) => {
             unreachable!("map_unary_exprs only handles unary plans")
         }
     }

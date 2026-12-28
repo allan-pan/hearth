@@ -71,7 +71,8 @@ fn schema_origin(mut plan: &LogicalPlan) -> &LogicalPlan {
             LogicalPlan::Scan { .. }
             | LogicalPlan::Project { .. }
             | LogicalPlan::Aggregate { .. }
-            | LogicalPlan::AsofJoin(_) => return plan,
+            | LogicalPlan::AsofJoin(_)
+            | LogicalPlan::Join(_) => return plan,
         }
     }
 }
