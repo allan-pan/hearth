@@ -8,7 +8,7 @@ use super::bind_expr::{bind_expr, require_boolean};
 use super::{BindScope, normalize, not_supported, reject_present};
 use crate::catalog::Catalog;
 use crate::error::{EngineError, EngineResult};
-use crate::expr::{BinaryOp, Expr};
+use crate::expr::{BinaryOp, Expr, ReferencedSides};
 use crate::logical::{
     AsofJoin, AsofJoinType, AsofMatchOp, Join as LogicalJoin, JoinType, LogicalPlan,
 };
@@ -240,14 +240,14 @@ fn try_extract_eq_key(conjunct: Expr, left_len: usize) -> Result<(Expr, Expr), E
         return Err(conjunct);
     };
     match (
-        referenced_sides(&left, left_len),
-        referenced_sides(&right, left_len),
+        left.referenced_sides(left_len),
+        right.referenced_sides(left_len),
     ) {
         (ReferencedSides::LeftOnly, ReferencedSides::RightOnly) => {
-            Ok((*left, shift_right_column_indices(*right, left_len)))
+            Ok((*left, right.shift_right_column_indices(left_len)))
         }
         (ReferencedSides::RightOnly, ReferencedSides::LeftOnly) => {
-            Ok((*right, shift_right_column_indices(*left, left_len)))
+            Ok((*right, left.shift_right_column_indices(left_len)))
         }
         _ => Err(Expr::Binary {
             left,
@@ -329,18 +329,18 @@ struct OrientedPair {
 
 fn orient_pair(lhs: Expr, rhs: Expr, left_len: usize, clause: &str) -> EngineResult<OrientedPair> {
     let (l_side, r_side) = (
-        referenced_sides(&lhs, left_len),
-        referenced_sides(&rhs, left_len),
+        lhs.referenced_sides(left_len),
+        rhs.referenced_sides(left_len),
     );
     match (l_side, r_side) {
         (ReferencedSides::LeftOnly, ReferencedSides::RightOnly) => Ok(OrientedPair {
             left: lhs,
-            right: shift_right_column_indices(rhs, left_len),
+            right: rhs.shift_right_column_indices(left_len),
             swapped: false,
         }),
         (ReferencedSides::RightOnly, ReferencedSides::LeftOnly) => Ok(OrientedPair {
             left: rhs,
-            right: shift_right_column_indices(lhs, left_len),
+            right: lhs.shift_right_column_indices(left_len),
             swapped: true,
         }),
         _ => {
@@ -364,38 +364,6 @@ fn orient_pair(lhs: Expr, rhs: Expr, left_len: usize, clause: &str) -> EngineRes
             )))
         }
     }
-}
-
-#[derive(Clone, Copy)]
-enum ReferencedSides {
-    None,
-    LeftOnly,
-    RightOnly,
-    Both,
-}
-
-fn referenced_sides(expr: &Expr, left_len: usize) -> ReferencedSides {
-    let (mut has_left, mut has_right) = (false, false);
-    expr.visit_columns(|index| {
-        if index < left_len {
-            has_left = true;
-        } else {
-            has_right = true;
-        }
-    });
-    match (has_left, has_right) {
-        (false, false) => ReferencedSides::None,
-        (true, false) => ReferencedSides::LeftOnly,
-        (false, true) => ReferencedSides::RightOnly,
-        (true, true) => ReferencedSides::Both,
-    }
-}
-
-fn shift_right_column_indices(expr: Expr, left_len: usize) -> Expr {
-    expr.map_columns(|index, name| Expr::Column {
-        index: index - left_len,
-        name,
-    })
 }
 
 fn table_name(name: ObjectName) -> EngineResult<String> {

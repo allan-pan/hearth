@@ -49,6 +49,14 @@ impl fmt::Display for PositiveNanos {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReferencedSides {
+    None,
+    LeftOnly,
+    RightOnly,
+    Both,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     Column {
@@ -327,6 +335,32 @@ impl Expr {
             }
         }
         walk(self, &mut f)
+    }
+
+    pub fn referenced_sides(&self, left_len: usize) -> ReferencedSides {
+        let (mut has_left, mut has_right) = (false, false);
+        self.visit_columns(|index| {
+            if index < left_len {
+                has_left = true;
+            } else {
+                has_right = true;
+            }
+        });
+        match (has_left, has_right) {
+            (false, false) => ReferencedSides::None,
+            (true, false) => ReferencedSides::LeftOnly,
+            (false, true) => ReferencedSides::RightOnly,
+            (true, true) => ReferencedSides::Both,
+        }
+    }
+
+    pub fn shift_right_column_indices(self, left_len: usize) -> Expr {
+        self.map_columns(|index, name| Expr::Column {
+            index: index
+                .checked_sub(left_len)
+                .expect("shift_right_column_indices requires a RightOnly expression"),
+            name,
+        })
     }
 
     pub fn split_conjuncts(self, out: &mut Vec<Expr>) {
@@ -870,5 +904,32 @@ mod tests {
             bin(id_minus_1(), BinaryOp::Subtract, int(2)).to_string(),
             "#0 id - 1 - 2"
         );
+    }
+
+    #[test]
+    fn referenced_sides_and_shift_right_column_indices() {
+        let right_col = Expr::Column {
+            index: 3,
+            name: "r".into(),
+        };
+        assert_eq!(int(1).referenced_sides(2), ReferencedSides::None);
+        assert_eq!(id().referenced_sides(2), ReferencedSides::LeftOnly);
+        assert_eq!(right_col.referenced_sides(2), ReferencedSides::RightOnly);
+        assert_eq!(
+            bin(id(), BinaryOp::Eq, right_col.clone()).referenced_sides(2),
+            ReferencedSides::Both
+        );
+        assert_eq!(
+            bin(right_col, BinaryOp::Add, int(1))
+                .shift_right_column_indices(2)
+                .to_string(),
+            "#1 r + 1"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "RightOnly")]
+    fn shift_right_column_indices_panics_on_left_column() {
+        let _ = id().shift_right_column_indices(2);
     }
 }

@@ -1,8 +1,8 @@
 //! Predicate pushdown: split `AND` conjuncts and move filters as close to `Scan` as valid.
 
 use crate::error::EngineResult;
-use crate::expr::Expr;
-use crate::logical::LogicalPlan;
+use crate::expr::{Expr, ReferencedSides};
+use crate::logical::{Join, JoinType, LogicalPlan};
 use crate::optimizer::Rule;
 
 pub struct PredicatePushdown;
@@ -41,15 +41,59 @@ fn push_down(plan: LogicalPlan, pending: Vec<Expr>) -> LogicalPlan {
                 exprs,
             }
         }
+        LogicalPlan::Join(join) => push_down_join(join, pending),
         LogicalPlan::Limit { .. }
         | LogicalPlan::Aggregate { .. }
         | LogicalPlan::Scan { .. }
-        | LogicalPlan::AsofJoin(_)
-        | LogicalPlan::Join(_) => wrap_filter(
+        | LogicalPlan::AsofJoin(_) => wrap_filter(
             plan.map_children(|child| push_down(child, Vec::new())),
             pending,
         ),
     }
+}
+
+fn push_down_join(mut join: Box<Join>, pending: Vec<Expr>) -> LogicalPlan {
+    let left_len = join.left.schema().fields().len();
+    let mut left_pending = Vec::new();
+    let mut right_pending = Vec::new();
+
+    let mut route = |conjuncts: Vec<Expr>, push_left: bool, push_right: bool| {
+        let mut kept = Vec::new();
+        for conjunct in conjuncts {
+            if !conjunct.is_infallible() {
+                kept.push(conjunct);
+                continue;
+            }
+            match conjunct.referenced_sides(left_len) {
+                ReferencedSides::LeftOnly if push_left => left_pending.push(conjunct),
+                ReferencedSides::RightOnly if push_right => {
+                    right_pending.push(conjunct.shift_right_column_indices(left_len));
+                }
+                _ => kept.push(conjunct),
+            }
+        }
+        kept
+    };
+
+    let mut on_conjuncts = Vec::new();
+    if let Some(filter) = join.filter.take() {
+        filter.split_conjuncts(&mut on_conjuncts);
+    }
+    let remaining_filter = route(
+        on_conjuncts,
+        matches!(join.join_type, JoinType::Inner | JoinType::Right),
+        matches!(join.join_type, JoinType::Inner | JoinType::Left),
+    );
+    let stay_above = route(
+        pending,
+        matches!(join.join_type, JoinType::Inner | JoinType::Left),
+        matches!(join.join_type, JoinType::Inner | JoinType::Right),
+    );
+
+    join.left = push_down(join.left, left_pending);
+    join.right = push_down(join.right, right_pending);
+    join.filter = Expr::conjunction(remaining_filter);
+    wrap_filter(LogicalPlan::Join(join), stay_above)
 }
 
 fn wrap_filter(input: LogicalPlan, conjuncts: Vec<Expr>) -> LogicalPlan {
@@ -438,6 +482,336 @@ mod tests {
                 "    Project: #0 id, #1 price\n",
                 "      Filter: #1 price > 10\n",
                 "        Scan: orders\n",
+            )
+        );
+    }
+
+    fn scan_pair() -> (LogicalPlan, LogicalPlan) {
+        let left = scan(
+            "l",
+            vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("x", DataType::Int64, false),
+            ],
+        );
+        let right = scan(
+            "r",
+            vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("y", DataType::Int64, false),
+            ],
+        );
+        (left, right)
+    }
+
+    #[test]
+    fn join_where_pushdown_respects_outer_join_null_rules() {
+        let where_pred = || {
+            Expr::conjunction([
+                bin(
+                    col(1, "x"),
+                    BinaryOp::Gt,
+                    Expr::Literal(ScalarValue::Int64(1)),
+                ),
+                bin(
+                    col(3, "y"),
+                    BinaryOp::Gt,
+                    Expr::Literal(ScalarValue::Int64(2)),
+                ),
+                bin(col(1, "x"), BinaryOp::Lt, col(3, "y")),
+                Expr::Literal(ScalarValue::Boolean(false)),
+            ])
+            .unwrap()
+        };
+
+        let make_plan = |join_type| {
+            let (left, right) = scan_pair();
+            LogicalPlan::Filter {
+                input: Box::new(LogicalPlan::Join(Box::new(Join {
+                    left,
+                    right,
+                    join_type,
+                    eq_keys: vec![(col(0, "id"), col(0, "id"))],
+                    filter: None,
+                }))),
+                predicate: where_pred(),
+            }
+        };
+
+        assert_eq!(
+            optimize(make_plan(JoinType::Inner)).to_string(),
+            concat!(
+                "Filter: #1 x < #3 y AND false\n",
+                "  Join: INNER, on [#0 id = #0 id]\n",
+                "    Filter: #1 x > 1\n",
+                "      Scan: l\n",
+                "    Filter: #1 y > 2\n",
+                "      Scan: r\n",
+            )
+        );
+        assert_eq!(
+            optimize(make_plan(JoinType::Left)).to_string(),
+            concat!(
+                "Filter: #3 y > 2 AND #1 x < #3 y AND false\n",
+                "  Join: LEFT, on [#0 id = #0 id]\n",
+                "    Filter: #1 x > 1\n",
+                "      Scan: l\n",
+                "    Scan: r\n",
+            )
+        );
+        assert_eq!(
+            optimize(make_plan(JoinType::Right)).to_string(),
+            concat!(
+                "Filter: #1 x > 1 AND #1 x < #3 y AND false\n",
+                "  Join: RIGHT, on [#0 id = #0 id]\n",
+                "    Scan: l\n",
+                "    Filter: #1 y > 2\n",
+                "      Scan: r\n",
+            )
+        );
+        assert_eq!(
+            optimize(make_plan(JoinType::Full)).to_string(),
+            concat!(
+                "Filter: #1 x > 1 AND #3 y > 2 AND #1 x < #3 y AND false\n",
+                "  Join: FULL, on [#0 id = #0 id]\n",
+                "    Scan: l\n",
+                "    Scan: r\n",
+            )
+        );
+    }
+
+    #[test]
+    fn join_residual_on_pushdown_respects_outer_join_semantics() {
+        let on_filter = || {
+            Expr::conjunction([
+                bin(
+                    col(1, "x"),
+                    BinaryOp::Gt,
+                    Expr::Literal(ScalarValue::Int64(1)),
+                ),
+                bin(
+                    col(3, "y"),
+                    BinaryOp::Gt,
+                    Expr::Literal(ScalarValue::Int64(2)),
+                ),
+                bin(col(1, "x"), BinaryOp::Lt, col(3, "y")),
+                Expr::Literal(ScalarValue::Boolean(false)),
+            ])
+        };
+
+        let make_plan = |join_type| {
+            let (left, right) = scan_pair();
+            LogicalPlan::Join(Box::new(Join {
+                left,
+                right,
+                join_type,
+                eq_keys: vec![(col(0, "id"), col(0, "id"))],
+                filter: on_filter(),
+            }))
+        };
+
+        assert_eq!(
+            optimize(make_plan(JoinType::Inner)).to_string(),
+            concat!(
+                "Join: INNER, on [#0 id = #0 id], filter [#1 x < #3 y AND false]\n",
+                "  Filter: #1 x > 1\n",
+                "    Scan: l\n",
+                "  Filter: #1 y > 2\n",
+                "    Scan: r\n",
+            )
+        );
+        assert_eq!(
+            optimize(make_plan(JoinType::Left)).to_string(),
+            concat!(
+                "Join: LEFT, on [#0 id = #0 id], filter [#1 x > 1 AND #1 x < #3 y AND false]\n",
+                "  Scan: l\n",
+                "  Filter: #1 y > 2\n",
+                "    Scan: r\n",
+            )
+        );
+        assert_eq!(
+            optimize(make_plan(JoinType::Right)).to_string(),
+            concat!(
+                "Join: RIGHT, on [#0 id = #0 id], filter [#3 y > 2 AND #1 x < #3 y AND false]\n",
+                "  Filter: #1 x > 1\n",
+                "    Scan: l\n",
+                "  Scan: r\n",
+            )
+        );
+        assert_eq!(
+            optimize(make_plan(JoinType::Full)).to_string(),
+            concat!(
+                "Join: FULL, on [#0 id = #0 id], filter [#1 x > 1 AND #3 y > 2 AND #1 x < #3 y AND false]\n",
+                "  Scan: l\n",
+                "  Scan: r\n",
+            )
+        );
+    }
+
+    #[test]
+    fn join_does_not_push_fallible_where_or_on_predicates() {
+        let (left, right) = scan_pair();
+        let fallible_left = bin(
+            bin(
+                col(1, "x"),
+                BinaryOp::Add,
+                Expr::Literal(ScalarValue::Int64(1)),
+            ),
+            BinaryOp::Gt,
+            Expr::Literal(ScalarValue::Int64(0)),
+        );
+        let fallible_right = bin(
+            bin(
+                col(3, "y"),
+                BinaryOp::Multiply,
+                Expr::Literal(ScalarValue::Int64(2)),
+            ),
+            BinaryOp::Gt,
+            Expr::Literal(ScalarValue::Int64(0)),
+        );
+        let join = LogicalPlan::Join(Box::new(Join {
+            left,
+            right,
+            join_type: JoinType::Inner,
+            eq_keys: vec![(col(0, "id"), col(0, "id"))],
+            filter: Some(fallible_right),
+        }));
+        let plan = LogicalPlan::Filter {
+            input: Box::new(join),
+            predicate: fallible_left,
+        };
+        assert_eq!(
+            optimize(plan).to_string(),
+            concat!(
+                "Filter: #1 x + 1 > 0\n",
+                "  Join: INNER, on [#0 id = #0 id], filter [#3 y * 2 > 0]\n",
+                "    Scan: l\n",
+                "    Scan: r\n",
+            )
+        );
+    }
+
+    #[test]
+    fn pushes_where_predicates_through_chained_three_way_join() {
+        let a = scan(
+            "a",
+            vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("av", DataType::Int64, false),
+            ],
+        );
+        let b = scan(
+            "b",
+            vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("cid", DataType::Int64, false),
+                Field::new("bv", DataType::Int64, false),
+            ],
+        );
+        let c = scan(
+            "c",
+            vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("cv", DataType::Int64, false),
+            ],
+        );
+        let ab = LogicalPlan::Join(Box::new(Join {
+            left: a,
+            right: b,
+            join_type: JoinType::Inner,
+            eq_keys: vec![(col(0, "id"), col(0, "id"))],
+            filter: None,
+        }));
+        let abc = LogicalPlan::Join(Box::new(Join {
+            left: ab,
+            right: c,
+            join_type: JoinType::Inner,
+            eq_keys: vec![(col(3, "cid"), col(0, "id"))],
+            filter: None,
+        }));
+        let plan = LogicalPlan::Filter {
+            input: Box::new(abc),
+            predicate: Expr::conjunction([
+                bin(
+                    col(1, "av"),
+                    BinaryOp::Gt,
+                    Expr::Literal(ScalarValue::Int64(1)),
+                ),
+                bin(
+                    col(4, "bv"),
+                    BinaryOp::Gt,
+                    Expr::Literal(ScalarValue::Int64(2)),
+                ),
+                bin(
+                    col(6, "cv"),
+                    BinaryOp::Gt,
+                    Expr::Literal(ScalarValue::Int64(3)),
+                ),
+                bin(col(1, "av"), BinaryOp::Lt, col(4, "bv")),
+            ])
+            .unwrap(),
+        };
+        assert_eq!(
+            optimize(plan).to_string(),
+            concat!(
+                "Join: INNER, on [#3 cid = #0 id]\n",
+                "  Filter: #1 av < #4 bv\n",
+                "    Join: INNER, on [#0 id = #0 id]\n",
+                "      Filter: #1 av > 1\n",
+                "        Scan: a\n",
+                "      Filter: #2 bv > 2\n",
+                "        Scan: b\n",
+                "  Filter: #1 cv > 3\n",
+                "    Scan: c\n",
+            )
+        );
+    }
+
+    #[test]
+    fn left_join_simultaneously_pushes_where_to_left_and_on_to_right() {
+        let (left, right) = scan_pair();
+        let join = LogicalPlan::Join(Box::new(Join {
+            left,
+            right,
+            join_type: JoinType::Left,
+            eq_keys: vec![(col(0, "id"), col(0, "id"))],
+            filter: Expr::conjunction([
+                bin(
+                    col(1, "x"),
+                    BinaryOp::Gt,
+                    Expr::Literal(ScalarValue::Int64(10)),
+                ),
+                bin(
+                    col(3, "y"),
+                    BinaryOp::Gt,
+                    Expr::Literal(ScalarValue::Int64(20)),
+                ),
+            ]),
+        }));
+        let plan = LogicalPlan::Filter {
+            input: Box::new(join),
+            predicate: Expr::conjunction([
+                bin(
+                    col(1, "x"),
+                    BinaryOp::Lt,
+                    Expr::Literal(ScalarValue::Int64(100)),
+                ),
+                Expr::IsNull {
+                    expr: Box::new(col(3, "y")),
+                    negated: false,
+                },
+            ])
+            .unwrap(),
+        };
+        assert_eq!(
+            optimize(plan).to_string(),
+            concat!(
+                "Filter: #3 y IS NULL\n",
+                "  Join: LEFT, on [#0 id = #0 id], filter [#1 x > 10]\n",
+                "    Filter: #1 x < 100\n",
+                "      Scan: l\n",
+                "    Filter: #1 y > 20\n",
+                "      Scan: r\n",
             )
         );
     }
