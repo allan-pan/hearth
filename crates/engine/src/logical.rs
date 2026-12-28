@@ -336,6 +336,12 @@ pub fn join_schema(left_schema: &Schema, right_schema: &Schema, join_type: JoinT
     Arc::new(Schema::new(fields))
 }
 
+/// Schema against which a [`Join`]'s residual `filter` evaluates: `left ++ right` before any
+/// outer-join null padding.
+pub fn join_filter_schema(left_schema: &Schema, right_schema: &Schema) -> SchemaRef {
+    join_schema(left_schema, right_schema, JoinType::Inner)
+}
+
 pub fn asof_join_schema(
     left_schema: &Schema,
     right_schema: &Schema,

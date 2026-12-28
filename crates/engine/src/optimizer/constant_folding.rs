@@ -5,7 +5,7 @@ use arrow::datatypes::Schema;
 use crate::error::EngineResult;
 use crate::exec::evaluate_constant;
 use crate::expr::{AggExpr, BinaryOp, Expr, ScalarValue, SortKey};
-use crate::logical::LogicalPlan;
+use crate::logical::{LogicalPlan, join_filter_schema};
 use crate::optimizer::Rule;
 
 pub struct ConstantFolding;
@@ -106,22 +106,42 @@ fn fold_plan(plan: LogicalPlan) -> LogicalPlan {
             join.right = fold_plan(join.right);
             let left_schema = join.left.schema();
             let right_schema = join.right.schema();
-            join.eq_keys = join
-                .eq_keys
-                .into_iter()
-                .map(|(l, r)| {
-                    (
-                        fold_expr(l, &left_schema, false),
-                        fold_expr(r, &right_schema, false),
-                    )
-                })
-                .collect();
+            join.eq_keys = fold_eq_keys(join.eq_keys, &left_schema, &right_schema);
             join.left_timestamp = fold_expr(join.left_timestamp, &left_schema, false);
             join.right_timestamp = fold_expr(join.right_timestamp, &right_schema, false);
             LogicalPlan::AsofJoin(join)
         }
-        plan @ LogicalPlan::Join(_) => plan.map_children(fold_plan),
+        LogicalPlan::Join(mut join) => {
+            join.left = fold_plan(join.left);
+            join.right = fold_plan(join.right);
+            let left_schema = join.left.schema();
+            let right_schema = join.right.schema();
+            join.eq_keys = fold_eq_keys(join.eq_keys, &left_schema, &right_schema);
+            if let Some(filter) = join.filter {
+                let filter_schema = join_filter_schema(&left_schema, &right_schema);
+                let folded = fold_expr(filter, &filter_schema, false);
+                join.filter =
+                    (folded != Expr::Literal(ScalarValue::Boolean(true))).then_some(folded);
+            }
+            LogicalPlan::Join(join)
+        }
     }
+}
+
+fn fold_eq_keys(
+    eq_keys: Vec<(Expr, Expr)>,
+    left_schema: &Schema,
+    right_schema: &Schema,
+) -> Vec<(Expr, Expr)> {
+    eq_keys
+        .into_iter()
+        .map(|(l, r)| {
+            (
+                fold_expr(l, left_schema, false),
+                fold_expr(r, right_schema, false),
+            )
+        })
+        .collect()
 }
 
 fn fold_expr(expr: Expr, schema: &Schema, preserve_nullability: bool) -> Expr {
@@ -590,6 +610,136 @@ mod tests {
                 "  Scan: trades\n",
                 "  Filter: #0 bid > 5\n",
                 "    Scan: quotes\n",
+            )
+        );
+    }
+
+    #[test]
+    fn folds_constants_in_join_keys_filter_and_children() {
+        use crate::logical::{Join, JoinType};
+
+        let left = LogicalPlan::Filter {
+            input: Box::new(scan(
+                "people",
+                vec![
+                    Field::new("id", DataType::Int64, false),
+                    Field::new("age", DataType::Int64, false),
+                ],
+            )),
+            predicate: bin(
+                Expr::Literal(ScalarValue::Int64(1)),
+                BinaryOp::Eq,
+                Expr::Literal(ScalarValue::Int64(1)),
+            ),
+        };
+        let right = LogicalPlan::Filter {
+            input: Box::new(scan(
+                "orders",
+                vec![
+                    Field::new("user_id", DataType::Int64, false),
+                    Field::new("amount", DataType::Int64, false),
+                ],
+            )),
+            predicate: bin(
+                col(1, "amount"),
+                BinaryOp::Gt,
+                bin(
+                    Expr::Literal(ScalarValue::Int64(2)),
+                    BinaryOp::Add,
+                    Expr::Literal(ScalarValue::Int64(3)),
+                ),
+            ),
+        };
+
+        let plan = LogicalPlan::Join(Box::new(Join {
+            left,
+            right,
+            join_type: JoinType::Inner,
+            eq_keys: vec![(
+                bin(
+                    col(0, "id"),
+                    BinaryOp::Add,
+                    bin(
+                        Expr::Literal(ScalarValue::Int64(1)),
+                        BinaryOp::Add,
+                        Expr::Literal(ScalarValue::Int64(2)),
+                    ),
+                ),
+                bin(
+                    col(0, "user_id"),
+                    BinaryOp::Add,
+                    bin(
+                        Expr::Literal(ScalarValue::Int64(4)),
+                        BinaryOp::Add,
+                        Expr::Literal(ScalarValue::Int64(5)),
+                    ),
+                ),
+            )],
+            filter: Some(bin(
+                col(1, "age"),
+                BinaryOp::Lt,
+                bin(
+                    col(3, "amount"),
+                    BinaryOp::Subtract,
+                    bin(
+                        Expr::Literal(ScalarValue::Int64(10)),
+                        BinaryOp::Subtract,
+                        Expr::Literal(ScalarValue::Int64(3)),
+                    ),
+                ),
+            )),
+        }));
+        assert_eq!(
+            optimize(plan).to_string(),
+            concat!(
+                "Join: INNER, on [#0 id + 3 = #0 user_id + 9], filter [#1 age < #3 amount - 7]\n",
+                "  Scan: people\n",
+                "  Filter: #1 amount > 5\n",
+                "    Scan: orders\n",
+            )
+        );
+    }
+
+    #[test]
+    fn join_filter_drops_folded_true_using_pre_null_padding_schema_and_keeps_false() {
+        use crate::logical::{Join, JoinType};
+
+        let make_join = |filter: Expr| {
+            LogicalPlan::Join(Box::new(Join {
+                left: scan("l", vec![Field::new("id", DataType::Int64, false)]),
+                right: scan("r", vec![Field::new("id", DataType::Int64, false)]),
+                join_type: JoinType::Left,
+                eq_keys: vec![(col(0, "id"), col(0, "id"))],
+                filter: Some(filter),
+            }))
+        };
+
+        // In LEFT JOIN, `r.id` is non-nullable before null padding, so `r.id IS NOT NULL` folds to
+        // true and drops the residual filter altogether.
+        let true_filter = make_join(Expr::IsNull {
+            expr: Box::new(col(1, "id")),
+            negated: true,
+        });
+        assert_eq!(
+            optimize(true_filter).to_string(),
+            concat!(
+                "Join: LEFT, on [#0 id = #0 id]\n",
+                "  Scan: l\n",
+                "  Scan: r\n",
+            )
+        );
+
+        let false_filter = make_join(bin(
+            Expr::Literal(ScalarValue::Int64(1)),
+            BinaryOp::Eq,
+            Expr::Literal(ScalarValue::Int64(2)),
+        ));
+        assert_eq!(
+            optimize(false_filter).to_string(),
+            concat!(
+                "Join: LEFT, on [#0 id = #0 id], filter [false]\n",
+                "  Scan: l\n",
+                "  Scan: r\n",
             )
         );
     }
