@@ -1,7 +1,7 @@
 //! Logical plan optimizer: `Rule` trait and `Optimizer` runner.
 
 #[cfg(debug_assertions)]
-use arrow::datatypes::Schema;
+use arrow::datatypes::{FieldRef, Schema};
 
 use crate::error::EngineResult;
 #[cfg(debug_assertions)]
@@ -80,23 +80,37 @@ fn schema_origin(mut plan: &LogicalPlan) -> &LogicalPlan {
 #[cfg(debug_assertions)]
 fn schema_preserved(before: &Schema, after: &LogicalPlan) -> bool {
     let after_schema = after.schema();
-    let LogicalPlan::Aggregate { group_by, .. } = schema_origin(after) else {
-        return before == after_schema.as_ref();
-    };
     if before.fields().len() != after_schema.fields().len() {
         return false;
     }
-    before
-        .fields()
-        .iter()
-        .zip(after_schema.fields())
-        .enumerate()
-        .all(|(idx, (a, b))| {
-            let preserve_name = matches!(group_by.get(idx), Some(Expr::Column { .. }));
-            (!preserve_name || a.name() == b.name())
-                && a.data_type() == b.data_type()
-                && a.is_nullable() == b.is_nullable()
-        })
+    fields_preserved(before.fields(), after_schema.fields(), after)
+}
+
+#[cfg(debug_assertions)]
+fn fields_preserved(before: &[FieldRef], after: &[FieldRef], plan: &LogicalPlan) -> bool {
+    match schema_origin(plan) {
+        LogicalPlan::Aggregate { group_by, .. } => {
+            before.iter().zip(after).enumerate().all(|(idx, (a, b))| {
+                let preserve_name = matches!(group_by.get(idx), Some(Expr::Column { .. }));
+                (!preserve_name || a.name() == b.name())
+                    && a.data_type() == b.data_type()
+                    && a.is_nullable() == b.is_nullable()
+            })
+        }
+        LogicalPlan::Join(join) => {
+            let left_len = join.left.schema().fields().len();
+            left_len <= before.len()
+                && fields_preserved(&before[..left_len], &after[..left_len], &join.left)
+                && fields_preserved(&before[left_len..], &after[left_len..], &join.right)
+        }
+        LogicalPlan::AsofJoin(join) => {
+            let left_len = join.left.schema().fields().len();
+            left_len <= before.len()
+                && fields_preserved(&before[..left_len], &after[..left_len], &join.left)
+                && fields_preserved(&before[left_len..], &after[left_len..], &join.right)
+        }
+        _ => before == after,
+    }
 }
 
 #[cfg(test)]
