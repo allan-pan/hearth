@@ -46,7 +46,7 @@ impl Sink for SortSink {
         Vec::new()
     }
 
-    fn sink(
+    async fn sink(
         &self,
         _global: &Self::Global,
         local: &mut Self::Local,
@@ -67,7 +67,7 @@ impl Sink for SortSink {
         Ok(())
     }
 
-    fn finalize(
+    async fn finalize(
         &self,
         mut global: Self::Global,
         _ctx: &ExecContext,
@@ -160,7 +160,7 @@ impl Sink for TopNSink {
         TopNState::default()
     }
 
-    fn sink(
+    async fn sink(
         &self,
         _global: &Self::Global,
         local: &mut Self::Local,
@@ -179,7 +179,7 @@ impl Sink for TopNSink {
         global.merge(local, self.limit)
     }
 
-    fn finalize(
+    async fn finalize(
         &self,
         global: Self::Global,
         _ctx: &ExecContext,
@@ -400,16 +400,18 @@ mod tests {
         batches: Vec<RecordBatch>,
     ) -> Vec<RecordBatch> {
         let ctx = crate::exec::test_context();
-        let mut global = sink.init_global(&ctx, 1).unwrap();
-        let mut local = sink.init_local(&global);
-        for batch in batches {
-            assert!(matches!(
-                sink.sink(&global, &mut local, batch).unwrap(),
-                SinkResult::NeedMoreInput
-            ));
-        }
-        sink.combine(&mut global, local).unwrap();
-        sink.finalize(global, &ctx, 1).unwrap()
+        ctx.runtime.handle().block_on(async {
+            let mut global = sink.init_global(&ctx, 1).unwrap();
+            let mut local = sink.init_local(&global);
+            for batch in batches {
+                assert!(matches!(
+                    sink.sink(&global, &mut local, batch).await.unwrap(),
+                    SinkResult::NeedMoreInput
+                ));
+            }
+            sink.combine(&mut global, local).unwrap();
+            sink.finalize(global, &ctx, 1).await.unwrap()
+        })
     }
 
     fn single_col_schema(name: &str, data_type: DataType) -> SchemaRef {
@@ -661,28 +663,32 @@ mod tests {
         let sink = SortSink::new(vec![key(col(0, "id"), true, false)], schema.clone()).unwrap();
 
         let ctx = crate::exec::test_context();
-        let mut global = sink.init_global(&ctx, 1).unwrap();
+        let out = ctx.runtime.handle().block_on(async {
+            let mut global = sink.init_global(&ctx, 1).unwrap();
 
-        let mut l1 = sink.init_local(&global);
-        sink.sink(
-            &global,
-            &mut l1,
-            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![4, 1]))])
-                .unwrap(),
-        )
-        .unwrap();
+            let mut l1 = sink.init_local(&global);
+            sink.sink(
+                &global,
+                &mut l1,
+                RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![4, 1]))])
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
 
-        let mut l2 = sink.init_local(&global);
-        sink.sink(
-            &global,
-            &mut l2,
-            RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![3, 2]))]).unwrap(),
-        )
-        .unwrap();
+            let mut l2 = sink.init_local(&global);
+            sink.sink(
+                &global,
+                &mut l2,
+                RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![3, 2]))]).unwrap(),
+            )
+            .await
+            .unwrap();
 
-        sink.combine(&mut global, l1).unwrap();
-        sink.combine(&mut global, l2).unwrap();
-        let out = sink.finalize(global, &ctx, 1).unwrap();
+            sink.combine(&mut global, l1).unwrap();
+            sink.combine(&mut global, l2).unwrap();
+            sink.finalize(global, &ctx, 1).await.unwrap()
+        });
         assert_eq!(out.len(), 1);
         assert_eq!(
             out[0].column(0).as_primitive::<Int64Type>().values(),
@@ -812,11 +818,13 @@ mod tests {
         )
         .unwrap();
 
-        sink.sink(&global, &mut local, winners).unwrap();
-        assert_eq!(local.batches.len(), 1);
-        sink.sink(&global, &mut local, losers).unwrap();
-        assert_eq!(local.batches.len(), 1);
-        assert_eq!(local.buffered_rows, 3);
+        ctx.runtime.handle().block_on(async {
+            sink.sink(&global, &mut local, winners).await.unwrap();
+            assert_eq!(local.batches.len(), 1);
+            sink.sink(&global, &mut local, losers).await.unwrap();
+            assert_eq!(local.batches.len(), 1);
+            assert_eq!(local.buffered_rows, 3);
+        });
     }
 
     #[test]
@@ -833,19 +841,21 @@ mod tests {
         // Every batch beats the previous top-4, forcing compaction.
         let batch_rows = 1_000i64;
         let num_batches = 20i64;
-        for b in (0..num_batches).rev() {
-            let start = b * batch_rows;
-            let vals: Vec<i64> = (start..start + batch_rows).rev().collect();
-            let batch =
-                RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vals))])
-                    .unwrap();
-            sink.sink(&global, &mut local, batch).unwrap();
-            assert!(local.buffered_rows <= compaction_threshold(k));
-        }
-        assert!(local.batches.len() < num_batches as usize);
+        let out = ctx.runtime.handle().block_on(async {
+            for b in (0..num_batches).rev() {
+                let start = b * batch_rows;
+                let vals: Vec<i64> = (start..start + batch_rows).rev().collect();
+                let batch =
+                    RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vals))])
+                        .unwrap();
+                sink.sink(&global, &mut local, batch).await.unwrap();
+                assert!(local.buffered_rows <= compaction_threshold(k));
+            }
+            assert!(local.batches.len() < num_batches as usize);
 
-        sink.combine(&mut global, local).unwrap();
-        let out = sink.finalize(global, &ctx, 1).unwrap();
+            sink.combine(&mut global, local).unwrap();
+            sink.finalize(global, &ctx, 1).await.unwrap()
+        });
         assert_eq!(
             out[0].column(0).as_primitive::<Int64Type>().values(),
             &[0, 1, 2, 3]
@@ -861,54 +871,60 @@ mod tests {
         let ctx = crate::exec::test_context();
         let mut global = sink.init_global(&ctx, 1).unwrap();
 
-        let mut l1 = sink.init_local(&global);
-        sink.sink(
-            &global,
-            &mut l1,
-            RecordBatch::try_new(
-                schema.clone(),
-                vec![Arc::new(Int64Array::from(vec![20, 5]))],
+        let out = ctx.runtime.handle().block_on(async {
+            let mut l1 = sink.init_local(&global);
+            sink.sink(
+                &global,
+                &mut l1,
+                RecordBatch::try_new(
+                    schema.clone(),
+                    vec![Arc::new(Int64Array::from(vec![20, 5]))],
+                )
+                .unwrap(),
             )
-            .unwrap(),
-        )
-        .unwrap();
-        sink.sink(
-            &global,
-            &mut l1,
-            RecordBatch::try_new(
-                schema.clone(),
-                vec![Arc::new(Int64Array::from(vec![2, 30]))],
+            .await
+            .unwrap();
+            sink.sink(
+                &global,
+                &mut l1,
+                RecordBatch::try_new(
+                    schema.clone(),
+                    vec![Arc::new(Int64Array::from(vec![2, 30]))],
+                )
+                .unwrap(),
             )
-            .unwrap(),
-        )
-        .unwrap();
+            .await
+            .unwrap();
 
-        let mut l2 = sink.init_local(&global);
-        sink.sink(
-            &global,
-            &mut l2,
-            RecordBatch::try_new(
-                schema.clone(),
-                vec![Arc::new(Int64Array::from(vec![15, 1]))],
+            let mut l2 = sink.init_local(&global);
+            sink.sink(
+                &global,
+                &mut l2,
+                RecordBatch::try_new(
+                    schema.clone(),
+                    vec![Arc::new(Int64Array::from(vec![15, 1]))],
+                )
+                .unwrap(),
             )
-            .unwrap(),
-        )
-        .unwrap();
-        sink.sink(
-            &global,
-            &mut l2,
-            RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![4, 3]))]).unwrap(),
-        )
-        .unwrap();
+            .await
+            .unwrap();
+            sink.sink(
+                &global,
+                &mut l2,
+                RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![4, 3]))]).unwrap(),
+            )
+            .await
+            .unwrap();
 
-        // Empty local combine is a no-op
-        let empty_local = sink.init_local(&global);
-        sink.combine(&mut global, empty_local).unwrap();
-        assert!(global.heap.is_empty());
+            // Empty local combine is a no-op
+            let empty_local = sink.init_local(&global);
+            sink.combine(&mut global, empty_local).unwrap();
+            assert!(global.heap.is_empty());
 
-        sink.combine(&mut global, l1).unwrap();
-        sink.combine(&mut global, l2).unwrap();
-        let out = sink.finalize(global, &ctx, 1).unwrap();
+            sink.combine(&mut global, l1).unwrap();
+            sink.combine(&mut global, l2).unwrap();
+            sink.finalize(global, &ctx, 1).await.unwrap()
+        });
         // Global top-4 are [1, 2, 3, 4]; skip 1 -> [2, 3, 4]
         assert_eq!(
             out[0].column(0).as_primitive::<Int64Type>().values(),

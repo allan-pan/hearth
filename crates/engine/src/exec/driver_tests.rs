@@ -79,7 +79,7 @@ impl Sink for ThreadRecordingSink {
         Vec::new()
     }
 
-    fn sink(
+    async fn sink(
         &self,
         _global: &Self::Global,
         local: &mut Self::Local,
@@ -98,7 +98,7 @@ impl Sink for ThreadRecordingSink {
         Ok(())
     }
 
-    fn finalize(
+    async fn finalize(
         &self,
         global: Self::Global,
         _ctx: &ExecContext,
@@ -373,7 +373,7 @@ impl Sink for TrackingSink {
         Vec::new()
     }
 
-    fn sink(
+    async fn sink(
         &self,
         _global: &Self::Global,
         local: &mut Self::Local,
@@ -389,7 +389,7 @@ impl Sink for TrackingSink {
         Ok(())
     }
 
-    fn finalize(
+    async fn finalize(
         &self,
         global: Self::Global,
         _ctx: &ExecContext,
@@ -780,7 +780,7 @@ fn drive_async_forwards_exec_context_and_worker_count_and_propagates_sink_init_e
             Ok(())
         }
         fn init_local(&self, _global: &()) {}
-        fn execute(
+        async fn execute(
             &self,
             _g: &(),
             _l: &mut (),
@@ -812,13 +812,23 @@ fn drive_async_forwards_exec_context_and_worker_count_and_propagates_sink_init_e
             Ok(())
         }
         fn init_local(&self, _global: &()) {}
-        fn sink(&self, _g: &(), _l: &mut (), _input: RecordBatch) -> EngineResult<SinkResult> {
+        async fn sink(
+            &self,
+            _g: &(),
+            _l: &mut (),
+            _input: RecordBatch,
+        ) -> EngineResult<SinkResult> {
             Ok(SinkResult::NeedMoreInput)
         }
         fn combine(&self, _g: &mut (), _l: ()) -> EngineResult<()> {
             Ok(())
         }
-        fn finalize(&self, _g: (), ctx: &ExecContext, worker_count: usize) -> EngineResult<()> {
+        async fn finalize(
+            &self,
+            _g: (),
+            ctx: &ExecContext,
+            worker_count: usize,
+        ) -> EngineResult<()> {
             *self.finalize_seen.lock().unwrap() = Some((
                 ctx.memory_limit,
                 ctx.spill_dir.clone(),

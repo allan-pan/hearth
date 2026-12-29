@@ -215,7 +215,7 @@ impl Sink for StreamingAggregateSink {
         }
     }
 
-    fn sink(
+    async fn sink(
         &self,
         _global: &Self::Global,
         local: &mut Self::Local,
@@ -341,7 +341,7 @@ impl Sink for StreamingAggregateSink {
         Ok(())
     }
 
-    fn finalize(
+    async fn finalize(
         &self,
         global: Self::Global,
         _ctx: &ExecContext,

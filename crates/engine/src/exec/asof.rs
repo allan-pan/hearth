@@ -224,7 +224,7 @@ impl Sink for AsofBuildSink {
         Vec::new()
     }
 
-    fn sink(
+    async fn sink(
         &self,
         _global: &Self::Global,
         local: &mut Self::Local,
@@ -245,7 +245,7 @@ impl Sink for AsofBuildSink {
         Ok(())
     }
 
-    fn finalize(
+    async fn finalize(
         &self,
         mut global: Self::Global,
         _ctx: &ExecContext,

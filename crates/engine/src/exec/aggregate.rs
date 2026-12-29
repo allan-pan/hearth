@@ -118,7 +118,7 @@ impl Sink for AggregateSink {
         }
     }
 
-    fn sink(
+    async fn sink(
         &self,
         _global: &Self::Global,
         local: &mut Self::Local,
@@ -206,7 +206,7 @@ impl Sink for AggregateSink {
         Ok(())
     }
 
-    fn finalize(
+    async fn finalize(
         &self,
         global: Self::Global,
         _ctx: &ExecContext,
@@ -384,18 +384,22 @@ mod tests {
         let mut local1 = sink.init_local(&global);
         let mut local2 = sink.init_local(&global);
 
-        sink.sink(
-            &global,
-            &mut local1,
-            make_batch(&[Some("a"), Some("b")], &[Some(10), None]),
-        )
-        .unwrap();
-        sink.sink(&global, &mut local2, make_batch(&[Some("c")], &[Some(25)]))
+        let batches = ctx.runtime.handle().block_on(async {
+            sink.sink(
+                &global,
+                &mut local1,
+                make_batch(&[Some("a"), Some("b")], &[Some(10), None]),
+            )
+            .await
             .unwrap();
+            sink.sink(&global, &mut local2, make_batch(&[Some("c")], &[Some(25)]))
+                .await
+                .unwrap();
 
-        sink.combine(&mut global, local1).unwrap();
-        sink.combine(&mut global, local2).unwrap();
-        let batches = sink.finalize(global, &ctx, 1).unwrap();
+            sink.combine(&mut global, local1).unwrap();
+            sink.combine(&mut global, local2).unwrap();
+            sink.finalize(global, &ctx, 1).await.unwrap()
+        });
 
         assert_eq!(batches.len(), 1);
         let batch = &batches[0];
@@ -455,28 +459,32 @@ mod tests {
         let mut local1 = sink.init_local(&global);
         let mut local2 = sink.init_local(&global);
 
-        sink.sink(
-            &global,
-            &mut local1,
-            make_batch(
-                &[Some("eng"), Some("sales"), None],
-                &[Some(1), Some(2), Some(3)],
-            ),
-        )
-        .unwrap();
-        sink.sink(
-            &global,
-            &mut local2,
-            make_batch(
-                &[Some("sales"), Some("ops"), None],
-                &[Some(4), Some(5), Some(6)],
-            ),
-        )
-        .unwrap();
+        let batches = ctx.runtime.handle().block_on(async {
+            sink.sink(
+                &global,
+                &mut local1,
+                make_batch(
+                    &[Some("eng"), Some("sales"), None],
+                    &[Some(1), Some(2), Some(3)],
+                ),
+            )
+            .await
+            .unwrap();
+            sink.sink(
+                &global,
+                &mut local2,
+                make_batch(
+                    &[Some("sales"), Some("ops"), None],
+                    &[Some(4), Some(5), Some(6)],
+                ),
+            )
+            .await
+            .unwrap();
 
-        sink.combine(&mut global, local1).unwrap();
-        sink.combine(&mut global, local2).unwrap();
-        let batches = sink.finalize(global, &ctx, 1).unwrap();
+            sink.combine(&mut global, local1).unwrap();
+            sink.combine(&mut global, local2).unwrap();
+            sink.finalize(global, &ctx, 1).await.unwrap()
+        });
 
         assert_eq!(batches.len(), 1);
         let batch = &batches[0];
@@ -517,9 +525,11 @@ mod tests {
             vec![Arc::new(Int64Array::from((0..10_i64).collect::<Vec<_>>()))],
         )
         .unwrap();
-        sink.sink(&global, &mut local, batch).unwrap();
-        sink.combine(&mut global, local).unwrap();
-        let output = sink.finalize(global, &ctx, 1).unwrap();
+        let output = ctx.runtime.handle().block_on(async {
+            sink.sink(&global, &mut local, batch).await.unwrap();
+            sink.combine(&mut global, local).unwrap();
+            sink.finalize(global, &ctx, 1).await.unwrap()
+        });
 
         let slots = vec![SlotValue::Batches(output)];
         let source = SlotSource::new(SlotId(0)).with_batch_size(3);

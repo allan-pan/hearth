@@ -24,6 +24,22 @@ use crate::exec::{
 use crate::expr::{AggExpr, AggFunc, Expr, PositiveNanos, ScalarValue};
 use crate::physical::PhysicalPlan;
 
+fn run_streaming_sink(
+    sink: &StreamingAggregateSink,
+    batches: Vec<RecordBatch>,
+) -> Vec<RecordBatch> {
+    let ctx = test_context();
+    ctx.runtime.handle().block_on(async {
+        let mut global = sink.init_global(&ctx, 1).unwrap();
+        let mut local = sink.init_local(&global);
+        for batch in batches {
+            sink.sink(&global, &mut local, batch).await.unwrap();
+        }
+        sink.combine(&mut global, local).unwrap();
+        sink.finalize(global, &ctx, 1).await.unwrap()
+    })
+}
+
 fn trade_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new("sym", DataType::Utf8View, true),
@@ -112,40 +128,27 @@ fn full_key_streams_groups_across_batch_boundaries_with_nulls_zero_row_batches_a
         "StreamingAggregateSink(full): group by [#0 sym, TIME_BUCKET(60000000000 ns, #1 ts)], aggregates [SUM(#2 qty), COUNT(*)]"
     );
 
-    let ctx = test_context();
-    let mut global = sink.init_global(&ctx, 1).unwrap();
-    let mut local = sink.init_local(&global);
-
-    // Batch 1 ends mid-group on (AAPL, 60s).
-    sink.sink(
-        &global,
-        &mut local,
-        trade_batch(&[
-            (Some("AAPL"), Some(10_000_000_000), Some(5)),
-            (Some("AAPL"), Some(20_000_000_000), Some(7)),
-            (Some("AAPL"), Some(65_000_000_000), Some(3)),
-        ]),
-    )
-    .unwrap();
-    // Empty batch mid-group must not flush or split the active group.
-    sink.sink(&global, &mut local, RecordBatch::new_empty(trade_schema()))
-        .unwrap();
-    // Batch 2 continues (AAPL, 60s), adds GOOG, and ends with NULLs (NULLS LAST).
-    sink.sink(
-        &global,
-        &mut local,
-        trade_batch(&[
-            (Some("AAPL"), Some(70_000_000_000), Some(4)),
-            (Some("GOOG"), Some(1_000_000_000), None),
-            (Some("GOOG"), None, Some(10)),
-            (None, Some(5_000_000_000), Some(9)),
-            (None, None, Some(11)),
-        ]),
-    )
-    .unwrap();
-
-    sink.combine(&mut global, local).unwrap();
-    let batches = sink.finalize(global, &ctx, 1).unwrap();
+    let batches = run_streaming_sink(
+        &sink,
+        vec![
+            // Batch 1 ends mid-group on (AAPL, 60s).
+            trade_batch(&[
+                (Some("AAPL"), Some(10_000_000_000), Some(5)),
+                (Some("AAPL"), Some(20_000_000_000), Some(7)),
+                (Some("AAPL"), Some(65_000_000_000), Some(3)),
+            ]),
+            // Empty batch mid-group must not flush or split the active group.
+            RecordBatch::new_empty(trade_schema()),
+            // Batch 2 continues (AAPL, 60s), adds GOOG, and ends with NULLs (NULLS LAST).
+            trade_batch(&[
+                (Some("AAPL"), Some(70_000_000_000), Some(4)),
+                (Some("GOOG"), Some(1_000_000_000), None),
+                (Some("GOOG"), None, Some(10)),
+                (None, Some(5_000_000_000), Some(9)),
+                (None, None, Some(11)),
+            ]),
+        ],
+    );
     assert!(batches.len() >= 2, "expected multiple flushed batches");
     assert_eq!(
         collect_sym_bucket_sum_cnt(&batches),
@@ -193,21 +196,14 @@ fn full_key_handles_reordered_group_by_permutation_and_scalar_agg_args() {
     .unwrap()
     .with_batch_size(1);
 
-    let ctx = test_context();
-    let mut global = sink.init_global(&ctx, 1).unwrap();
-    let mut local = sink.init_local(&global);
-    sink.sink(
-        &global,
-        &mut local,
-        trade_batch(&[
+    let batches = run_streaming_sink(
+        &sink,
+        vec![trade_batch(&[
             (Some("AAPL"), Some(10_000_000_000), Some(1)),
             (Some("AAPL"), Some(20_000_000_000), Some(2)),
             (Some("MSFT"), Some(5_000_000_000), Some(3)),
-        ]),
-    )
-    .unwrap();
-    sink.combine(&mut global, local).unwrap();
-    let batches = sink.finalize(global, &ctx, 1).unwrap();
+        ])],
+    );
     assert_eq!(batches.len(), 2);
 
     let mut rows = Vec::new();
@@ -272,40 +268,28 @@ fn prefix_hash_flushes_on_prefix_change_handles_nulls_empty_batches_and_high_car
         "StreamingAggregateSink(prefix=[1]): group by [#0 sym, TIME_BUCKET(60000000000 ns, #1 ts)], aggregates [SUM(#2 qty), COUNT(*)]"
     );
 
-    let ctx = test_context();
-    let mut global = sink.init_global(&ctx, 1).unwrap();
-    let mut local = sink.init_local(&global);
-
-    // Minute 0 spans both batches (with a NULL sym suffix and an intervening 0-row batch).
-    sink.sink(
-        &global,
-        &mut local,
-        trade_batch(&[
-            (Some("MSFT"), Some(1_000_000_000), Some(10)),
-            (None, Some(5_000_000_000), Some(2)),
-        ]),
-    )
-    .unwrap();
-    sink.sink(&global, &mut local, RecordBatch::new_empty(trade_schema()))
-        .unwrap();
-    // Continue minute 0, then minute 1, then minute 2, then NULL prefix (NULLS LAST).
-    sink.sink(
-        &global,
-        &mut local,
-        trade_batch(&[
-            (Some("MSFT"), Some(30_000_000_000), Some(5)),
-            (None, Some(40_000_000_000), Some(3)),
-            (Some("AAPL"), Some(65_000_000_000), Some(7)),
-            (Some("GOOG"), Some(70_000_000_000), Some(8)),
-            (Some("AAPL"), Some(90_000_000_000), Some(3)),
-            (Some("NVDA"), Some(125_000_000_000), Some(1)),
-            (Some("AAPL"), None, Some(4)),
-            (None, None, Some(6)),
-        ]),
-    )
-    .unwrap();
-    sink.combine(&mut global, local).unwrap();
-    let batches = sink.finalize(global, &ctx, 1).unwrap();
+    let batches = run_streaming_sink(
+        &sink,
+        vec![
+            // Minute 0 spans both batches (with a NULL sym suffix and an intervening 0-row batch).
+            trade_batch(&[
+                (Some("MSFT"), Some(1_000_000_000), Some(10)),
+                (None, Some(5_000_000_000), Some(2)),
+            ]),
+            RecordBatch::new_empty(trade_schema()),
+            // Continue minute 0, then minute 1, then minute 2, then NULL prefix (NULLS LAST).
+            trade_batch(&[
+                (Some("MSFT"), Some(30_000_000_000), Some(5)),
+                (None, Some(40_000_000_000), Some(3)),
+                (Some("AAPL"), Some(65_000_000_000), Some(7)),
+                (Some("GOOG"), Some(70_000_000_000), Some(8)),
+                (Some("AAPL"), Some(90_000_000_000), Some(3)),
+                (Some("NVDA"), Some(125_000_000_000), Some(1)),
+                (Some("AAPL"), None, Some(4)),
+                (None, None, Some(6)),
+            ]),
+        ],
+    );
     assert!(
         batches.len() >= 2,
         "expected batch_size=3 to trigger flushes"
@@ -384,14 +368,7 @@ fn zero_aggregates_and_non_contiguous_multi_column_prefix_work_in_both_modes() {
     )
     .unwrap();
 
-    let ctx = test_context();
-    let mut global = prefix_sink.init_global(&ctx, 1).unwrap();
-    let mut local = prefix_sink.init_local(&global);
-    prefix_sink
-        .sink(&global, &mut local, batch.clone())
-        .unwrap();
-    prefix_sink.combine(&mut global, local).unwrap();
-    let out = prefix_sink.finalize(global, &ctx, 1).unwrap();
+    let out = run_streaming_sink(&prefix_sink, vec![batch.clone()]);
     let rows: Vec<(i64, String, i64)> = out
         .iter()
         .flat_map(|b| {
@@ -421,11 +398,7 @@ fn zero_aggregates_and_non_contiguous_multi_column_prefix_work_in_both_modes() {
         full_schema,
     )
     .unwrap();
-    let mut g2 = full_sink.init_global(&ctx, 1).unwrap();
-    let mut l2 = full_sink.init_local(&g2);
-    full_sink.sink(&g2, &mut l2, batch).unwrap();
-    full_sink.combine(&mut g2, l2).unwrap();
-    let out2 = full_sink.finalize(g2, &ctx, 1).unwrap();
+    let out2 = run_streaming_sink(&full_sink, vec![batch]);
     let a_vals: Vec<i64> = out2
         .iter()
         .flat_map(|b| {
@@ -480,12 +453,7 @@ fn float64_group_keys_collapse_nan_and_distinguish_signed_zero_in_both_modes() {
             Arc::clone(&out_schema),
         )
         .unwrap();
-        let ctx = test_context();
-        let mut g = sink.init_global(&ctx, 1).unwrap();
-        let mut l = sink.init_local(&g);
-        sink.sink(&g, &mut l, batch.clone()).unwrap();
-        sink.combine(&mut g, l).unwrap();
-        let out = sink.finalize(g, &ctx, 1).unwrap();
+        let out = run_streaming_sink(&sink, vec![batch.clone()]);
         assert_eq!(out.len(), 1);
         let ks = out[0].column(0).as_primitive::<Float64Type>();
         let cnts = out[0].column(2).as_primitive::<Int64Type>();
@@ -961,14 +929,7 @@ fn high_cardinality_prefix_mid_batch_multi_flush_row_zero_flush_and_all_accumula
     .unwrap()
     .with_batch_size(2);
 
-    let ctx = test_context();
-    let mut global = sink.init_global(&ctx, 1).unwrap();
-    let mut local = sink.init_local(&global);
-    sink.sink(&global, &mut local, b1).unwrap();
-    sink.sink(&global, &mut local, b2).unwrap();
-    sink.sink(&global, &mut local, b3).unwrap();
-    sink.combine(&mut global, local).unwrap();
-    let out = sink.finalize(global, &ctx, 1).unwrap();
+    let out = run_streaming_sink(&sink, vec![b1, b2, b3]);
     assert!(
         out.len() >= 3,
         "expected >= 3 flushed batches, got {}",
@@ -1051,13 +1012,8 @@ fn high_cardinality_prefix_mid_batch_multi_flush_row_zero_flush_and_all_accumula
     )
     .unwrap()
     .with_batch_size(2);
-    let mut fg = fk_sink.init_global(&ctx, 1).unwrap();
-    let mut fl = fk_sink.init_local(&fg);
-    fk_sink.sink(&fg, &mut fl, fk_b1).unwrap();
     // fk_b1 ended with exactly 2 groups == batch_size, so fk_b2 row 0 triggers i == 0 flush.
-    fk_sink.sink(&fg, &mut fl, fk_b2).unwrap();
-    fk_sink.combine(&mut fg, fl).unwrap();
-    let fk_out = fk_sink.finalize(fg, &ctx, 1).unwrap();
+    let fk_out = run_streaming_sink(&fk_sink, vec![fk_b1, fk_b2]);
     assert_eq!(fk_out.len(), 3);
     let total_rows: usize = fk_out.iter().map(RecordBatch::num_rows).sum();
     assert_eq!(total_rows, 5);

@@ -228,7 +228,7 @@ impl Operator for PhysicalOperator {
 
     fn init_local(&self, _global: &Self::Global) -> Self::Local {}
 
-    fn execute(
+    async fn execute(
         &self,
         global: &Self::Global,
         _local: &mut Self::Local,
@@ -304,7 +304,7 @@ pub trait Operator: Send + Sync + 'static {
         global: &Self::Global,
         local: &mut Self::Local,
         input: &RecordBatch,
-    ) -> EngineResult<OperatorResult>;
+    ) -> impl Future<Output = EngineResult<OperatorResult>> + Send;
 }
 
 pub trait Sink: Send + Sync + 'static {
@@ -319,14 +319,14 @@ pub trait Sink: Send + Sync + 'static {
         global: &Self::Global,
         local: &mut Self::Local,
         input: RecordBatch,
-    ) -> EngineResult<SinkResult>;
+    ) -> impl Future<Output = EngineResult<SinkResult>> + Send;
     fn combine(&self, global: &mut Self::Global, local: Self::Local) -> EngineResult<()>;
     fn finalize(
         &self,
         global: Self::Global,
         ctx: &ExecContext,
         worker_count: usize,
-    ) -> EngineResult<Self::Output>;
+    ) -> impl Future<Output = EngineResult<Self::Output>> + Send;
 }
 
 struct EmptySource;
@@ -822,6 +822,7 @@ pub async fn drive_async<S: Source, O: Operator, K: Sink>(
                 sink.combine(&mut sink_global, local)?;
             }
             sink.finalize(sink_global, &finalize_ctx, worker_count)
+                .await
         },
         ctx.runtime.handle(),
     );
@@ -843,6 +844,7 @@ struct PipelineWorker<'a, S: Source, O: Operator, K: Sink> {
     source_local: S::Local,
     op_locals: Vec<O::Local>,
     sink_local: K::Local,
+    push_stack: Vec<(usize, RecordBatch)>,
 }
 
 impl<'a, S: Source, O: Operator, K: Sink> PipelineWorker<'a, S, O, K> {
@@ -855,11 +857,13 @@ impl<'a, S: Source, O: Operator, K: Sink> PipelineWorker<'a, S, O, K> {
             .map(|(op, g)| op.init_local(g))
             .collect();
         let sink_local = shared.sink.init_local(&shared.sink_global);
+        let push_stack = Vec::with_capacity(shared.operators.len() + 1);
         Self {
             shared,
             source_local,
             op_locals,
             sink_local,
+            push_stack,
         }
     }
 
@@ -884,7 +888,7 @@ impl<'a, S: Source, O: Operator, K: Sink> PipelineWorker<'a, S, O, K> {
             if self.shared.stopped.load(Ordering::Acquire) {
                 break;
             }
-            if self.push_from(0, batch)? {
+            if self.push_batch(batch).await? {
                 self.shared.stop();
                 break;
             }
@@ -893,38 +897,52 @@ impl<'a, S: Source, O: Operator, K: Sink> PipelineWorker<'a, S, O, K> {
         Ok(())
     }
 
-    fn push_from(&mut self, op_idx: usize, batch: RecordBatch) -> EngineResult<bool> {
-        if op_idx == self.shared.operators.len() {
-            return Ok(matches!(
-                self.shared
-                    .sink
-                    .sink(&self.shared.sink_global, &mut self.sink_local, batch)?,
-                SinkResult::Finished
-            ));
-        }
+    async fn push_batch(&mut self, batch: RecordBatch) -> EngineResult<bool> {
+        self.push_stack.clear();
+        self.push_stack.push((0, batch));
+        let mut finished = false;
 
-        loop {
-            match self.shared.operators[op_idx].execute(
-                &self.shared.op_globals[op_idx],
-                &mut self.op_locals[op_idx],
-                &batch,
-            )? {
-                OperatorResult::NeedMoreInput(None) => return Ok(false),
+        while let Some((op_idx, batch)) = self.push_stack.pop() {
+            if op_idx == self.shared.operators.len() {
+                if matches!(
+                    self.shared
+                        .sink
+                        .sink(&self.shared.sink_global, &mut self.sink_local, batch)
+                        .await?,
+                    SinkResult::Finished
+                ) {
+                    self.push_stack.clear();
+                    return Ok(true);
+                }
+                continue;
+            }
+
+            match self.shared.operators[op_idx]
+                .execute(
+                    &self.shared.op_globals[op_idx],
+                    &mut self.op_locals[op_idx],
+                    &batch,
+                )
+                .await?
+            {
+                OperatorResult::NeedMoreInput(None) => {}
                 OperatorResult::NeedMoreInput(Some(out)) => {
-                    return self.push_from(op_idx + 1, out);
+                    self.push_stack.push((op_idx + 1, out));
                 }
                 OperatorResult::HaveMoreOutput(out) => {
-                    if self.push_from(op_idx + 1, out)? {
-                        return Ok(true);
-                    }
+                    self.push_stack.push((op_idx, batch));
+                    self.push_stack.push((op_idx + 1, out));
+                    tokio::task::consume_budget().await;
                 }
-                OperatorResult::Finished(out) => {
-                    if let Some(out) = out {
-                        self.push_from(op_idx + 1, out)?;
+                OperatorResult::Finished(opt_out) => {
+                    finished = true;
+                    self.push_stack.clear();
+                    if let Some(out) = opt_out {
+                        self.push_stack.push((op_idx + 1, out));
                     }
-                    return Ok(true);
                 }
             }
         }
+        Ok(finished)
     }
 }

@@ -121,7 +121,7 @@ impl Operator for TestOp {
             Self::DropAll => TestOpLocal::DropAll,
         }
     }
-    fn execute(
+    async fn execute(
         &self,
         _global: &(),
         local: &mut TestOpLocal,
@@ -183,7 +183,7 @@ impl Sink for RecordingSink {
     fn init_local(&self, _global: &RecordingGlobal) -> Vec<RecordBatch> {
         Vec::new()
     }
-    fn sink(
+    async fn sink(
         &self,
         _global: &RecordingGlobal,
         local: &mut Vec<RecordBatch>,
@@ -202,7 +202,7 @@ impl Sink for RecordingSink {
         global.combined = true;
         Ok(())
     }
-    fn finalize(
+    async fn finalize(
         &self,
         mut global: RecordingGlobal,
         _ctx: &ExecContext,
@@ -563,7 +563,7 @@ impl Sink for TrackingSink {
         Vec::new()
     }
 
-    fn sink(
+    async fn sink(
         &self,
         _global: &Self::Global,
         local: &mut Self::Local,
@@ -579,7 +579,7 @@ impl Sink for TrackingSink {
         Ok(())
     }
 
-    fn finalize(
+    async fn finalize(
         &self,
         global: Self::Global,
         _ctx: &ExecContext,
@@ -610,7 +610,7 @@ impl Operator for SlotReadingOp {
 
     fn init_local(&self, _global: &Self::Global) -> Self::Local {}
 
-    fn execute(
+    async fn execute(
         &self,
         global: &Self::Global,
         _local: &mut Self::Local,
@@ -800,4 +800,140 @@ fn executor_validates_pipeline_dag_topological_order_upfront() {
     };
     let result = rt.handle().block_on(execute_async(valid, &ctx, 2)).unwrap();
     assert!(result.batches.is_empty());
+}
+
+#[test]
+fn async_operator_have_more_output_finished_and_async_sink_finalize_work() {
+    enum AsyncTestOp {
+        Expand(usize),
+        StopAt(usize),
+    }
+    impl Operator for AsyncTestOp {
+        type Global = ();
+        type Local = usize;
+        fn init_global(
+            &self,
+            _slots: &[SlotValue],
+            _ctx: &ExecContext,
+            _worker_count: usize,
+        ) -> EngineResult<()> {
+            Ok(())
+        }
+        fn init_local(&self, _global: &()) -> usize {
+            0
+        }
+        async fn execute(
+            &self,
+            _global: &(),
+            count: &mut usize,
+            input: &RecordBatch,
+        ) -> EngineResult<OperatorResult> {
+            tokio::task::yield_now().await;
+            match self {
+                Self::Expand(times) => {
+                    let base = input
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap()
+                        .value(0);
+                    let out = int_batch(&[base + *count as i64]);
+                    *count += 1;
+                    if *count < *times {
+                        Ok(OperatorResult::HaveMoreOutput(out))
+                    } else {
+                        *count = 0;
+                        Ok(OperatorResult::NeedMoreInput(Some(out)))
+                    }
+                }
+                Self::StopAt(limit) => {
+                    *count += 1;
+                    if *count == *limit {
+                        Ok(OperatorResult::Finished(Some(input.clone())))
+                    } else {
+                        Ok(OperatorResult::NeedMoreInput(Some(input.clone())))
+                    }
+                }
+            }
+        }
+    }
+
+    struct AsyncCollectSink {
+        stop_after: Option<usize>,
+    }
+    impl Sink for AsyncCollectSink {
+        type Global = Vec<i64>;
+        type Local = Vec<i64>;
+        type Output = Vec<i64>;
+        fn init_global(&self, _ctx: &ExecContext, _worker_count: usize) -> EngineResult<Vec<i64>> {
+            Ok(Vec::new())
+        }
+        fn init_local(&self, _global: &Vec<i64>) -> Vec<i64> {
+            Vec::new()
+        }
+        async fn sink(
+            &self,
+            _global: &Vec<i64>,
+            local: &mut Vec<i64>,
+            input: RecordBatch,
+        ) -> EngineResult<SinkResult> {
+            tokio::task::yield_now().await;
+            local.extend(collect_values(&[input]));
+            if self.stop_after == Some(local.len()) {
+                Ok(SinkResult::Finished)
+            } else {
+                Ok(SinkResult::NeedMoreInput)
+            }
+        }
+        fn combine(&self, global: &mut Vec<i64>, local: Vec<i64>) -> EngineResult<()> {
+            global.extend(local);
+            Ok(())
+        }
+        async fn finalize(
+            &self,
+            global: Vec<i64>,
+            ctx: &ExecContext,
+            _worker_count: usize,
+        ) -> EngineResult<Vec<i64>> {
+            ctx.runtime
+                .handle()
+                .spawn_blocking(move || global)
+                .await
+                .map_err(|e| EngineError::Execution(e.to_string()))
+        }
+    }
+
+    let make_source = || CountingSource::new(vec![int_batch(&[10]), int_batch(&[20])]).0;
+
+    let got = drive_sync(
+        make_source(),
+        vec![AsyncTestOp::Expand(3), AsyncTestOp::StopAt(2)],
+        AsyncCollectSink { stop_after: None },
+        &[],
+        1,
+    )
+    .unwrap();
+    assert_eq!(got, vec![10, 11]);
+
+    let got = drive_sync(
+        make_source(),
+        vec![AsyncTestOp::StopAt(1), AsyncTestOp::Expand(3)],
+        AsyncCollectSink { stop_after: None },
+        &[],
+        1,
+    )
+    .unwrap();
+    assert_eq!(got, vec![10, 11, 12]);
+
+    let got = drive_sync(
+        make_source(),
+        vec![AsyncTestOp::Expand(3)],
+        AsyncCollectSink {
+            stop_after: Some(2),
+        },
+        &[],
+        1,
+    )
+    .unwrap();
+    assert_eq!(got, vec![10, 11]);
 }
