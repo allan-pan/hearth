@@ -24,7 +24,9 @@ use storage::table::Snapshot;
 use crate::error::{EngineError, EngineResult};
 use crate::exec::asof::{TimestampsBuffer, eval_asof_side, validate_asof_types};
 use crate::exec::hash_table::{self, GroupConverter};
-use crate::exec::{DEFAULT_BATCH_SIZE, FilterOp, OperatorResult, ProjectOp, SlotValue, Source};
+use crate::exec::{
+    DEFAULT_BATCH_SIZE, ExecContext, FilterOp, OperatorResult, ProjectOp, SlotValue, Source,
+};
 use crate::expr::Expr;
 use crate::logical::{AsofJoinType, AsofMatchOp, asof_join_schema};
 use crate::types::is_asof_match_type;
@@ -353,6 +355,7 @@ impl Source for StreamingAsofSource {
     async fn init_global(
         &self,
         _slots: &[SlotValue],
+        _ctx: &ExecContext,
         worker_count: usize,
     ) -> EngineResult<Self::Global> {
         let ranges = if self.supports_parallel() {

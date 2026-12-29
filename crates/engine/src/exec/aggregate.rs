@@ -8,7 +8,7 @@ use arrow::record_batch::RecordBatch;
 use crate::error::{EngineError, EngineResult};
 use crate::exec::eval::{self, ColumnarValue};
 use crate::exec::hash_table::{self, GroupConverter, GroupTable};
-use crate::exec::{Sink, SinkResult};
+use crate::exec::{ExecContext, Sink, SinkResult};
 use crate::expr::{AggExpr, Expr};
 
 pub mod accumulator;
@@ -100,11 +100,11 @@ impl Sink for AggregateSink {
     type Local = AggregateLocal;
     type Output = Vec<RecordBatch>;
 
-    fn init_global(&self) -> Self::Global {
-        match &self.grouping {
+    fn init_global(&self, _ctx: &ExecContext, _worker_count: usize) -> EngineResult<Self::Global> {
+        Ok(match &self.grouping {
             Grouping::Ungrouped => AggregateGlobal::Ungrouped(None),
             Grouping::Hash { .. } => AggregateGlobal::Hash(None),
-        }
+        })
     }
 
     fn init_local(&self, _global: &Self::Global) -> Self::Local {
@@ -206,7 +206,12 @@ impl Sink for AggregateSink {
         Ok(())
     }
 
-    fn finalize(&self, global: Self::Global) -> EngineResult<Self::Output> {
+    fn finalize(
+        &self,
+        global: Self::Global,
+        _ctx: &ExecContext,
+        _worker_count: usize,
+    ) -> EngineResult<Self::Output> {
         let columns = match global {
             AggregateGlobal::Ungrouped(accumulators) => {
                 let accumulators = accumulators.unwrap_or_else(|| self.init_accumulators(1));
@@ -277,8 +282,8 @@ mod tests {
 
     use super::*;
     use crate::exec::{
-        CollectSink, PhysicalSink, PhysicalSource, Pipeline, SlotId, SlotSource, SlotValue, Source,
-        execute_async,
+        CollectSink, ExecContext, PhysicalSink, PhysicalSource, Pipeline, SlotId, SlotSource,
+        SlotValue, Source, execute_async, test_context,
     };
     use crate::expr::AggFunc;
     use crate::physical::PhysicalPlan;
@@ -344,8 +349,9 @@ mod tests {
             ],
         };
 
-        let rt = storage::runtime::StorageRuntime::new(1).unwrap();
-        let result = rt.handle().block_on(execute_async(plan, &rt, 1)).unwrap();
+        let rt = Arc::new(storage::runtime::StorageRuntime::new(1).unwrap());
+        let ctx = ExecContext::new(rt.clone());
+        let result = rt.handle().block_on(execute_async(plan, &ctx, 1)).unwrap();
         assert_eq!(result.batches.len(), 1);
         let batch = &result.batches[0];
         assert_eq!(batch.num_rows(), 1);
@@ -373,7 +379,8 @@ mod tests {
         )
         .unwrap();
 
-        let mut global = sink.init_global();
+        let ctx = test_context();
+        let mut global = sink.init_global(&ctx, 1).unwrap();
         let mut local1 = sink.init_local(&global);
         let mut local2 = sink.init_local(&global);
 
@@ -388,7 +395,7 @@ mod tests {
 
         sink.combine(&mut global, local1).unwrap();
         sink.combine(&mut global, local2).unwrap();
-        let batches = sink.finalize(global).unwrap();
+        let batches = sink.finalize(global, &ctx, 1).unwrap();
 
         assert_eq!(batches.len(), 1);
         let batch = &batches[0];
@@ -427,8 +434,9 @@ mod tests {
             ],
         };
 
-        let rt = storage::runtime::StorageRuntime::new(1).unwrap();
-        let result = rt.handle().block_on(execute_async(plan, &rt, 1)).unwrap();
+        let rt = Arc::new(storage::runtime::StorageRuntime::new(1).unwrap());
+        let ctx = ExecContext::new(rt.clone());
+        let result = rt.handle().block_on(execute_async(plan, &ctx, 1)).unwrap();
         assert!(result.batches.is_empty());
     }
 
@@ -442,7 +450,8 @@ mod tests {
         let sink = AggregateSink::new(vec![col(0, "dept")], Vec::new(), input_schema(), out_schema)
             .unwrap();
 
-        let mut global = sink.init_global();
+        let ctx = test_context();
+        let mut global = sink.init_global(&ctx, 1).unwrap();
         let mut local1 = sink.init_local(&global);
         let mut local2 = sink.init_local(&global);
 
@@ -467,7 +476,7 @@ mod tests {
 
         sink.combine(&mut global, local1).unwrap();
         sink.combine(&mut global, local2).unwrap();
-        let batches = sink.finalize(global).unwrap();
+        let batches = sink.finalize(global, &ctx, 1).unwrap();
 
         assert_eq!(batches.len(), 1);
         let batch = &batches[0];
@@ -500,7 +509,8 @@ mod tests {
         )
         .unwrap();
 
-        let mut global = sink.init_global();
+        let ctx = test_context();
+        let mut global = sink.init_global(&ctx, 1).unwrap();
         let mut local = sink.init_local(&global);
         let batch = RecordBatch::try_new(
             schema,
@@ -509,14 +519,15 @@ mod tests {
         .unwrap();
         sink.sink(&global, &mut local, batch).unwrap();
         sink.combine(&mut global, local).unwrap();
-        let output = sink.finalize(global).unwrap();
+        let output = sink.finalize(global, &ctx, 1).unwrap();
 
         let slots = vec![SlotValue::Batches(output)];
         let source = SlotSource::new(SlotId(0)).with_batch_size(3);
 
-        let rt = storage::runtime::StorageRuntime::new(1).unwrap();
+        let rt = Arc::new(storage::runtime::StorageRuntime::new(1).unwrap());
+        let src_ctx = ExecContext::new(rt.clone());
         let (chunk_sizes, collected) = rt.handle().block_on(async {
-            let source_global = source.init_global(&slots, 1).await.unwrap();
+            let source_global = source.init_global(&slots, &src_ctx, 1).await.unwrap();
             let mut chunk_sizes = Vec::new();
             let mut collected = Vec::new();
             while let Some(chunk) = source.next(&source_global, &mut ()).await.unwrap() {

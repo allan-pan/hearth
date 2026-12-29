@@ -8,6 +8,7 @@ use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
+use std::path::PathBuf;
 use std::sync::Arc;
 use storage::runtime::StorageRuntime;
 
@@ -28,7 +29,7 @@ pub struct QueryResult {
 }
 
 pub struct Engine {
-    runtime: Arc<StorageRuntime>,
+    ctx: exec::ExecContext,
     catalog: Arc<dyn Catalog>,
     optimizer: Optimizer,
     threads: usize,
@@ -38,7 +39,7 @@ impl Engine {
     pub fn new(runtime: Arc<StorageRuntime>, catalog: Arc<dyn Catalog>) -> Self {
         let threads = runtime.threads();
         Self {
-            runtime,
+            ctx: exec::ExecContext::new(runtime),
             catalog,
             optimizer: Optimizer::default(),
             threads,
@@ -59,11 +60,11 @@ impl Engine {
             .bind(sql)
             .and_then(|logical| self.optimize_and_plan(logical))
             .map(|(_, physical)| physical);
-        let runtime = self.runtime.clone();
+        let ctx = self.ctx.clone();
         let threads = self.threads;
         async move {
             let physical = physical?;
-            exec::execute_async(physical, &runtime, threads).await
+            exec::execute_async(physical, &ctx, threads).await
         }
     }
 
@@ -72,7 +73,7 @@ impl Engine {
     /// Panics if called from a Tokio runtime thread (uses `block_on`).
     /// Async callers should use [`Engine::sql_async`].
     pub fn sql(&self, sql: &str) -> EngineResult<QueryResult> {
-        self.runtime.handle().block_on(self.sql_async(sql))
+        self.ctx.runtime.handle().block_on(self.sql_async(sql))
     }
 
     pub fn without_optimizer(self) -> Self {
@@ -92,6 +93,29 @@ impl Engine {
         Self { threads, ..self }
     }
 
+    /// Sets an approximate in-memory byte budget for spill-capable operators such as hash joins.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `bytes == 0`.
+    pub fn with_memory_limit(mut self, bytes: usize) -> Self {
+        assert!(bytes > 0, "memory limit must be greater than zero");
+        self.ctx.memory_limit = Some(bytes);
+        self
+    }
+
+    /// Sets the parent directory for temporary per-query spill files.
+    pub fn with_spill_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.ctx.spill_dir = Some(dir.into());
+        self
+    }
+
+    /// Disables build-to-probe runtime filters (min/max pruning and Bloom filters).
+    pub fn without_runtime_filters(mut self) -> Self {
+        self.ctx.enable_runtime_filters = false;
+        self
+    }
+
     pub fn explain(&self, sql: &str) -> EngineResult<String> {
         let logical = self.bind(sql)?;
         let bound = logical.to_string();
@@ -108,7 +132,7 @@ impl Engine {
 
     fn optimize_and_plan(&self, logical: LogicalPlan) -> EngineResult<(LogicalPlan, PhysicalPlan)> {
         let optimized = self.optimizer.optimize(logical)?;
-        let physical = physical::plan(&optimized, self.runtime.clone())?;
+        let physical = physical::plan(&optimized, self.ctx.runtime.clone())?;
         Ok((optimized, physical))
     }
 }
@@ -204,5 +228,34 @@ mod tests {
                 .batches
                 .is_empty()
         );
+    }
+
+    #[test]
+    #[should_panic(expected = "memory limit must be greater than zero")]
+    fn with_memory_limit_zero_panics() {
+        let runtime = Arc::new(StorageRuntime::new(1).unwrap());
+        let catalog = Arc::new(MemoryCatalog::new());
+        let _ = Engine::new(runtime, catalog).with_memory_limit(0);
+    }
+
+    #[test]
+    fn engine_builder_configures_memory_spill_and_runtime_filters() {
+        let runtime = Arc::new(StorageRuntime::new(1).unwrap());
+        let catalog = Arc::new(MemoryCatalog::new());
+        let default_engine = Engine::new(runtime.clone(), catalog.clone());
+        assert_eq!(default_engine.ctx.memory_limit, None);
+        assert_eq!(default_engine.ctx.spill_dir, None);
+        assert!(default_engine.ctx.enable_runtime_filters);
+
+        let configured = Engine::new(runtime, catalog)
+            .with_memory_limit(64 * 1024 * 1024)
+            .with_spill_dir("/var/tmp/hearth-spill")
+            .without_runtime_filters();
+        assert_eq!(configured.ctx.memory_limit, Some(64 * 1024 * 1024));
+        assert_eq!(
+            configured.ctx.spill_dir,
+            Some(PathBuf::from("/var/tmp/hearth-spill"))
+        );
+        assert!(!configured.ctx.enable_runtime_filters);
     }
 }

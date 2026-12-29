@@ -2,6 +2,7 @@
 
 use std::any::Any;
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -45,6 +46,34 @@ pub use streaming_asof::{
 };
 
 const DEFAULT_BATCH_SIZE: usize = 8_192;
+
+#[derive(Clone)]
+pub struct ExecContext {
+    pub runtime: Arc<StorageRuntime>,
+    pub memory_limit: Option<usize>,
+    pub spill_dir: Option<PathBuf>,
+    pub enable_runtime_filters: bool,
+}
+
+impl ExecContext {
+    pub fn new(runtime: Arc<StorageRuntime>) -> Self {
+        Self {
+            runtime,
+            memory_limit: None,
+            spill_dir: None,
+            enable_runtime_filters: true,
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_context() -> ExecContext {
+    static RT: std::sync::OnceLock<Arc<StorageRuntime>> = std::sync::OnceLock::new();
+    let rt = RT
+        .get_or_init(|| Arc::new(StorageRuntime::new(1).expect("test runtime")))
+        .clone();
+    ExecContext::new(rt)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SlotId(pub usize);
@@ -130,6 +159,7 @@ impl Source for SlotSource {
     async fn init_global(
         &self,
         slots: &[SlotValue],
+        _ctx: &ExecContext,
         _worker_count: usize,
     ) -> EngineResult<Self::Global> {
         let batches = self.slot.get(slots)?.as_batches()?;
@@ -183,7 +213,12 @@ impl Operator for PhysicalOperator {
     type Global = OperatorGlobal;
     type Local = ();
 
-    fn init_global(&self, slots: &[SlotValue]) -> EngineResult<Self::Global> {
+    fn init_global(
+        &self,
+        slots: &[SlotValue],
+        _ctx: &ExecContext,
+        _worker_count: usize,
+    ) -> EngineResult<Self::Global> {
         Ok(match self {
             Self::Filter(_) | Self::Project(_) => OperatorGlobal::Stateless,
             Self::Limit(op) => OperatorGlobal::Limit(op.init_global()),
@@ -241,6 +276,7 @@ pub trait Source: Send + Sync + 'static {
     fn init_global(
         &self,
         slots: &[SlotValue],
+        ctx: &ExecContext,
         worker_count: usize,
     ) -> impl Future<Output = EngineResult<Self::Global>> + Send;
     fn init_local(&self, global: &Self::Global, worker_id: usize) -> Self::Local;
@@ -256,7 +292,12 @@ pub trait Operator: Send + Sync + 'static {
     type Global: Send + Sync + 'static;
     type Local: Send + 'static;
 
-    fn init_global(&self, slots: &[SlotValue]) -> EngineResult<Self::Global>;
+    fn init_global(
+        &self,
+        slots: &[SlotValue],
+        ctx: &ExecContext,
+        worker_count: usize,
+    ) -> EngineResult<Self::Global>;
     fn init_local(&self, global: &Self::Global) -> Self::Local;
     fn execute(
         &self,
@@ -271,7 +312,7 @@ pub trait Sink: Send + Sync + 'static {
     type Local: Send + 'static;
     type Output: Send + 'static;
 
-    fn init_global(&self) -> Self::Global;
+    fn init_global(&self, ctx: &ExecContext, worker_count: usize) -> EngineResult<Self::Global>;
     fn init_local(&self, global: &Self::Global) -> Self::Local;
     fn sink(
         &self,
@@ -280,7 +321,12 @@ pub trait Sink: Send + Sync + 'static {
         input: RecordBatch,
     ) -> EngineResult<SinkResult>;
     fn combine(&self, global: &mut Self::Global, local: Self::Local) -> EngineResult<()>;
-    fn finalize(&self, global: Self::Global) -> EngineResult<Self::Output>;
+    fn finalize(
+        &self,
+        global: Self::Global,
+        ctx: &ExecContext,
+        worker_count: usize,
+    ) -> EngineResult<Self::Output>;
 }
 
 struct EmptySource;
@@ -292,6 +338,7 @@ impl Source for EmptySource {
     async fn init_global(
         &self,
         _slots: &[SlotValue],
+        _ctx: &ExecContext,
         _worker_count: usize,
     ) -> EngineResult<Self::Global> {
         Ok(())
@@ -524,7 +571,7 @@ impl fmt::Display for Pipeline {
 
 pub async fn execute_async(
     plan: PhysicalPlan,
-    runtime: &StorageRuntime,
+    ctx: &ExecContext,
     threads: usize,
 ) -> EngineResult<QueryResult> {
     assert!(threads > 0, "number of threads must be greater than zero");
@@ -561,9 +608,9 @@ pub async fn execute_async(
     let mut iter = plan.pipelines.into_iter().zip(worker_counts);
     let (last_pipeline, last_workers) = iter.next_back().expect("validated non-empty above");
     for (pipeline, worker_count) in iter {
-        completed.push(run_async(pipeline, &completed, runtime, worker_count).await?);
+        completed.push(run_async(pipeline, &completed, ctx, worker_count).await?);
     }
-    let batches = run_async(last_pipeline, &completed, runtime, last_workers)
+    let batches = run_async(last_pipeline, &completed, ctx, last_workers)
         .await?
         .into_batches()?;
     Ok(QueryResult {
@@ -575,33 +622,25 @@ pub async fn execute_async(
 async fn run_async(
     pipeline: Pipeline,
     slots: &[SlotValue],
-    runtime: &StorageRuntime,
+    ctx: &ExecContext,
     worker_count: usize,
 ) -> EngineResult<SlotValue> {
     let ops = pipeline.operators;
     match pipeline.source {
         PhysicalSource::Scan(source) => {
-            run_sink_async(source, ops, pipeline.sink, slots, runtime, worker_count).await
+            run_sink_async(source, ops, pipeline.sink, slots, ctx, worker_count).await
         }
         PhysicalSource::OrderedScan(source) => {
-            run_sink_async(source, ops, pipeline.sink, slots, runtime, worker_count).await
+            run_sink_async(source, ops, pipeline.sink, slots, ctx, worker_count).await
         }
         PhysicalSource::StreamingAsof(source) => {
-            run_sink_async(*source, ops, pipeline.sink, slots, runtime, worker_count).await
+            run_sink_async(*source, ops, pipeline.sink, slots, ctx, worker_count).await
         }
         PhysicalSource::Empty => {
-            run_sink_async(
-                EmptySource,
-                ops,
-                pipeline.sink,
-                slots,
-                runtime,
-                worker_count,
-            )
-            .await
+            run_sink_async(EmptySource, ops, pipeline.sink, slots, ctx, worker_count).await
         }
         PhysicalSource::Slot(source) => {
-            run_sink_async(source, ops, pipeline.sink, slots, runtime, worker_count).await
+            run_sink_async(source, ops, pipeline.sink, slots, ctx, worker_count).await
         }
     }
 }
@@ -611,27 +650,27 @@ async fn run_sink_async<S: Source>(
     ops: Vec<PhysicalOperator>,
     sink: PhysicalSink,
     slots: &[SlotValue],
-    runtime: &StorageRuntime,
+    ctx: &ExecContext,
     worker_count: usize,
 ) -> EngineResult<SlotValue> {
     match sink {
         PhysicalSink::Collect(sink) => Ok(SlotValue::Batches(
-            drive_async(source, ops, sink, slots, runtime, worker_count).await?,
+            drive_async(source, ops, sink, slots, ctx, worker_count).await?,
         )),
         PhysicalSink::Aggregate(sink) => Ok(SlotValue::Batches(
-            drive_async(source, ops, sink, slots, runtime, worker_count).await?,
+            drive_async(source, ops, sink, slots, ctx, worker_count).await?,
         )),
         PhysicalSink::StreamingAggregate(sink) => Ok(SlotValue::Batches(
-            drive_async(source, ops, sink, slots, runtime, worker_count).await?,
+            drive_async(source, ops, sink, slots, ctx, worker_count).await?,
         )),
         PhysicalSink::Sort(sink) => Ok(SlotValue::Batches(
-            drive_async(source, ops, sink, slots, runtime, worker_count).await?,
+            drive_async(source, ops, sink, slots, ctx, worker_count).await?,
         )),
         PhysicalSink::TopN(sink) => Ok(SlotValue::Batches(
-            drive_async(source, ops, sink, slots, runtime, worker_count).await?,
+            drive_async(source, ops, sink, slots, ctx, worker_count).await?,
         )),
         PhysicalSink::AsofBuild(sink) => Ok(SlotValue::AsofIndex(
-            drive_async(source, ops, sink, slots, runtime, worker_count).await?,
+            drive_async(source, ops, sink, slots, ctx, worker_count).await?,
         )),
     }
 }
@@ -689,16 +728,16 @@ pub async fn drive_async<S: Source, O: Operator, K: Sink>(
     operators: Vec<O>,
     sink: K,
     slots: &[SlotValue],
-    runtime: &StorageRuntime,
+    ctx: &ExecContext,
     worker_count: usize,
 ) -> EngineResult<K::Output> {
     assert!(worker_count > 0, "worker_count must be greater than zero");
     let op_globals: Vec<O::Global> = operators
         .iter()
-        .map(|op| op.init_global(slots))
+        .map(|op| op.init_global(slots, ctx, worker_count))
         .collect::<EngineResult<_>>()?;
-    let source_global = source.init_global(slots, worker_count).await?;
-    let sink_global = sink.init_global();
+    let sink_global = sink.init_global(ctx, worker_count)?;
+    let source_global = source.init_global(slots, ctx, worker_count).await?;
     let shared = Arc::new(SharedPipeline {
         source,
         source_global,
@@ -722,7 +761,7 @@ pub async fn drive_async<S: Source, O: Operator, K: Sink>(
                     let local = PipelineWorker::new(&shared, worker_id).run().await?;
                     Ok((worker_id, local))
                 },
-                runtime.handle(),
+                ctx.runtime.handle(),
             );
         }
 
@@ -774,6 +813,7 @@ pub async fn drive_async<S: Source, O: Operator, K: Sink>(
         ..
     } = Arc::into_inner(shared).expect("all worker tasks finished");
 
+    let finalize_ctx = ctx.clone();
     let mut finalize = JoinSet::new();
     finalize.spawn_on(
         async move {
@@ -781,9 +821,9 @@ pub async fn drive_async<S: Source, O: Operator, K: Sink>(
                 let local = local.expect("every spawned worker completed");
                 sink.combine(&mut sink_global, local)?;
             }
-            sink.finalize(sink_global)
+            sink.finalize(sink_global, &finalize_ctx, worker_count)
         },
-        runtime.handle(),
+        ctx.runtime.handle(),
     );
     match finalize
         .join_next()

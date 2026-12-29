@@ -14,7 +14,7 @@ use crate::exec::aggregate::accumulator::Accumulator;
 use crate::exec::aggregate::{eval_agg_arg, fmt_list};
 use crate::exec::eval::{self, ColumnarValue};
 use crate::exec::hash_table::{self, GroupConverter, GroupTable};
-use crate::exec::{DEFAULT_BATCH_SIZE, Sink, SinkResult};
+use crate::exec::{DEFAULT_BATCH_SIZE, ExecContext, Sink, SinkResult};
 use crate::expr::{AggExpr, Expr};
 
 #[cfg(test)]
@@ -193,8 +193,8 @@ impl Sink for StreamingAggregateSink {
     type Local = StreamingAggLocal;
     type Output = Vec<RecordBatch>;
 
-    fn init_global(&self) -> Self::Global {
-        Vec::new()
+    fn init_global(&self, _ctx: &ExecContext, _worker_count: usize) -> EngineResult<Self::Global> {
+        Ok(Vec::new())
     }
 
     fn init_local(&self, _global: &Self::Global) -> Self::Local {
@@ -341,7 +341,12 @@ impl Sink for StreamingAggregateSink {
         Ok(())
     }
 
-    fn finalize(&self, global: Self::Global) -> EngineResult<Self::Output> {
+    fn finalize(
+        &self,
+        global: Self::Global,
+        _ctx: &ExecContext,
+        _worker_count: usize,
+    ) -> EngineResult<Self::Output> {
         Ok(global)
     }
 }

@@ -20,9 +20,9 @@ use storage::value::Literal;
 
 use super::{MatchBuffer, StreamingAsofConfig, StreamingAsofSource, gc_byte_views};
 use crate::exec::{
-    AsofBuildSink, AsofInputOp, AsofProbeOp, AsofScanInput, CollectSink, FilterOp, LimitOp,
-    PhysicalOperator, PhysicalSink, PhysicalSource, Pipeline, ProjectOp, ScanSource, SlotId,
-    Source, StreamingAsofMode, execute_async,
+    AsofBuildSink, AsofInputOp, AsofProbeOp, AsofScanInput, CollectSink, ExecContext, FilterOp,
+    LimitOp, PhysicalOperator, PhysicalSink, PhysicalSource, Pipeline, ProjectOp, ScanSource,
+    SlotId, Source, StreamingAsofMode, execute_async,
 };
 use crate::expr::{BinaryOp, Expr, ScalarValue};
 use crate::logical::{AsofJoinType, AsofMatchOp, asof_join_schema};
@@ -216,7 +216,8 @@ fn run_oracle_asof(
             },
         ],
     };
-    let res = rt.handle().block_on(execute_async(plan, rt, 1)).unwrap();
+    let ctx = ExecContext::new(Arc::clone(rt));
+    let res = rt.handle().block_on(execute_async(plan, &ctx, 1)).unwrap();
     let mut rows = collect_join_rows(&res.batches);
     rows.sort();
     rows
@@ -258,9 +259,10 @@ fn run_streaming_asof(
             sink: PhysicalSink::Collect(CollectSink),
         }],
     };
+    let ctx = ExecContext::new(Arc::clone(rt));
     let res = rt
         .handle()
-        .block_on(execute_async(plan, rt, threads))
+        .block_on(execute_async(plan, &ctx, threads))
         .unwrap();
     collect_join_rows(&res.batches)
 }
@@ -534,6 +536,7 @@ fn key_and_time_parallel_workers_detach_across_multi_batch_right_boundaries_for_
         sink: PhysicalSink::Collect(CollectSink),
     };
     assert!(!limited_pipe.is_parallelizable(&[]));
+    let ctx = ExecContext::new(Arc::clone(&rt));
     let limited_res = rt
         .handle()
         .block_on(execute_async(
@@ -541,7 +544,7 @@ fn key_and_time_parallel_workers_detach_across_multi_batch_right_boundaries_for_
                 schema: asof_join_schema(&l_schema, &r_schema, AsofJoinType::Left),
                 pipelines: vec![limited_pipe],
             },
-            &rt,
+            &ctx,
             4,
         ))
         .unwrap();
@@ -782,6 +785,7 @@ fn transformed_or_widened_leading_key_disables_parallel_partitioning_safely() {
     // Must fall back to single-worker instead of crashing in `plan_key_ranges` on Int32 vs Int64.
     assert!(!src.supports_parallel());
 
+    let ctx = ExecContext::new(Arc::clone(&rt));
     let res = rt
         .handle()
         .block_on(execute_async(
@@ -793,7 +797,7 @@ fn transformed_or_widened_leading_key_disables_parallel_partitioning_safely() {
                     sink: PhysicalSink::Collect(CollectSink),
                 }],
             },
-            &rt,
+            &ctx,
             4,
         ))
         .unwrap();
@@ -889,6 +893,7 @@ fn multi_column_eq_keys_with_partial_nulls_match_oracle_in_both_modes() {
         );
         let out_schema = Arc::clone(&cfg.output_schema);
         let src = StreamingAsofSource::new(cfg).unwrap();
+        let ctx = ExecContext::new(Arc::clone(&rt));
         let res = rt
             .handle()
             .block_on(execute_async(
@@ -900,7 +905,7 @@ fn multi_column_eq_keys_with_partial_nulls_match_oracle_in_both_modes() {
                         sink: PhysicalSink::Collect(CollectSink),
                     }],
                 },
-                &rt,
+                &ctx,
                 2,
             ))
             .unwrap();
@@ -983,6 +988,7 @@ fn int32_and_date32_timestamps_and_zero_column_match_buffer() {
         );
         let out_schema = Arc::clone(&cfg.output_schema);
         let src = StreamingAsofSource::new(cfg).unwrap();
+        let ctx = ExecContext::new(Arc::clone(&rt));
         let res = rt
             .handle()
             .block_on(execute_async(
@@ -994,7 +1000,7 @@ fn int32_and_date32_timestamps_and_zero_column_match_buffer() {
                         sink: PhysicalSink::Collect(CollectSink),
                     }],
                 },
-                &rt,
+                &ctx,
                 1,
             ))
             .unwrap();
@@ -1186,6 +1192,7 @@ fn residual_operators_and_display_formatting() {
     assert!(display.contains("right_ops=[Filter("), "{display}");
     assert!(display.contains("Project]"), "{display}");
 
+    let ctx = ExecContext::new(Arc::clone(&rt));
     let res = rt
         .handle()
         .block_on(execute_async(
@@ -1197,7 +1204,7 @@ fn residual_operators_and_display_formatting() {
                     sink: PhysicalSink::Collect(CollectSink),
                 }],
             },
-            &rt,
+            &ctx,
             2,
         ))
         .unwrap();
@@ -1368,8 +1375,9 @@ fn mid_stream_cancellation_and_config_validation() {
             vec![col(0, "sym")],
         ))
         .unwrap();
+        let ctx = ExecContext::new(Arc::clone(&rt));
         rt.handle().block_on(async {
-            let g = src.init_global(&[], 1).await.unwrap();
+            let g = src.init_global(&[], &ctx, 1).await.unwrap();
             let mut l = src.init_local(&g, 0);
             assert!(src.next(&g, &mut l).await.unwrap().is_some());
             src.cancel(&g);

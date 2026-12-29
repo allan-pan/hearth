@@ -4,7 +4,7 @@ use arrow::array::{
 use arrow::datatypes::{Field, Schema};
 
 use super::*;
-use crate::exec::{CollectSink, PhysicalOperator, SlotSource, drive_async};
+use crate::exec::{CollectSink, ExecContext, PhysicalOperator, SlotSource, drive_async};
 use crate::logical::asof_join_schema;
 use crate::types::TIMESTAMP_NANOS;
 use storage::runtime::StorageRuntime;
@@ -53,7 +53,8 @@ fn run_asof(
     use_symbol_key: bool,
     workers: usize,
 ) -> Vec<(i64, Option<i64>)> {
-    let rt = StorageRuntime::new(workers).unwrap();
+    let rt = Arc::new(StorageRuntime::new(workers).unwrap());
+    let ctx = ExecContext::new(rt.clone());
     let left_schema = market_schema("price");
     let right_schema = market_schema("bid");
     let output_schema = asof_join_schema(&left_schema, &right_schema, join_type);
@@ -73,7 +74,7 @@ fn run_asof(
             Vec::new(),
             build_sink,
             &build_slots,
-            &rt,
+            &ctx,
             workers,
         ))
         .unwrap();
@@ -99,7 +100,7 @@ fn run_asof(
             vec![PhysicalOperator::AsofProbe(probe_op)],
             CollectSink,
             &probe_slots,
-            &rt,
+            &ctx,
             workers,
         ))
         .unwrap();
@@ -337,7 +338,8 @@ fn multi_column_on_keys_and_int32_date32_timestamps() {
     )
     .unwrap();
 
-    let rt = StorageRuntime::new(1).unwrap();
+    let rt = Arc::new(StorageRuntime::new(1).unwrap());
+    let ctx = ExecContext::new(rt.clone());
     let keys = vec![col(1, "sym"), col(2, "venue")];
     let build = AsofBuildSink::new(right_schema, col(0, "d"), keys.clone()).unwrap();
     let index = rt
@@ -347,7 +349,7 @@ fn multi_column_on_keys_and_int32_date32_timestamps() {
             Vec::new(),
             build,
             &[SlotValue::Batches(vec![right_batch])],
-            &rt,
+            &ctx,
             1,
         ))
         .unwrap();
@@ -371,7 +373,7 @@ fn multi_column_on_keys_and_int32_date32_timestamps() {
                 SlotValue::Batches(vec![left_batch]),
                 SlotValue::AsofIndex(index),
             ],
-            &rt,
+            &ctx,
             1,
         ))
         .unwrap();
@@ -437,7 +439,8 @@ fn init_global_rejects_slot_value_and_schema_mismatches_even_when_empty() {
     assert!(matches!(err, EngineError::Execution(msg) if msg.contains("AsofIndex")));
 
     // Build an empty index with Timestamp(ns) + [Utf8View].
-    let rt = StorageRuntime::new(1).unwrap();
+    let rt = Arc::new(StorageRuntime::new(1).unwrap());
+    let ctx = ExecContext::new(rt.clone());
     let build = AsofBuildSink::new(right_schema, col(0, "ts"), vec![col(1, "symbol")]).unwrap();
     let empty_index = rt
         .handle()
@@ -446,7 +449,7 @@ fn init_global_rejects_slot_value_and_schema_mismatches_even_when_empty() {
             Vec::new(),
             build,
             &[SlotValue::Batches(Vec::new())],
-            &rt,
+            &ctx,
             1,
         ))
         .unwrap();

@@ -17,8 +17,9 @@ use storage::table::TableSpec;
 
 use super::StreamingAggregateSink;
 use crate::exec::{
-    CollectSink, LimitOp, OrderedScanSource, PhysicalOperator, PhysicalSink, PhysicalSource,
-    Pipeline, ProjectOp, Sink, SlotId, SlotSource, StreamingAggMode, drive_async, execute_async,
+    CollectSink, ExecContext, LimitOp, OrderedScanSource, PhysicalOperator, PhysicalSink,
+    PhysicalSource, Pipeline, ProjectOp, Sink, SlotId, SlotSource, StreamingAggMode, drive_async,
+    execute_async, test_context,
 };
 use crate::expr::{AggExpr, AggFunc, Expr, PositiveNanos, ScalarValue};
 use crate::physical::PhysicalPlan;
@@ -111,7 +112,8 @@ fn full_key_streams_groups_across_batch_boundaries_with_nulls_zero_row_batches_a
         "StreamingAggregateSink(full): group by [#0 sym, TIME_BUCKET(60000000000 ns, #1 ts)], aggregates [SUM(#2 qty), COUNT(*)]"
     );
 
-    let mut global = sink.init_global();
+    let ctx = test_context();
+    let mut global = sink.init_global(&ctx, 1).unwrap();
     let mut local = sink.init_local(&global);
 
     // Batch 1 ends mid-group on (AAPL, 60s).
@@ -143,7 +145,7 @@ fn full_key_streams_groups_across_batch_boundaries_with_nulls_zero_row_batches_a
     .unwrap();
 
     sink.combine(&mut global, local).unwrap();
-    let batches = sink.finalize(global).unwrap();
+    let batches = sink.finalize(global, &ctx, 1).unwrap();
     assert!(batches.len() >= 2, "expected multiple flushed batches");
     assert_eq!(
         collect_sym_bucket_sum_cnt(&batches),
@@ -191,7 +193,8 @@ fn full_key_handles_reordered_group_by_permutation_and_scalar_agg_args() {
     .unwrap()
     .with_batch_size(1);
 
-    let mut global = sink.init_global();
+    let ctx = test_context();
+    let mut global = sink.init_global(&ctx, 1).unwrap();
     let mut local = sink.init_local(&global);
     sink.sink(
         &global,
@@ -204,7 +207,7 @@ fn full_key_handles_reordered_group_by_permutation_and_scalar_agg_args() {
     )
     .unwrap();
     sink.combine(&mut global, local).unwrap();
-    let batches = sink.finalize(global).unwrap();
+    let batches = sink.finalize(global, &ctx, 1).unwrap();
     assert_eq!(batches.len(), 2);
 
     let mut rows = Vec::new();
@@ -269,7 +272,8 @@ fn prefix_hash_flushes_on_prefix_change_handles_nulls_empty_batches_and_high_car
         "StreamingAggregateSink(prefix=[1]): group by [#0 sym, TIME_BUCKET(60000000000 ns, #1 ts)], aggregates [SUM(#2 qty), COUNT(*)]"
     );
 
-    let mut global = sink.init_global();
+    let ctx = test_context();
+    let mut global = sink.init_global(&ctx, 1).unwrap();
     let mut local = sink.init_local(&global);
 
     // Minute 0 spans both batches (with a NULL sym suffix and an intervening 0-row batch).
@@ -301,7 +305,7 @@ fn prefix_hash_flushes_on_prefix_change_handles_nulls_empty_batches_and_high_car
     )
     .unwrap();
     sink.combine(&mut global, local).unwrap();
-    let batches = sink.finalize(global).unwrap();
+    let batches = sink.finalize(global, &ctx, 1).unwrap();
     assert!(
         batches.len() >= 2,
         "expected batch_size=3 to trigger flushes"
@@ -380,13 +384,14 @@ fn zero_aggregates_and_non_contiguous_multi_column_prefix_work_in_both_modes() {
     )
     .unwrap();
 
-    let mut global = prefix_sink.init_global();
+    let ctx = test_context();
+    let mut global = prefix_sink.init_global(&ctx, 1).unwrap();
     let mut local = prefix_sink.init_local(&global);
     prefix_sink
         .sink(&global, &mut local, batch.clone())
         .unwrap();
     prefix_sink.combine(&mut global, local).unwrap();
-    let out = prefix_sink.finalize(global).unwrap();
+    let out = prefix_sink.finalize(global, &ctx, 1).unwrap();
     let rows: Vec<(i64, String, i64)> = out
         .iter()
         .flat_map(|b| {
@@ -416,11 +421,11 @@ fn zero_aggregates_and_non_contiguous_multi_column_prefix_work_in_both_modes() {
         full_schema,
     )
     .unwrap();
-    let mut g2 = full_sink.init_global();
+    let mut g2 = full_sink.init_global(&ctx, 1).unwrap();
     let mut l2 = full_sink.init_local(&g2);
     full_sink.sink(&g2, &mut l2, batch).unwrap();
     full_sink.combine(&mut g2, l2).unwrap();
-    let out2 = full_sink.finalize(g2).unwrap();
+    let out2 = full_sink.finalize(g2, &ctx, 1).unwrap();
     let a_vals: Vec<i64> = out2
         .iter()
         .flat_map(|b| {
@@ -475,11 +480,12 @@ fn float64_group_keys_collapse_nan_and_distinguish_signed_zero_in_both_modes() {
             Arc::clone(&out_schema),
         )
         .unwrap();
-        let mut g = sink.init_global();
+        let ctx = test_context();
+        let mut g = sink.init_global(&ctx, 1).unwrap();
         let mut l = sink.init_local(&g);
         sink.sink(&g, &mut l, batch.clone()).unwrap();
         sink.combine(&mut g, l).unwrap();
-        let out = sink.finalize(g).unwrap();
+        let out = sink.finalize(g, &ctx, 1).unwrap();
         assert_eq!(out.len(), 1);
         let ks = out[0].column(0).as_primitive::<Float64Type>();
         let cnts = out[0].column(2).as_primitive::<Int64Type>();
@@ -500,7 +506,7 @@ fn empty_input_and_invalid_configurations() {
         Field::new("ts", DataType::Timestamp(TimeUnit::Nanosecond, None), true),
         Field::new("cnt", DataType::Int64, false),
     ]));
-    let rt = StorageRuntime::new(1).unwrap();
+    let rt = Arc::new(StorageRuntime::new(1).unwrap());
 
     for mode in [
         StreamingAggMode::FullKey,
@@ -531,7 +537,8 @@ fn empty_input_and_invalid_configurations() {
                 },
             ],
         };
-        let res = rt.handle().block_on(execute_async(plan, &rt, 1)).unwrap();
+        let ctx = ExecContext::new(rt.clone());
+        let res = rt.handle().block_on(execute_async(plan, &ctx, 1)).unwrap();
         assert!(res.batches.is_empty());
     }
 
@@ -700,7 +707,8 @@ fn multi_worker_ordered_scan_and_streaming_agg_preserve_order_with_nulls_live_me
         schema: agg_schema,
         pipelines: vec![p1, p2],
     };
-    let res = rt.handle().block_on(execute_async(plan, &rt, 4)).unwrap();
+    let ctx = ExecContext::new(rt.clone());
+    let res = rt.handle().block_on(execute_async(plan, &ctx, 4)).unwrap();
 
     let mut got = Vec::new();
     for b in &res.batches {
@@ -816,6 +824,7 @@ fn multi_worker_prefix_hash_with_time_bucket_alignment_never_splits_a_bucket() {
     )
     .unwrap();
 
+    let ctx = ExecContext::new(rt.clone());
     let batches = rt
         .handle()
         .block_on(drive_async::<_, PhysicalOperator, _>(
@@ -823,7 +832,7 @@ fn multi_worker_prefix_hash_with_time_bucket_alignment_never_splits_a_bucket() {
             Vec::new(),
             sink,
             &[],
-            &rt,
+            &ctx,
             4,
         ))
         .unwrap();
@@ -952,13 +961,14 @@ fn high_cardinality_prefix_mid_batch_multi_flush_row_zero_flush_and_all_accumula
     .unwrap()
     .with_batch_size(2);
 
-    let mut global = sink.init_global();
+    let ctx = test_context();
+    let mut global = sink.init_global(&ctx, 1).unwrap();
     let mut local = sink.init_local(&global);
     sink.sink(&global, &mut local, b1).unwrap();
     sink.sink(&global, &mut local, b2).unwrap();
     sink.sink(&global, &mut local, b3).unwrap();
     sink.combine(&mut global, local).unwrap();
-    let out = sink.finalize(global).unwrap();
+    let out = sink.finalize(global, &ctx, 1).unwrap();
     assert!(
         out.len() >= 3,
         "expected >= 3 flushed batches, got {}",
@@ -1041,13 +1051,13 @@ fn high_cardinality_prefix_mid_batch_multi_flush_row_zero_flush_and_all_accumula
     )
     .unwrap()
     .with_batch_size(2);
-    let mut fg = fk_sink.init_global();
+    let mut fg = fk_sink.init_global(&ctx, 1).unwrap();
     let mut fl = fk_sink.init_local(&fg);
     fk_sink.sink(&fg, &mut fl, fk_b1).unwrap();
     // fk_b1 ended with exactly 2 groups == batch_size, so fk_b2 row 0 triggers i == 0 flush.
     fk_sink.sink(&fg, &mut fl, fk_b2).unwrap();
     fk_sink.combine(&mut fg, fl).unwrap();
-    let fk_out = fk_sink.finalize(fg).unwrap();
+    let fk_out = fk_sink.finalize(fg, &ctx, 1).unwrap();
     assert_eq!(fk_out.len(), 3);
     let total_rows: usize = fk_out.iter().map(RecordBatch::num_rows).sum();
     assert_eq!(total_rows, 5);

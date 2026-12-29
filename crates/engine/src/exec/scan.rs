@@ -9,7 +9,7 @@ use storage::stream::{self, ScanHandle, ScanWorker};
 use storage::table::Snapshot;
 
 use crate::error::EngineResult;
-use crate::exec::{SlotValue, Source};
+use crate::exec::{ExecContext, SlotValue, Source};
 
 pub struct ScanSource {
     pub runtime: Arc<StorageRuntime>,
@@ -55,6 +55,7 @@ impl Source for ScanSource {
     async fn init_global(
         &self,
         _slots: &[SlotValue],
+        _ctx: &ExecContext,
         worker_count: usize,
     ) -> EngineResult<Self::Global> {
         Ok(stream::scan_parallel_async(
@@ -138,6 +139,7 @@ impl Source for OrderedScanSource {
     async fn init_global(
         &self,
         _slots: &[SlotValue],
+        _ctx: &ExecContext,
         worker_count: usize,
     ) -> EngineResult<Self::Global> {
         let ranges = ordered::plan_key_ranges(
@@ -238,8 +240,9 @@ mod tests {
         );
 
         let source = ScanSource::all_columns("people", runtime.clone(), snapshot);
+        let ctx = ExecContext::new(runtime.clone());
         let mut ids = runtime.handle().block_on(async {
-            let global = source.init_global(&[], 1).await.unwrap();
+            let global = source.init_global(&[], &ctx, 1).await.unwrap();
             let mut local = source.init_local(&global, 0);
             let mut ids = Vec::new();
             while let Some(batch) = source.next(&global, &mut local).await.unwrap() {
@@ -285,10 +288,11 @@ mod tests {
             predicate: Predicate::True,
             limit: None,
         };
+        let ctx = ExecContext::new(runtime.clone());
         let batch = runtime
             .handle()
             .block_on(async {
-                let global = source.init_global(&[], 1).await.unwrap();
+                let global = source.init_global(&[], &ctx, 1).await.unwrap();
                 let mut local = source.init_local(&global, 0);
                 source.next(&global, &mut local).await
             })
@@ -326,9 +330,10 @@ mod tests {
         snapshot.files = Arc::from([file]);
 
         let source = ScanSource::all_columns("people", runtime.clone(), snapshot);
+        let ctx = ExecContext::new(runtime.clone());
         assert!(matches!(
             runtime.handle().block_on(async {
-                let global = source.init_global(&[], 1).await?;
+                let global = source.init_global(&[], &ctx, 1).await?;
                 let mut local = source.init_local(&global, 0);
                 source.next(&global, &mut local).await
             }),
@@ -352,8 +357,9 @@ mod tests {
         );
 
         let source = Arc::new(ScanSource::all_columns("people", runtime.clone(), snapshot));
+        let ctx = ExecContext::new(runtime.clone());
         let mut ids = runtime.handle().block_on(async {
-            let global = Arc::new(source.init_global(&[], 4).await.unwrap());
+            let global = Arc::new(source.init_global(&[], &ctx, 4).await.unwrap());
             let mut join_set = tokio::task::JoinSet::new();
             for worker_id in 0..4 {
                 let source = source.clone();
@@ -398,9 +404,10 @@ mod tests {
         );
 
         let source = ScanSource::all_columns("people", runtime.clone(), snapshot);
+        let ctx = ExecContext::new(runtime.clone());
 
         runtime.handle().block_on(async {
-            let global = source.init_global(&[], 1).await.unwrap();
+            let global = source.init_global(&[], &ctx, 1).await.unwrap();
             let mut local = source.init_local(&global, 0);
             assert!(source.next(&global, &mut local).await.unwrap().is_some());
             source.cancel(&global);
@@ -484,8 +491,9 @@ mod tests {
         direct.projection = Projection::all(&schema);
         direct.predicate = Predicate::True;
         direct.alignment = SplitAlignment::Exact;
+        let ctx = ExecContext::new(Arc::clone(&rt));
         rt.handle().block_on(async {
-            let global = direct.init_global(&[], 8).await.unwrap();
+            let global = direct.init_global(&[], &ctx, 8).await.unwrap();
             let mut extra = direct.init_local(&global, global.partition_count() + 1);
             assert!(direct.next(&global, &mut extra).await.unwrap().is_none());
             let mut w0 = direct.init_local(&global, 0);
@@ -511,7 +519,7 @@ mod tests {
             schema: Arc::clone(&schema),
             pipelines: vec![ordered_pipeline],
         };
-        let res = rt.handle().block_on(execute_async(plan, &rt, 4)).unwrap();
+        let res = rt.handle().block_on(execute_async(plan, &ctx, 4)).unwrap();
         let got_ids: Vec<i64> = res
             .batches
             .iter()
@@ -550,7 +558,7 @@ mod tests {
         };
         let limited_res = rt
             .handle()
-            .block_on(execute_async(limited_plan, &rt, 4))
+            .block_on(execute_async(limited_plan, &ctx, 4))
             .unwrap();
         let limited_ids: Vec<i64> = limited_res
             .batches

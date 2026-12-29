@@ -1,7 +1,7 @@
 use arrow::record_batch::RecordBatch;
 
 use crate::error::EngineResult;
-use crate::exec::{Sink, SinkResult};
+use crate::exec::{ExecContext, Sink, SinkResult};
 
 pub struct CollectSink;
 
@@ -10,8 +10,8 @@ impl Sink for CollectSink {
     type Local = Vec<RecordBatch>;
     type Output = Vec<RecordBatch>;
 
-    fn init_global(&self) -> Self::Global {
-        Vec::new()
+    fn init_global(&self, _ctx: &ExecContext, _worker_count: usize) -> EngineResult<Self::Global> {
+        Ok(Vec::new())
     }
 
     fn init_local(&self, _global: &Self::Global) -> Self::Local {
@@ -33,7 +33,12 @@ impl Sink for CollectSink {
         Ok(())
     }
 
-    fn finalize(&self, global: Self::Global) -> EngineResult<Self::Output> {
+    fn finalize(
+        &self,
+        global: Self::Global,
+        _ctx: &ExecContext,
+        _worker_count: usize,
+    ) -> EngineResult<Self::Output> {
         Ok(global)
     }
 }

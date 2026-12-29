@@ -8,7 +8,7 @@ use arrow::record_batch::RecordBatch;
 use arrow::row::{OwnedRow, RowConverter, Rows, SortField};
 
 use crate::error::{EngineError, EngineResult};
-use crate::exec::{DEFAULT_BATCH_SIZE, Sink, SinkResult, eval};
+use crate::exec::{DEFAULT_BATCH_SIZE, ExecContext, Sink, SinkResult, eval};
 use crate::expr::SortKey;
 
 pub struct SortSink {
@@ -38,8 +38,8 @@ impl Sink for SortSink {
     type Local = Vec<RecordBatch>;
     type Output = Vec<RecordBatch>;
 
-    fn init_global(&self) -> Self::Global {
-        Vec::new()
+    fn init_global(&self, _ctx: &ExecContext, _worker_count: usize) -> EngineResult<Self::Global> {
+        Ok(Vec::new())
     }
 
     fn init_local(&self, _global: &Self::Global) -> Self::Local {
@@ -67,7 +67,12 @@ impl Sink for SortSink {
         Ok(())
     }
 
-    fn finalize(&self, mut global: Self::Global) -> EngineResult<Self::Output> {
+    fn finalize(
+        &self,
+        mut global: Self::Global,
+        _ctx: &ExecContext,
+        _worker_count: usize,
+    ) -> EngineResult<Self::Output> {
         if global.is_empty() {
             return Ok(Vec::new());
         }
@@ -147,8 +152,8 @@ impl Sink for TopNSink {
     type Local = TopNState;
     type Output = Vec<RecordBatch>;
 
-    fn init_global(&self) -> TopNState {
-        TopNState::default()
+    fn init_global(&self, _ctx: &ExecContext, _worker_count: usize) -> EngineResult<TopNState> {
+        Ok(TopNState::default())
     }
 
     fn init_local(&self, _global: &Self::Global) -> TopNState {
@@ -174,7 +179,12 @@ impl Sink for TopNSink {
         global.merge(local, self.limit)
     }
 
-    fn finalize(&self, global: Self::Global) -> EngineResult<Self::Output> {
+    fn finalize(
+        &self,
+        global: Self::Global,
+        _ctx: &ExecContext,
+        _worker_count: usize,
+    ) -> EngineResult<Self::Output> {
         global.into_sorted_batches(self.skip)
     }
 }
@@ -389,7 +399,8 @@ mod tests {
         sink: &S,
         batches: Vec<RecordBatch>,
     ) -> Vec<RecordBatch> {
-        let mut global = sink.init_global();
+        let ctx = crate::exec::test_context();
+        let mut global = sink.init_global(&ctx, 1).unwrap();
         let mut local = sink.init_local(&global);
         for batch in batches {
             assert!(matches!(
@@ -398,7 +409,7 @@ mod tests {
             ));
         }
         sink.combine(&mut global, local).unwrap();
-        sink.finalize(global).unwrap()
+        sink.finalize(global, &ctx, 1).unwrap()
     }
 
     fn single_col_schema(name: &str, data_type: DataType) -> SchemaRef {
@@ -649,7 +660,8 @@ mod tests {
         let schema = single_col_schema("id", DataType::Int64);
         let sink = SortSink::new(vec![key(col(0, "id"), true, false)], schema.clone()).unwrap();
 
-        let mut global = sink.init_global();
+        let ctx = crate::exec::test_context();
+        let mut global = sink.init_global(&ctx, 1).unwrap();
 
         let mut l1 = sink.init_local(&global);
         sink.sink(
@@ -670,7 +682,7 @@ mod tests {
 
         sink.combine(&mut global, l1).unwrap();
         sink.combine(&mut global, l2).unwrap();
-        let out = sink.finalize(global).unwrap();
+        let out = sink.finalize(global, &ctx, 1).unwrap();
         assert_eq!(out.len(), 1);
         assert_eq!(
             out[0].column(0).as_primitive::<Int64Type>().values(),
@@ -785,7 +797,8 @@ mod tests {
         let schema = single_col_schema("id", DataType::Int64);
         let sink =
             TopNSink::new(vec![key(col(0, "id"), true, false)], 0, 2, schema.clone()).unwrap();
-        let global = sink.init_global();
+        let ctx = crate::exec::test_context();
+        let global = sink.init_global(&ctx, 1).unwrap();
         let mut local = sink.init_local(&global);
 
         let winners = RecordBatch::try_new(
@@ -812,7 +825,8 @@ mod tests {
         let k = 4;
         let sink =
             TopNSink::new(vec![key(col(0, "id"), true, false)], 0, k, schema.clone()).unwrap();
-        let mut global = sink.init_global();
+        let ctx = crate::exec::test_context();
+        let mut global = sink.init_global(&ctx, 1).unwrap();
         let mut local = sink.init_local(&global);
 
         // Push 20 reverse-sorted batches of 1,000 rows each (20,000 > DEFAULT_BATCH_SIZE * 2).
@@ -831,7 +845,7 @@ mod tests {
         assert!(local.batches.len() < num_batches as usize);
 
         sink.combine(&mut global, local).unwrap();
-        let out = sink.finalize(global).unwrap();
+        let out = sink.finalize(global, &ctx, 1).unwrap();
         assert_eq!(
             out[0].column(0).as_primitive::<Int64Type>().values(),
             &[0, 1, 2, 3]
@@ -844,7 +858,8 @@ mod tests {
         let sink =
             TopNSink::new(vec![key(col(0, "id"), true, false)], 1, 3, schema.clone()).unwrap();
 
-        let mut global = sink.init_global();
+        let ctx = crate::exec::test_context();
+        let mut global = sink.init_global(&ctx, 1).unwrap();
 
         let mut l1 = sink.init_local(&global);
         sink.sink(
@@ -893,7 +908,7 @@ mod tests {
 
         sink.combine(&mut global, l1).unwrap();
         sink.combine(&mut global, l2).unwrap();
-        let out = sink.finalize(global).unwrap();
+        let out = sink.finalize(global, &ctx, 1).unwrap();
         // Global top-4 are [1, 2, 3, 4]; skip 1 -> [2, 3, 4]
         assert_eq!(
             out[0].column(0).as_primitive::<Int64Type>().values(),
@@ -976,9 +991,10 @@ mod tests {
 
         let slots = vec![SlotValue::Batches(out)];
         let source = SlotSource::new(SlotId(0)).with_batch_size(2);
-        let rt = storage::runtime::StorageRuntime::new(1).unwrap();
+        let rt = Arc::new(storage::runtime::StorageRuntime::new(1).unwrap());
+        let ctx = ExecContext::new(rt.clone());
         let (sizes, vals) = rt.handle().block_on(async {
-            let global = source.init_global(&slots, 1).await.unwrap();
+            let global = source.init_global(&slots, &ctx, 1).await.unwrap();
             let mut sizes = Vec::new();
             let mut vals = Vec::new();
             while let Some(chunk) = source.next(&global, &mut ()).await.unwrap() {

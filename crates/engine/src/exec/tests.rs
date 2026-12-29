@@ -20,8 +20,9 @@ fn drive_sync<S: Source, O: Operator, K: Sink>(
     workers: usize,
 ) -> EngineResult<K::Output> {
     let rt = test_runtime(workers);
+    let ctx = ExecContext::new(rt.clone());
     rt.handle()
-        .block_on(drive_async(source, operators, sink, slots, &rt, workers))
+        .block_on(drive_async(source, operators, sink, slots, &ctx, workers))
 }
 
 fn int_batch(values: &[i64]) -> RecordBatch {
@@ -65,7 +66,12 @@ impl Source for CountingSource {
     type Global = ();
     type Local = usize;
 
-    async fn init_global(&self, _slots: &[SlotValue], _worker_count: usize) -> EngineResult<()> {
+    async fn init_global(
+        &self,
+        _slots: &[SlotValue],
+        _ctx: &ExecContext,
+        _worker_count: usize,
+    ) -> EngineResult<()> {
         Ok(())
     }
     fn init_local(&self, _global: &(), _worker_id: usize) -> usize {
@@ -100,7 +106,12 @@ impl Operator for TestOp {
     type Global = ();
     type Local = TestOpLocal;
 
-    fn init_global(&self, _slots: &[SlotValue]) -> EngineResult<()> {
+    fn init_global(
+        &self,
+        _slots: &[SlotValue],
+        _ctx: &ExecContext,
+        _worker_count: usize,
+    ) -> EngineResult<()> {
         Ok(())
     }
     fn init_local(&self, _global: &()) -> TestOpLocal {
@@ -158,12 +169,16 @@ impl Sink for RecordingSink {
     type Local = Vec<RecordBatch>;
     type Output = RecordingGlobal;
 
-    fn init_global(&self) -> RecordingGlobal {
-        RecordingGlobal {
+    fn init_global(
+        &self,
+        _ctx: &ExecContext,
+        _worker_count: usize,
+    ) -> EngineResult<RecordingGlobal> {
+        Ok(RecordingGlobal {
             batches: Vec::new(),
             combined: false,
             finalized: false,
-        }
+        })
     }
     fn init_local(&self, _global: &RecordingGlobal) -> Vec<RecordBatch> {
         Vec::new()
@@ -187,7 +202,12 @@ impl Sink for RecordingSink {
         global.combined = true;
         Ok(())
     }
-    fn finalize(&self, mut global: RecordingGlobal) -> EngineResult<RecordingGlobal> {
+    fn finalize(
+        &self,
+        mut global: RecordingGlobal,
+        _ctx: &ExecContext,
+        _worker_count: usize,
+    ) -> EngineResult<RecordingGlobal> {
         assert!(global.combined, "finalize must run after combine");
         global.finalized = true;
         Ok(global)
@@ -334,6 +354,7 @@ fn physical_operator_pipeline_filters_projects_and_limits_early() {
 #[test]
 fn run_empty_pipeline_returns_empty_batches() {
     let rt = test_runtime(1);
+    let ctx = ExecContext::new(rt.clone());
     let pipeline = Pipeline {
         source: PhysicalSource::Empty,
         operators: Vec::new(),
@@ -341,7 +362,7 @@ fn run_empty_pipeline_returns_empty_batches() {
     };
     let batches = rt
         .handle()
-        .block_on(run_async(pipeline, &[], &rt, 1))
+        .block_on(run_async(pipeline, &[], &ctx, 1))
         .unwrap()
         .into_batches()
         .unwrap();
@@ -397,9 +418,10 @@ fn run_scan_pipeline_filters_projects_and_collects() {
         sink: PhysicalSink::Collect(CollectSink),
     };
 
+    let ctx = ExecContext::new(runtime.clone());
     let batches = runtime
         .handle()
-        .block_on(run_async(pipeline, &[], &runtime, 1))
+        .block_on(run_async(pipeline, &[], &ctx, 1))
         .unwrap()
         .into_batches()
         .unwrap();
@@ -430,9 +452,10 @@ fn unordered_slot_source_distributes_slices_across_workers() {
     ])];
     let source = Arc::new(SlotSource::new(SlotId(0)).with_batch_size(2));
     let rt = test_runtime(4);
+    let ctx = ExecContext::new(rt.clone());
 
     let mut values = rt.handle().block_on(async {
-        let global = Arc::new(source.init_global(&slots, 4).await.unwrap());
+        let global = Arc::new(source.init_global(&slots, &ctx, 4).await.unwrap());
         let mut join_set = JoinSet::new();
         for _ in 0..4 {
             let source = source.clone();
@@ -465,9 +488,10 @@ fn slot_source_cancel_stops_subsequent_next_calls() {
     ])];
     let source = SlotSource::new(SlotId(0)).with_batch_size(2);
     let rt = test_runtime(1);
+    let ctx = ExecContext::new(rt.clone());
 
     rt.handle().block_on(async {
-        let global = source.init_global(&slots, 1).await.unwrap();
+        let global = source.init_global(&slots, &ctx, 1).await.unwrap();
         assert!(source.next(&global, &mut ()).await.unwrap().is_some());
         source.cancel(&global);
         assert!(source.next(&global, &mut ()).await.unwrap().is_none());
@@ -531,8 +555,8 @@ impl Sink for TrackingSink {
     type Local = Vec<RecordBatch>;
     type Output = Vec<RecordBatch>;
 
-    fn init_global(&self) -> Self::Global {
-        Vec::new()
+    fn init_global(&self, _ctx: &ExecContext, _worker_count: usize) -> EngineResult<Self::Global> {
+        Ok(Vec::new())
     }
 
     fn init_local(&self, _global: &Self::Global) -> Self::Local {
@@ -555,7 +579,12 @@ impl Sink for TrackingSink {
         Ok(())
     }
 
-    fn finalize(&self, global: Self::Global) -> EngineResult<Self::Output> {
+    fn finalize(
+        &self,
+        global: Self::Global,
+        _ctx: &ExecContext,
+        _worker_count: usize,
+    ) -> EngineResult<Self::Output> {
         self.finalized.store(true, Ordering::SeqCst);
         Ok(global)
     }
@@ -569,7 +598,12 @@ impl Operator for SlotReadingOp {
     type Global = usize;
     type Local = ();
 
-    fn init_global(&self, slots: &[SlotValue]) -> EngineResult<Self::Global> {
+    fn init_global(
+        &self,
+        slots: &[SlotValue],
+        _ctx: &ExecContext,
+        _worker_count: usize,
+    ) -> EngineResult<Self::Global> {
         let batches = self.slot.get(slots)?.as_batches()?;
         Ok(batches.iter().map(RecordBatch::num_rows).sum())
     }
@@ -620,9 +654,10 @@ fn drive_passes_slots_to_operator_init_global_and_propagates_errors() {
 fn slot_source_returns_execution_error_when_slot_is_out_of_bounds() {
     let source = SlotSource::new(SlotId(2));
     let rt = test_runtime(1);
+    let ctx = ExecContext::new(rt.clone());
     let err = rt
         .handle()
-        .block_on(source.init_global(&[], 1))
+        .block_on(source.init_global(&[], &ctx, 1))
         .err()
         .expect("expected error");
     assert!(matches!(err, EngineError::Execution(msg) if msg.contains("P3")));
@@ -632,6 +667,7 @@ fn slot_source_returns_execution_error_when_slot_is_out_of_bounds() {
 fn executor_validates_pipeline_dag_topological_order_upfront() {
     let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
     let rt = test_runtime(2);
+    let ctx = ExecContext::new(rt.clone());
 
     // Self-referential slot: P1 reads P1.
     let self_ref = PhysicalPlan {
@@ -644,7 +680,7 @@ fn executor_validates_pipeline_dag_topological_order_upfront() {
     };
     let err = rt
         .handle()
-        .block_on(execute_async(self_ref, &rt, 2))
+        .block_on(execute_async(self_ref, &ctx, 2))
         .expect_err("expected DAG error");
     assert!(
         matches!(err, EngineError::Execution(ref msg) if msg.contains("P1")),
@@ -669,7 +705,7 @@ fn executor_validates_pipeline_dag_topological_order_upfront() {
     };
     let err = rt
         .handle()
-        .block_on(execute_async(forward_ref, &rt, 2))
+        .block_on(execute_async(forward_ref, &ctx, 2))
         .expect_err("expected DAG error");
     assert!(
         matches!(err, EngineError::Execution(ref msg) if msg.contains("P1") && msg.contains("P2")),
@@ -698,7 +734,7 @@ fn executor_validates_pipeline_dag_topological_order_upfront() {
     };
     let err = rt
         .handle()
-        .block_on(execute_async(late_invalid, &rt, 2))
+        .block_on(execute_async(late_invalid, &ctx, 2))
         .expect_err("expected DAG error");
     assert!(
         matches!(err, EngineError::Execution(ref msg) if msg.contains("P3")),
@@ -739,7 +775,7 @@ fn executor_validates_pipeline_dag_topological_order_upfront() {
     };
     let err = rt
         .handle()
-        .block_on(execute_async(bad_probe_plan, &rt, 2))
+        .block_on(execute_async(bad_probe_plan, &ctx, 2))
         .expect_err("expected operator DAG error");
     assert!(
         matches!(err, EngineError::Execution(ref msg) if msg.contains("P1") && msg.contains("P2")),
@@ -762,6 +798,6 @@ fn executor_validates_pipeline_dag_topological_order_upfront() {
             },
         ],
     };
-    let result = rt.handle().block_on(execute_async(valid, &rt, 2)).unwrap();
+    let result = rt.handle().block_on(execute_async(valid, &ctx, 2)).unwrap();
     assert!(result.batches.is_empty());
 }

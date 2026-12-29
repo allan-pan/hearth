@@ -39,7 +39,12 @@ impl Source for ThreadRecordingSource {
     type Global = ();
     type Local = ();
 
-    async fn init_global(&self, _slots: &[SlotValue], _worker_count: usize) -> EngineResult<()> {
+    async fn init_global(
+        &self,
+        _slots: &[SlotValue],
+        _ctx: &ExecContext,
+        _worker_count: usize,
+    ) -> EngineResult<()> {
         Ok(())
     }
 
@@ -66,8 +71,8 @@ impl Sink for ThreadRecordingSink {
     type Local = Vec<RecordBatch>;
     type Output = Vec<RecordBatch>;
 
-    fn init_global(&self) -> Self::Global {
-        Vec::new()
+    fn init_global(&self, _ctx: &ExecContext, _worker_count: usize) -> EngineResult<Self::Global> {
+        Ok(Vec::new())
     }
 
     fn init_local(&self, _global: &Self::Global) -> Self::Local {
@@ -93,7 +98,12 @@ impl Sink for ThreadRecordingSink {
         Ok(())
     }
 
-    fn finalize(&self, global: Self::Global) -> EngineResult<Self::Output> {
+    fn finalize(
+        &self,
+        global: Self::Global,
+        _ctx: &ExecContext,
+        _worker_count: usize,
+    ) -> EngineResult<Self::Output> {
         self.names
             .lock()
             .unwrap()
@@ -105,7 +115,8 @@ impl Sink for ThreadRecordingSink {
 #[test]
 fn drive_async_runs_workers_combine_and_finalize_on_storage_runtime() {
     for workers in [1, 4] {
-        let rt = StorageRuntime::new(workers).unwrap();
+        let rt = Arc::new(StorageRuntime::new(workers).unwrap());
+        let ctx = ExecContext::new(rt);
         let source_names = Arc::new(Mutex::new(Vec::new()));
         let sink_names = Arc::new(Mutex::new(Vec::new()));
         let source = ThreadRecordingSource {
@@ -126,7 +137,7 @@ fn drive_async_runs_workers_combine_and_finalize_on_storage_runtime() {
                 Vec::new(),
                 sink,
                 &[],
-                &rt,
+                &ctx,
                 workers,
             ))
             .unwrap();
@@ -181,7 +192,12 @@ impl Source for StallingSource {
     type Global = ();
     type Local = DropGuard;
 
-    async fn init_global(&self, _slots: &[SlotValue], _worker_count: usize) -> EngineResult<()> {
+    async fn init_global(
+        &self,
+        _slots: &[SlotValue],
+        _ctx: &ExecContext,
+        _worker_count: usize,
+    ) -> EngineResult<()> {
         Ok(())
     }
 
@@ -230,7 +246,7 @@ fn dropping_drive_async_future_cancels_source_and_aborts_workers() {
             worker_seq: AtomicUsize::new(0),
         };
 
-        let rt_task = rt.clone();
+        let ctx_task = ExecContext::new(rt.clone());
         rt.handle().block_on(async {
             let mut drive_task = tokio::spawn(async move {
                 let _ = drive_async::<_, PhysicalOperator, _>(
@@ -238,7 +254,7 @@ fn dropping_drive_async_future_cancels_source_and_aborts_workers() {
                     Vec::new(),
                     CollectSink,
                     &[],
-                    &rt_task,
+                    &ctx_task,
                     workers,
                 )
                 .await;
@@ -257,7 +273,8 @@ fn dropping_drive_async_future_cancels_source_and_aborts_workers() {
 #[test]
 fn worker_error_aborts_stalled_siblings_immediately() {
     let workers = 3;
-    let rt = StorageRuntime::new(workers).unwrap();
+    let rt = Arc::new(StorageRuntime::new(workers).unwrap());
+    let ctx = ExecContext::new(rt.clone());
     let started = Arc::new(Barrier::new(workers));
     let cancel_calls = Arc::new(AtomicUsize::new(0));
     let dropped_workers = Arc::new(AtomicUsize::new(0));
@@ -278,7 +295,7 @@ fn worker_error_aborts_stalled_siblings_immediately() {
             Vec::new(),
             CollectSink,
             &[],
-            &rt,
+            &ctx,
             workers,
         )
         .await
@@ -305,7 +322,12 @@ impl Source for TestParallelSource {
     type Global = ();
     type Local = ();
 
-    async fn init_global(&self, _slots: &[SlotValue], _worker_count: usize) -> EngineResult<()> {
+    async fn init_global(
+        &self,
+        _slots: &[SlotValue],
+        _ctx: &ExecContext,
+        _worker_count: usize,
+    ) -> EngineResult<()> {
         Ok(())
     }
 
@@ -343,8 +365,8 @@ impl Sink for TrackingSink {
     type Local = Vec<RecordBatch>;
     type Output = Vec<RecordBatch>;
 
-    fn init_global(&self) -> Self::Global {
-        Vec::new()
+    fn init_global(&self, _ctx: &ExecContext, _worker_count: usize) -> EngineResult<Self::Global> {
+        Ok(Vec::new())
     }
 
     fn init_local(&self, _global: &Self::Global) -> Self::Local {
@@ -367,7 +389,12 @@ impl Sink for TrackingSink {
         Ok(())
     }
 
-    fn finalize(&self, global: Self::Global) -> EngineResult<Self::Output> {
+    fn finalize(
+        &self,
+        global: Self::Global,
+        _ctx: &ExecContext,
+        _worker_count: usize,
+    ) -> EngineResult<Self::Output> {
         self.finalized.store(true, Ordering::SeqCst);
         Ok(global)
     }
@@ -375,7 +402,8 @@ impl Sink for TrackingSink {
 
 #[test]
 fn drive_parallel_combines_results_across_workers() {
-    let rt = StorageRuntime::new(4).unwrap();
+    let rt = Arc::new(StorageRuntime::new(4).unwrap());
+    let ctx = ExecContext::new(rt.clone());
     let batches: Vec<RecordBatch> = (0..20).map(|i| int_batch(&[i, i + 100])).collect();
     let source = TestParallelSource {
         batches,
@@ -392,7 +420,7 @@ fn drive_parallel_combines_results_across_workers() {
             Vec::new(),
             CollectSink,
             &[],
-            &rt,
+            &ctx,
             4,
         ))
         .unwrap();
@@ -406,7 +434,8 @@ fn drive_parallel_combines_results_across_workers() {
 
 #[test]
 fn drive_parallel_early_finish_cancels_source_and_stops() {
-    let rt = StorageRuntime::new(4).unwrap();
+    let rt = Arc::new(StorageRuntime::new(4).unwrap());
+    let ctx = ExecContext::new(rt.clone());
     let batches: Vec<RecordBatch> = (0..100).map(|i| int_batch(&[i])).collect();
     let cancel_calls = Arc::new(AtomicUsize::new(0));
     let source = TestParallelSource {
@@ -423,7 +452,7 @@ fn drive_parallel_early_finish_cancels_source_and_stops() {
     })];
     let out = rt
         .handle()
-        .block_on(drive_async(source, ops, CollectSink, &[], &rt, 4))
+        .block_on(drive_async(source, ops, CollectSink, &[], &ctx, 4))
         .unwrap();
 
     assert_eq!(cancel_calls.load(Ordering::SeqCst), 1);
@@ -432,7 +461,8 @@ fn drive_parallel_early_finish_cancels_source_and_stops() {
 
 #[test]
 fn drive_parallel_error_cancels_source_and_skips_combine_and_finalize() {
-    let rt = StorageRuntime::new(4).unwrap();
+    let rt = Arc::new(StorageRuntime::new(4).unwrap());
+    let ctx = ExecContext::new(rt.clone());
     let batches: Vec<RecordBatch> = (0..20).map(|i| int_batch(&[i])).collect();
     let cancel_calls = Arc::new(AtomicUsize::new(0));
     let combined = Arc::new(AtomicBool::new(false));
@@ -457,7 +487,7 @@ fn drive_parallel_error_cancels_source_and_skips_combine_and_finalize() {
             Vec::new(),
             sink,
             &[],
-            &rt,
+            &ctx,
             4,
         ))
         .unwrap_err();
@@ -469,7 +499,8 @@ fn drive_parallel_error_cancels_source_and_skips_combine_and_finalize() {
 
 #[test]
 fn drive_parallel_double_panic_and_error_unwinds_cleanly_and_keeps_runtime_healthy() {
-    let rt = StorageRuntime::new(4).unwrap();
+    let rt = Arc::new(StorageRuntime::new(4).unwrap());
+    let ctx = ExecContext::new(rt.clone());
     let cancel_calls = Arc::new(AtomicUsize::new(0));
     let source = TestParallelSource {
         batches: (0..20).map(|i| int_batch(&[i])).collect(),
@@ -486,7 +517,7 @@ fn drive_parallel_double_panic_and_error_unwinds_cleanly_and_keeps_runtime_healt
             Vec::new(),
             CollectSink,
             &[],
-            &rt,
+            &ctx,
             4,
         ));
     }));
@@ -517,7 +548,7 @@ fn drive_parallel_double_panic_and_error_unwinds_cleanly_and_keeps_runtime_healt
             Vec::new(),
             CollectSink,
             &[],
-            &rt,
+            &ctx,
             4,
         ))
         .unwrap();
@@ -534,7 +565,12 @@ impl Source for CoopSource {
     type Global = ();
     type Local = ();
 
-    async fn init_global(&self, _slots: &[SlotValue], _worker_count: usize) -> EngineResult<()> {
+    async fn init_global(
+        &self,
+        _slots: &[SlotValue],
+        _ctx: &ExecContext,
+        _worker_count: usize,
+    ) -> EngineResult<()> {
         Ok(())
     }
 
@@ -566,7 +602,7 @@ fn tight_in_memory_pipeline_yields_cooperatively_to_sibling_tasks() {
         started: Mutex::new(Some(started_tx)),
     };
 
-    let rt_pipeline = rt.clone();
+    let ctx_pipeline = ExecContext::new(rt.clone());
     let seen_mid_pipeline = rt.handle().block_on(async move {
         let (sibling_ready_tx, sibling_ready_rx) = oneshot::channel();
         let sibling_task = tokio::spawn(async move {
@@ -582,7 +618,7 @@ fn tight_in_memory_pipeline_yields_cooperatively_to_sibling_tasks() {
                 Vec::new(),
                 CollectSink,
                 &[],
-                &rt_pipeline,
+                &ctx_pipeline,
                 1,
             )
             .await
@@ -628,7 +664,12 @@ impl Source for ReverseOrderSource {
     type Global = ();
     type Local = ReverseOrderLocal;
 
-    async fn init_global(&self, _slots: &[SlotValue], _worker_count: usize) -> EngineResult<()> {
+    async fn init_global(
+        &self,
+        _slots: &[SlotValue],
+        _ctx: &ExecContext,
+        _worker_count: usize,
+    ) -> EngineResult<()> {
         Ok(())
     }
 
@@ -661,7 +702,8 @@ impl Source for ReverseOrderSource {
 fn drive_async_passes_worker_ids_and_combines_in_index_order() {
     let workers = 4;
     for threads in [1, workers] {
-        let rt = StorageRuntime::new(threads).unwrap();
+        let rt = Arc::new(StorageRuntime::new(threads).unwrap());
+        let ctx = ExecContext::new(rt.clone());
 
         let gates: Vec<Mutex<Option<oneshot::Receiver<()>>>> =
             (0..workers).map(|_| Mutex::new(None)).collect();
@@ -682,11 +724,165 @@ fn drive_async_passes_worker_ids_and_combines_in_index_order() {
                 Vec::new(),
                 CollectSink,
                 &[],
-                &rt,
+                &ctx,
                 workers,
             ))
             .unwrap();
 
         assert_eq!(collect_values(&out), vec![0, 1, 2, 3]);
     }
+}
+
+#[test]
+fn drive_async_forwards_exec_context_and_worker_count_and_propagates_sink_init_error() {
+    type RecordedCtx = (Option<usize>, Option<PathBuf>, bool, usize);
+
+    struct RecordingSource(Arc<Mutex<Option<RecordedCtx>>>);
+    impl Source for RecordingSource {
+        type Global = ();
+        type Local = ();
+        async fn init_global(
+            &self,
+            _slots: &[SlotValue],
+            ctx: &ExecContext,
+            worker_count: usize,
+        ) -> EngineResult<()> {
+            *self.0.lock().unwrap() = Some((
+                ctx.memory_limit,
+                ctx.spill_dir.clone(),
+                ctx.enable_runtime_filters,
+                worker_count,
+            ));
+            Ok(())
+        }
+        fn init_local(&self, _global: &(), _worker_id: usize) {}
+        async fn next(&self, _global: &(), _local: &mut ()) -> EngineResult<Option<RecordBatch>> {
+            Ok(None)
+        }
+    }
+
+    struct RecordingOp(Arc<Mutex<Option<RecordedCtx>>>);
+    impl Operator for RecordingOp {
+        type Global = ();
+        type Local = ();
+        fn init_global(
+            &self,
+            _slots: &[SlotValue],
+            ctx: &ExecContext,
+            worker_count: usize,
+        ) -> EngineResult<()> {
+            *self.0.lock().unwrap() = Some((
+                ctx.memory_limit,
+                ctx.spill_dir.clone(),
+                ctx.enable_runtime_filters,
+                worker_count,
+            ));
+            Ok(())
+        }
+        fn init_local(&self, _global: &()) {}
+        fn execute(
+            &self,
+            _g: &(),
+            _l: &mut (),
+            input: &RecordBatch,
+        ) -> EngineResult<OperatorResult> {
+            Ok(OperatorResult::NeedMoreInput(Some(input.clone())))
+        }
+    }
+
+    struct ContextSink {
+        init_seen: Arc<Mutex<Option<RecordedCtx>>>,
+        finalize_seen: Arc<Mutex<Option<RecordedCtx>>>,
+        fail_init: bool,
+    }
+    impl Sink for ContextSink {
+        type Global = ();
+        type Local = ();
+        type Output = ();
+        fn init_global(&self, ctx: &ExecContext, worker_count: usize) -> EngineResult<()> {
+            if self.fail_init {
+                return Err(EngineError::Execution("sink init boom".to_string()));
+            }
+            *self.init_seen.lock().unwrap() = Some((
+                ctx.memory_limit,
+                ctx.spill_dir.clone(),
+                ctx.enable_runtime_filters,
+                worker_count,
+            ));
+            Ok(())
+        }
+        fn init_local(&self, _global: &()) {}
+        fn sink(&self, _g: &(), _l: &mut (), _input: RecordBatch) -> EngineResult<SinkResult> {
+            Ok(SinkResult::NeedMoreInput)
+        }
+        fn combine(&self, _g: &mut (), _l: ()) -> EngineResult<()> {
+            Ok(())
+        }
+        fn finalize(&self, _g: (), ctx: &ExecContext, worker_count: usize) -> EngineResult<()> {
+            *self.finalize_seen.lock().unwrap() = Some((
+                ctx.memory_limit,
+                ctx.spill_dir.clone(),
+                ctx.enable_runtime_filters,
+                worker_count,
+            ));
+            Ok(())
+        }
+    }
+
+    let rt = Arc::new(StorageRuntime::new(2).unwrap());
+    let ctx = ExecContext {
+        runtime: rt.clone(),
+        memory_limit: Some(4 * 1024 * 1024),
+        spill_dir: Some(PathBuf::from("/tmp/hearth-test-spill")),
+        enable_runtime_filters: false,
+    };
+    let expected = Some((
+        Some(4 * 1024 * 1024),
+        Some(PathBuf::from("/tmp/hearth-test-spill")),
+        false,
+        3,
+    ));
+
+    let src_seen = Arc::new(Mutex::new(None));
+    let op_seen = Arc::new(Mutex::new(None));
+    let init_seen = Arc::new(Mutex::new(None));
+    let fin_seen = Arc::new(Mutex::new(None));
+    rt.handle()
+        .block_on(drive_async(
+            RecordingSource(src_seen.clone()),
+            vec![RecordingOp(op_seen.clone())],
+            ContextSink {
+                init_seen: init_seen.clone(),
+                finalize_seen: fin_seen.clone(),
+                fail_init: false,
+            },
+            &[],
+            &ctx,
+            3,
+        ))
+        .unwrap();
+
+    assert_eq!(*src_seen.lock().unwrap(), expected);
+    assert_eq!(*op_seen.lock().unwrap(), expected);
+    assert_eq!(*init_seen.lock().unwrap(), expected);
+    assert_eq!(*fin_seen.lock().unwrap(), expected);
+
+    let skipped_src = Arc::new(Mutex::new(None));
+    let err = rt
+        .handle()
+        .block_on(drive_async::<_, RecordingOp, _>(
+            RecordingSource(skipped_src.clone()),
+            Vec::new(),
+            ContextSink {
+                init_seen: Arc::new(Mutex::new(None)),
+                finalize_seen: Arc::new(Mutex::new(None)),
+                fail_init: true,
+            },
+            &[],
+            &ctx,
+            2,
+        ))
+        .unwrap_err();
+    assert!(matches!(err, EngineError::Execution(msg) if msg == "sink init boom"));
+    assert_eq!(*skipped_src.lock().unwrap(), None);
 }

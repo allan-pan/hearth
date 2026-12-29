@@ -14,7 +14,7 @@ use arrow::record_batch::RecordBatch;
 use crate::error::{EngineError, EngineResult};
 use crate::exec::eval;
 use crate::exec::hash_table::{self, GroupConverter, GroupTable};
-use crate::exec::{OperatorResult, Sink, SinkResult, SlotId, SlotValue};
+use crate::exec::{ExecContext, OperatorResult, Sink, SinkResult, SlotId, SlotValue};
 use crate::expr::Expr;
 use crate::logical::{AsofJoinType, AsofMatchOp, asof_join_schema};
 use crate::types::{is_asof_match_type, is_timestamp_nanos};
@@ -216,8 +216,8 @@ impl Sink for AsofBuildSink {
     type Local = Vec<RecordBatch>;
     type Output = Arc<AsofIndex>;
 
-    fn init_global(&self) -> Self::Global {
-        Vec::new()
+    fn init_global(&self, _ctx: &ExecContext, _worker_count: usize) -> EngineResult<Self::Global> {
+        Ok(Vec::new())
     }
 
     fn init_local(&self, _global: &Self::Global) -> Self::Local {
@@ -245,7 +245,12 @@ impl Sink for AsofBuildSink {
         Ok(())
     }
 
-    fn finalize(&self, mut global: Self::Global) -> EngineResult<Self::Output> {
+    fn finalize(
+        &self,
+        mut global: Self::Global,
+        _ctx: &ExecContext,
+        _worker_count: usize,
+    ) -> EngineResult<Self::Output> {
         let right_batch = match global.len() {
             0 => return Ok(self.empty_index()),
             1 => global.pop().unwrap(),
