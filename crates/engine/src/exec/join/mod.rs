@@ -13,6 +13,7 @@ use crate::error::EngineResult;
 use crate::exec::eval;
 use crate::expr::Expr;
 
+pub(crate) mod runtime_filter;
 pub(crate) mod table;
 
 pub(crate) const RADIX_BITS: u32 = 6;
