@@ -20,6 +20,7 @@ mod filter;
 #[cfg(test)]
 mod flush_tests;
 mod hash_table;
+mod join;
 mod limit;
 mod project;
 mod result;
