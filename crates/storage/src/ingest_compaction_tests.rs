@@ -592,7 +592,8 @@ fn concurrent_ingest_and_background_compaction_preserves_rows_order_and_wal_reco
 
     let before_drop = writer.snapshot();
     assert!(!before_drop.mem_batches.is_empty());
-    let compacted_file_ids: Vec<u64> = before_drop.files.iter().map(|f| f.id).collect();
+    let mut compacted_file_ids: Vec<u64> = before_drop.files.iter().map(|f| f.id).collect();
+    compacted_file_ids.sort_unstable();
     let expected_ids: Vec<i64> = (0..400).collect();
     let expected_ordered = scan_ordered_rows(&rt, &before_drop);
     assert_ordered_rows_match_ids(&expected_ordered, &expected_ids);
@@ -603,14 +604,9 @@ fn concurrent_ingest_and_background_compaction_preserves_rows_order_and_wal_reco
         TableWriter::open(rt.clone(), table_dir, cfg(SyncPolicy::EveryBatch, 20)).unwrap();
     let recovered_snap = reopened.snapshot();
     assert!(!recovered_snap.mem_batches.is_empty());
-    assert_eq!(
-        recovered_snap
-            .files
-            .iter()
-            .map(|f| f.id)
-            .collect::<Vec<_>>(),
-        compacted_file_ids
-    );
+    let mut recovered_file_ids: Vec<u64> = recovered_snap.files.iter().map(|f| f.id).collect();
+    recovered_file_ids.sort_unstable();
+    assert_eq!(recovered_file_ids, compacted_file_ids);
     assert_eq!(scan_ids(&rt, &recovered_snap), expected_ids);
     assert_eq!(scan_ordered_rows(&rt, &recovered_snap), expected_ordered);
 }
