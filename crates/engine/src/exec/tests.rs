@@ -1,12 +1,14 @@
 use std::sync::{
     Arc,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use arrow::array::Int64Array;
 use arrow::datatypes::{DataType, Field, Schema};
+use tokio::task::JoinSet;
 
 use super::*;
+use crate::physical::PhysicalPlan;
 
 fn test_runtime(threads: usize) -> Arc<StorageRuntime> {
     Arc::new(StorageRuntime::new(threads).unwrap())
@@ -23,25 +25,6 @@ fn drive_sync<S: Source, O: Operator, K: Sink>(
     let ctx = ExecContext::new(rt.clone());
     rt.handle()
         .block_on(drive_async(source, operators, sink, slots, &ctx, workers))
-}
-
-fn int_batch(values: &[i64]) -> RecordBatch {
-    let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
-    RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(values.to_vec()))]).unwrap()
-}
-
-fn collect_values(batches: &[RecordBatch]) -> Vec<i64> {
-    batches
-        .iter()
-        .flat_map(|b| {
-            b.column(0)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap()
-                .values()
-                .to_vec()
-        })
-        .collect()
 }
 
 struct CountingSource {
