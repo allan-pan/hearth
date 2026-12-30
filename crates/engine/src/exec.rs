@@ -25,6 +25,7 @@ mod project;
 mod result;
 mod scan;
 mod sort;
+mod spill;
 mod streaming_agg;
 mod streaming_asof;
 #[cfg(test)]
