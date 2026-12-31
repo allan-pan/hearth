@@ -57,6 +57,10 @@ impl JoinType {
         matches!(self, Self::Left | Self::Full)
     }
 
+    pub fn emits_unmatched_probe(self) -> bool {
+        matches!(self, Self::Left | Self::Full)
+    }
+
     pub fn emits_unmatched_build(self) -> bool {
         matches!(self, Self::Right | Self::Full)
     }
@@ -770,6 +774,11 @@ mod tests {
                 .map(|f| f.is_nullable())
                 .collect();
             assert_eq!(got, expected_nullability, "join_type={label}");
+            assert_eq!(
+                join_type.emits_unmatched_probe(),
+                matches!(join_type, JoinType::Left | JoinType::Full),
+                "join_type={label}"
+            );
             assert_eq!(
                 join_type.emits_unmatched_build(),
                 matches!(join_type, JoinType::Right | JoinType::Full),

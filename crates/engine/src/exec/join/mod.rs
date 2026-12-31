@@ -3,9 +3,11 @@
     expect(dead_code, reason = "hash join components wired in upcoming commits")
 )]
 
-use arrow::array::ArrayRef;
+use std::sync::Arc;
+
+use arrow::array::{ArrayRef, AsArray};
 use arrow::buffer::NullBuffer;
-use arrow::record_batch::RecordBatch;
+use arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use arrow::row::Rows;
 use rapidhash::v3::rapidhash_v3;
 
@@ -17,6 +19,9 @@ pub(crate) mod build;
 mod build_spill;
 #[cfg(test)]
 mod build_tests;
+pub(crate) mod probe;
+#[cfg(test)]
+mod probe_tests;
 pub(crate) mod runtime_filter;
 pub(crate) mod sync;
 pub(crate) mod table;
@@ -69,6 +74,23 @@ pub(crate) fn eval_join_keys(
     let valid = NullBuffer::union_many(arrays.iter().map(|a| a.nulls()))
         .filter(|nulls| nulls.null_count() > 0);
     Ok(EvaluatedKeys { arrays, valid })
+}
+
+pub(crate) fn compact_utf8_view(batch: RecordBatch) -> EngineResult<RecordBatch> {
+    let schema = batch.schema();
+    let columns: Vec<ArrayRef> = batch
+        .columns()
+        .iter()
+        .map(|col| match col.as_string_view_opt() {
+            Some(sv) => Arc::new(sv.gc()) as ArrayRef,
+            None => col.clone(),
+        })
+        .collect();
+    Ok(RecordBatch::try_new_with_options(
+        schema,
+        columns,
+        &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+    )?)
 }
 
 #[cfg(test)]

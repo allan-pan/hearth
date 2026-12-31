@@ -51,7 +51,7 @@ pub use streaming_asof::{
     AsofInputOp, AsofScanInput, StreamingAsofConfig, StreamingAsofMode, StreamingAsofSource,
 };
 
-const DEFAULT_BATCH_SIZE: usize = 8_192;
+pub(crate) const DEFAULT_BATCH_SIZE: usize = 8_192;
 
 #[derive(Clone)]
 pub struct ExecContext {

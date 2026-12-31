@@ -2,10 +2,10 @@ use std::fmt;
 use std::mem::size_of;
 use std::sync::{Arc, Mutex};
 
-use arrow::array::{ArrayRef, AsArray, BooleanArray, UInt32Array};
+use arrow::array::{BooleanArray, UInt32Array};
 use arrow::compute::{concat_batches, filter_record_batch, take_record_batch};
 use arrow::datatypes::{DataType, SchemaRef};
-use arrow::record_batch::{RecordBatch, RecordBatchOptions};
+use arrow::record_batch::RecordBatch;
 use storage::runtime::StorageRuntime;
 use tokio::task::JoinSet;
 
@@ -18,7 +18,9 @@ use crate::exec::join::runtime_filter::{
     KeyMinMax, MinMaxAccumulator, RuntimeFilters, SplitBlockBloom,
 };
 use crate::exec::join::table::PartitionHashTable;
-use crate::exec::join::{NUM_PARTITIONS, eval_join_keys, hash_key, partition_of};
+use crate::exec::join::{
+    NUM_PARTITIONS, compact_utf8_view, eval_join_keys, hash_key, partition_of,
+};
 use crate::exec::spill::{SpillDir, SpillFile};
 use crate::exec::{ExecContext, Sink, SinkResult};
 use crate::expr::Expr;
@@ -524,23 +526,6 @@ impl fmt::Display for HashBuildSink {
         }
         write!(f, "]")
     }
-}
-
-fn compact_utf8_view(batch: RecordBatch) -> EngineResult<RecordBatch> {
-    let schema = batch.schema();
-    let columns: Vec<ArrayRef> = batch
-        .columns()
-        .iter()
-        .map(|col| match col.as_string_view_opt() {
-            Some(sv) => Arc::new(sv.gc()) as ArrayRef,
-            None => col.clone(),
-        })
-        .collect();
-    Ok(RecordBatch::try_new_with_options(
-        schema,
-        columns,
-        &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
-    )?)
 }
 
 fn concat_or_pop(schema: &SchemaRef, batches: &mut Vec<RecordBatch>) -> EngineResult<RecordBatch> {
