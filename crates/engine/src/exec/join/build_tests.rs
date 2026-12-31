@@ -816,21 +816,34 @@ fn finalize_spill_before_build_evicts_null_keys_when_largest() {
 #[test]
 fn all_null_outer_build_spills_in_finalize_when_combine_exceeds_limit() {
     let spill_root = tempfile::tempdir().unwrap();
-    let payload = "m".repeat(100);
-    // 100 rows per worker (~12.4 KiB) stays under the 16 KiB per-worker staging cap during sink,
-    // so combine merges 8 workers (~99 KiB) synchronously and finalize must spill null_keys.
-    let rows: Vec<_> = (0..100).map(|_| (None, Some(payload.as_str()))).collect();
-    let batch = kv_batch(&rows);
-    let worker_batches: Vec<Vec<RecordBatch>> = (0..8).map(|_| vec![batch.clone()]).collect();
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true)]));
+    // Under a 64 KiB limit with 4 workers, each worker's staging cap is 4 KiB.
+    // Batch 1 (1,600 nulls per worker -> ~12.8 KiB each) flushes ~51.2 KiB into global null_keys
+    // without exceeding 64 KiB during sink; batch 2 (420 nulls per worker -> ~3.4 KiB each) stays
+    // under the 4 KiB staging cap during sink, then combine pushes global null_keys to ~65 KiB so
+    // finalize must spill it.
+    let batch1 = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(Int64Array::from(vec![None; 1_600]))],
+    )
+    .unwrap();
+    let batch2 = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(Int64Array::from(vec![None; 420]))],
+    )
+    .unwrap();
+    let worker_batches: Vec<Vec<RecordBatch>> = (0..4)
+        .map(|_| vec![batch1.clone(), batch2.clone()])
+        .collect();
 
-    let ctx = bounded_ctx(8, 64 * 1024, spill_root.path().to_path_buf(), true);
-    let sink = HashBuildSink::new(kv_schema(), vec![col(0, "k")], JoinType::Right).unwrap();
+    let ctx = bounded_ctx(4, 64 * 1024, spill_root.path().to_path_buf(), true);
+    let sink = HashBuildSink::new(schema, vec![col(0, "k")], JoinType::Right).unwrap();
     let state = run_build(sink, worker_batches, &ctx);
 
     assert!(!state.has_spilled());
     assert!(matches!(state.null_keys, BuildNullKeys::Spilled(_)));
     assert!(matches!(state.runtime_filters, Some(RuntimeFilters::Empty)));
-    assert_eq!(read_all_null_key_rows(&state, &ctx.runtime), 800);
+    assert_eq!(read_all_null_key_rows(&state, &ctx.runtime), 8_080);
 }
 
 #[test]

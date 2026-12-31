@@ -24,7 +24,6 @@ use crate::exec::{ExecContext, Sink, SinkResult};
 use crate::expr::Expr;
 use crate::logical::JoinType;
 
-const MIN_STAGING_BYTE_CAP: usize = 16 * 1024;
 const MAX_STAGING_BYTE_CAP: usize = 2 * 1024 * 1024;
 
 pub(crate) enum BuildPartition {
@@ -268,10 +267,9 @@ impl Sink for HashBuildSink {
             Vec::new()
         };
         let workers = worker_count.max(1);
-        let staging_byte_cap = ctx.memory_limit.map(|limit| {
-            (limit / (4usize.saturating_mul(workers)))
-                .clamp(MIN_STAGING_BYTE_CAP, MAX_STAGING_BYTE_CAP)
-        });
+        let staging_byte_cap = ctx
+            .memory_limit
+            .map(|limit| (limit / (4usize.saturating_mul(workers))).min(MAX_STAGING_BYTE_CAP));
         Ok(BuildGlobal {
             pool: BuildSpillPool::new(
                 self.right_schema.clone(),

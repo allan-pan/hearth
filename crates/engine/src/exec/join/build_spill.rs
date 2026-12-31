@@ -12,11 +12,10 @@ use crate::exec::join::NUM_PARTITIONS;
 use crate::exec::join::build::{BuildNullKeys, BuildPartition};
 use crate::exec::join::runtime_filter::SplitBlockBloom;
 use crate::exec::join::table::PartitionHashTable;
-use crate::exec::spill::{MemoryTracker, SpillDir, SpillFile, SpillWriter};
+use crate::exec::spill::{MemoryTracker, SPILL_IO_BUFFER_BYTES, SpillDir, SpillFile, SpillWriter};
 
 pub(super) const SCATTER_FLUSH_ROWS: usize = 1_024;
-const SPILL_WRITE_CHUNK_BYTES: usize = 64 * 1024;
-const SPILL_WRITE_CHUNK_ROWS: usize = 4_096;
+const SPILL_WRITE_CHUNK_BYTES: usize = SPILL_IO_BUFFER_BYTES;
 
 #[derive(Default)]
 pub(super) struct BatchBuffer {
@@ -50,7 +49,7 @@ impl BatchBuffer {
     }
 
     fn should_write_spill(&self) -> bool {
-        self.bytes >= SPILL_WRITE_CHUNK_BYTES || self.rows >= SPILL_WRITE_CHUNK_ROWS
+        self.bytes >= SPILL_WRITE_CHUNK_BYTES
     }
 
     fn take(&mut self) -> (Vec<RecordBatch>, usize) {
