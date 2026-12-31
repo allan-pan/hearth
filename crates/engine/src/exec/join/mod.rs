@@ -14,6 +14,7 @@ use crate::exec::eval;
 use crate::expr::Expr;
 
 pub(crate) mod build;
+mod build_spill;
 #[cfg(test)]
 mod build_tests;
 pub(crate) mod runtime_filter;

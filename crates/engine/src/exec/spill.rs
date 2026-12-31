@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use arrow::compute::concat_batches;
 use arrow::datatypes::SchemaRef;
 use arrow::ipc::reader::StreamReader;
 use arrow::ipc::writer::StreamWriter;
@@ -22,6 +23,7 @@ use tokio::task::JoinError;
 use crate::error::{EngineError, EngineResult};
 
 const SPILL_IO_BUFFER_BYTES: usize = 64 * 1024;
+const SPILL_COALESCE_MAX_BYTES: usize = 256 * 1024;
 static SPILL_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) struct SpillDir {
@@ -228,21 +230,54 @@ impl SpillWriter {
         batch: RecordBatch,
         runtime: &StorageRuntime,
     ) -> EngineResult<()> {
+        self.append_batches(vec![batch], runtime).await
+    }
+
+    pub(crate) async fn append_batches(
+        &mut self,
+        batches: Vec<RecordBatch>,
+        runtime: &StorageRuntime,
+    ) -> EngineResult<()> {
         let mut writer = self
             .inner
             .take()
             .ok_or_else(|| EngineError::Execution("spill writer failed or closed".to_string()))?;
-        if batch.num_rows() == 0 {
+        let non_empty: Vec<RecordBatch> =
+            batches.into_iter().filter(|b| b.num_rows() > 0).collect();
+        if non_empty.is_empty() {
             self.inner = Some(writer);
             return Ok(());
         }
-        let rows = batch.num_rows();
-        let bytes = batch.get_array_memory_size();
+        let rows: usize = non_empty.iter().map(RecordBatch::num_rows).sum();
+        let bytes: usize = non_empty
+            .iter()
+            .map(RecordBatch::get_array_memory_size)
+            .sum();
+        let schema = self.schema.clone();
 
         let writer = runtime
             .handle()
             .spawn_blocking(move || -> EngineResult<StreamWriter<BufWriter<File>>> {
-                writer.write(&batch)?;
+                let mut start = 0;
+                while start < non_empty.len() {
+                    let mut end = start + 1;
+                    let mut chunk_bytes = non_empty[start].get_array_memory_size();
+                    while end < non_empty.len() {
+                        let next_bytes = non_empty[end].get_array_memory_size();
+                        if chunk_bytes.saturating_add(next_bytes) > SPILL_COALESCE_MAX_BYTES {
+                            break;
+                        }
+                        chunk_bytes += next_bytes;
+                        end += 1;
+                    }
+                    if end - start == 1 {
+                        writer.write(&non_empty[start])?;
+                    } else {
+                        let combined = concat_batches(&schema, &non_empty[start..end])?;
+                        writer.write(&combined)?;
+                    }
+                    start = end;
+                }
                 Ok(writer)
             })
             .await
@@ -531,5 +566,70 @@ mod tests {
         bounded.release(110);
         assert_eq!(bounded.used(), 0);
         assert!(!bounded.is_over_limit());
+    }
+
+    #[test]
+    fn spill_writer_append_batches_coalesces_small_and_chunks_large_writes() {
+        let rt = test_runtime();
+        let root = tempfile::tempdir().unwrap();
+        let dir = Arc::new(SpillDir::new(Some(root.path())));
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+
+        let small_batches: Vec<RecordBatch> = (0..4i64)
+            .map(|i| {
+                RecordBatch::try_new(
+                    schema.clone(),
+                    vec![Arc::new(Int64Array::from(vec![i, i + 10]))],
+                )
+                .unwrap()
+            })
+            .collect();
+
+        // Each large batch is ~160 KiB (20,000 i64s), so 3 batches (~480 KiB) exceed the 256 KiB
+        // coalesce cap and split across multiple chunks while small adjacent batches coalesce.
+        let big_batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from(
+                (0..20_000i64).collect::<Vec<_>>(),
+            ))],
+        )
+        .unwrap();
+        let big_inputs = vec![big_batch.clone(), big_batch.clone(), big_batch.clone()];
+
+        let (small_out, big_out) = rt.handle().block_on(async {
+            let mut w1 = SpillWriter::create(dir.clone(), schema.clone(), &rt)
+                .await
+                .unwrap();
+            w1.append_batches(small_batches.clone(), &rt).await.unwrap();
+            let f1 = w1.finish(&rt).await.unwrap();
+            let mut r1 = SpillReader::open(&f1, &rt).await.unwrap();
+            let mut out1 = Vec::new();
+            while let Some(b) = r1.next_batch(&rt).await.unwrap() {
+                out1.push(b);
+            }
+
+            let mut w2 = SpillWriter::create(dir.clone(), schema.clone(), &rt)
+                .await
+                .unwrap();
+            w2.append_batches(big_inputs.clone(), &rt).await.unwrap();
+            let f2 = w2.finish(&rt).await.unwrap();
+            let mut r2 = SpillReader::open(&f2, &rt).await.unwrap();
+            let mut out2 = Vec::new();
+            while let Some(b) = r2.next_batch(&rt).await.unwrap() {
+                out2.push(b);
+            }
+            (out1, out2)
+        });
+
+        assert_eq!(small_out.len(), 1);
+        assert_eq!(
+            small_out[0],
+            concat_batches(&schema, &small_batches).unwrap()
+        );
+        assert_eq!(big_out.len(), 3);
+        assert_eq!(
+            concat_batches(&schema, &big_out).unwrap(),
+            concat_batches(&schema, &big_inputs).unwrap()
+        );
     }
 }

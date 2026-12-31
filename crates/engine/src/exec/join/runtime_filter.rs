@@ -296,6 +296,10 @@ impl SplitBlockBloom {
     }
 
     pub(crate) fn for_row_count(row_count: usize) -> Option<Self> {
+        Self::for_row_count_within(row_count, None)
+    }
+
+    pub(crate) fn for_row_count_within(row_count: usize, max_bytes: Option<usize>) -> Option<Self> {
         if row_count == 0 || row_count.saturating_mul(MIN_USEFUL_BITS_PER_KEY) > MAX_BLOOM_BYTES * 8
         {
             return None;
@@ -305,6 +309,9 @@ impl SplitBlockBloom {
             .checked_next_power_of_two()
             .unwrap_or(MAX_BLOOM_BYTES)
             .clamp(MIN_BLOOM_BYTES, MAX_BLOOM_BYTES);
+        if max_bytes.is_some_and(|limit| bytes > limit) {
+            return None;
+        }
         Some(Self::with_bytes(bytes))
     }
 
