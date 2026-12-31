@@ -56,6 +56,14 @@ impl JoinType {
     pub fn right_nullable(self) -> bool {
         matches!(self, Self::Left | Self::Full)
     }
+
+    pub fn emits_unmatched_build(self) -> bool {
+        matches!(self, Self::Right | Self::Full)
+    }
+
+    pub fn allows_probe_runtime_filter(self) -> bool {
+        matches!(self, Self::Inner | Self::Right)
+    }
 }
 
 impl fmt::Display for JoinType {
@@ -762,6 +770,16 @@ mod tests {
                 .map(|f| f.is_nullable())
                 .collect();
             assert_eq!(got, expected_nullability, "join_type={label}");
+            assert_eq!(
+                join_type.emits_unmatched_build(),
+                matches!(join_type, JoinType::Right | JoinType::Full),
+                "join_type={label}"
+            );
+            assert_eq!(
+                join_type.allows_probe_runtime_filter(),
+                matches!(join_type, JoinType::Inner | JoinType::Right),
+                "join_type={label}"
+            );
             assert_eq!(
                 plan.to_string(),
                 format!("Join: {label}, on [#0 id = #1 bid]\n  Scan: people\n  Scan: quotes\n")

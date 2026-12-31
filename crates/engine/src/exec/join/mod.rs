@@ -13,6 +13,9 @@ use crate::error::EngineResult;
 use crate::exec::eval;
 use crate::expr::Expr;
 
+pub(crate) mod build;
+#[cfg(test)]
+mod build_tests;
 pub(crate) mod runtime_filter;
 pub(crate) mod sync;
 pub(crate) mod table;
