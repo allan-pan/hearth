@@ -21,7 +21,7 @@ use crate::exec::join::runtime_filter::{
 use crate::exec::join::table::PartitionHashTable;
 use crate::exec::join::{
     BatchBuffer, NUM_PARTITIONS, compact_utf8_view, concat_or_pop, eval_join_keys, hash_key,
-    partition_of, take_partition_batch, worker_staging_byte_cap,
+    partition_of, schema_has_utf8_view, take_partition_batch, worker_staging_byte_cap,
 };
 use crate::exec::spill::{SpillDir, SpillFile};
 use crate::exec::{ExecContext, Sink, SinkResult};
@@ -124,10 +124,7 @@ impl HashBuildSink {
             .map(|expr| expr.data_type(&right_schema))
             .collect();
         let converter = build_converter(&key_types)?;
-        let has_utf8_view = right_schema
-            .fields()
-            .iter()
-            .any(|f| matches!(f.data_type(), DataType::Utf8View));
+        let has_utf8_view = schema_has_utf8_view(&right_schema);
         Ok(Self {
             right_schema,
             right_keys,

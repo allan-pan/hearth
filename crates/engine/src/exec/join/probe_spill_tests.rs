@@ -1,54 +1,18 @@
 use std::sync::Arc;
 
 use arrow::array::{Array, Int64Array};
-use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 
-use crate::error::{EngineError, EngineResult};
-use crate::exec::hash_table::build_converter;
-use crate::exec::join::build::{BuildPartition, HashBuildState};
+use crate::error::EngineError;
+use crate::exec::join::build::BuildPartition;
 use crate::exec::join::test_util::{
-    ALL_JOIN_TYPES, bounded_ctx, build_state_result, col, collect_kv_join_rows, kv_batch,
-    kv_schema, make_probe, run_probe_result, test_ctx,
+    ALL_JOIN_TYPES, JoinRun, bounded_ctx, col, collect_kv_join_rows, kv_batch, kv_schema,
+    partition_of_i64, run_join_result, test_ctx,
 };
-use crate::exec::join::{hash_key, partition_of};
-use crate::exec::{DEFAULT_BATCH_SIZE, ExecContext, LimitOp};
+use crate::exec::{DEFAULT_BATCH_SIZE, LimitOp};
 use crate::expr::{BinaryOp, Expr, ScalarValue};
 use crate::logical::JoinType;
-
-struct JoinRun<'a> {
-    left_schema: &'a SchemaRef,
-    right_schema: &'a SchemaRef,
-    left_keys: Vec<Expr>,
-    right_keys: Vec<Expr>,
-    join_type: JoinType,
-    filter: Option<Expr>,
-    limit: Option<LimitOp>,
-}
-
-fn run_join_result(
-    spec: JoinRun<'_>,
-    build_batches: Vec<Vec<RecordBatch>>,
-    probe_batches: Vec<Vec<RecordBatch>>,
-    ctx: &ExecContext,
-) -> EngineResult<(Arc<HashBuildState>, Vec<RecordBatch>)> {
-    let build = build_state_result(
-        spec.right_schema.clone(),
-        spec.right_keys,
-        spec.join_type,
-        build_batches,
-        ctx,
-    )?;
-    let op = make_probe(
-        spec.join_type,
-        spec.left_keys,
-        spec.filter,
-        spec.left_schema,
-        spec.right_schema,
-    );
-    let out = run_probe_result(op, build.clone(), probe_batches, spec.limit, ctx)?;
-    Ok((build, out))
-}
 
 #[test]
 fn spilled_join_matches_in_memory_baseline_across_all_join_types_and_residual_filter() {
@@ -58,8 +22,6 @@ fn spilled_join_matches_in_memory_baseline_across_all_join_types_and_residual_fi
     let payload_l = "L".repeat(48);
     let payload_r = "R".repeat(48);
 
-    // 4 workers * 400 build rows across 64 partitions (~120 KiB total -> spills under 64 KiB,
-    // while each individual partition stays ~3-5 KiB so single-chunk drain handles all of them).
     let mut build_batches = Vec::new();
     for w in 0..4usize {
         let mut rows = Vec::with_capacity(400);
@@ -166,10 +128,6 @@ fn empty_probe_partition_fast_paths_skip_inner_left_and_direct_stream_right_full
     let spill_root = tempfile::tempdir().unwrap();
     let payload = "B".repeat(96);
 
-    // 2,000 build rows all on key 100 (~240 KiB in one spilled partition > 64 KiB limit).
-    // Probe has only key 200, so key 100's partition has zero probe rows:
-    // - INNER/LEFT skip key 100 completely.
-    // - RIGHT/FULL direct-stream key 100 without building a hash table.
     let build_rows: Vec<_> = (0..2_000)
         .map(|_| (Some(100i64), Some(payload.as_str())))
         .collect();
@@ -222,9 +180,6 @@ fn spilled_drain_paginates_large_matches_residual_filter_and_unmatched_chunks() 
     ]));
     let spill_root = tempfile::tempdir().unwrap();
 
-    // Give key 1 600 rows (~32 KiB projected, making its partition the largest so largest-partition
-    // eviction is guaranteed to spill key 1 while staying well below the ~128 KiB DrainBudget).
-    // Spread 11,400 other build rows across keys 100..600 (~180 rows/partition).
     let mut bks = Vec::with_capacity(12_000);
     let mut bvs = Vec::with_capacity(12_000);
     for v in 0..600i64 {
@@ -248,11 +203,11 @@ fn spilled_drain_paginates_large_matches_residual_filter_and_unmatched_chunks() 
     let mut pvs = Vec::with_capacity(9_050);
     for _ in 0..50 {
         pks.push(1);
-        pvs.push(300); // matches build rows with rv < 300 -> 300 matches * 50 = 15,000 (> 8,192)
+        pvs.push(300);
     }
     for _ in 0..9_000 {
         pks.push(1);
-        pvs.push(0); // fails rv < 0 for all 600 build rows -> 9,000 unmatched probe rows (> 8,192)
+        pvs.push(0);
     }
     let probe_batch = RecordBatch::try_new(
         schema.clone(),
@@ -263,7 +218,6 @@ fn spilled_drain_paginates_large_matches_residual_filter_and_unmatched_chunks() 
     )
     .unwrap();
 
-    // Residual: rv < lv (col 3 < col 1)
     let residual = Expr::Binary {
         left: Box::new(col(3, "v")),
         op: BinaryOp::Lt,
@@ -288,11 +242,7 @@ fn spilled_drain_paginates_large_matches_residual_filter_and_unmatched_chunks() 
         )
         .unwrap();
         assert!(build.has_spilled());
-        let key1_rows = build
-            .converter
-            .convert_columns(&[Arc::new(Int64Array::from(vec![1i64]))])
-            .unwrap();
-        let key1_part = partition_of(hash_key(key1_rows.row(0).as_ref()));
+        let key1_part = partition_of_i64(1);
         assert!(
             matches!(build.partitions[key1_part], BuildPartition::Spilled(_)),
             "key 1 partition must be spilled to exercise SpilledPartitionDrain pagination"
@@ -315,7 +265,6 @@ fn spilled_drain_paginates_large_matches_residual_filter_and_unmatched_chunks() 
         }
         assert_eq!(matched, 15_000, "join_type={join_type}");
         assert_eq!(unmatched_l, 9_000, "join_type={join_type}");
-        // Key 1 has 300 unmatched build rows (rv 300..600) + 11,400 build-only rows = 11,700.
         assert_eq!(
             unmatched_r,
             if join_type.emits_unmatched_build() {
@@ -342,7 +291,6 @@ fn spilled_join_with_expression_keys_and_limit_cancellation_without_deadlock() {
         .map(|i| (Some(i + 10), Some(payload.as_str())))
         .collect();
 
-    // Join on lk + 1 = rk + 11 (computed keys on both sides; lk = i + 10 matches rk = i).
     let left_key = Expr::Binary {
         left: Box::new(col(0, "lk")),
         op: BinaryOp::Add,
@@ -385,7 +333,6 @@ fn spilled_join_with_expression_keys_and_limit_cancellation_without_deadlock() {
         800
     );
 
-    // Early Limit termination during spilled Full join cancels barrier & DrainBudget cleanly.
     let (build_limited, limited_out) = run_join_result(
         JoinRun {
             left_schema: &left_schema,
@@ -412,13 +359,11 @@ fn spilled_join_with_expression_keys_and_limit_cancellation_without_deadlock() {
 }
 
 #[test]
-fn oversized_spilled_partition_and_zero_memory_limit_return_errors() {
+fn zero_memory_limit_returns_execution_error() {
     let left_schema = kv_schema("lk", "lv");
     let right_schema = kv_schema("rk", "rv");
     let spill_root = tempfile::tempdir().unwrap();
-    let payload = "S".repeat(96);
 
-    // Zero memory limit returns a clean error instead of panicking in DrainBudget.
     let zero_ctx = bounded_ctx(1, 0, spill_root.path().to_path_buf());
     let zero_res = run_join_result(
         JoinRun {
@@ -435,27 +380,6 @@ fn oversized_spilled_partition_and_zero_memory_limit_return_errors() {
         &zero_ctx,
     );
     assert!(matches!(zero_res, Err(EngineError::Execution(_))));
-
-    // Single hot key 42 with 2,000 build rows (~240 KiB > 64 KiB limit) AND a matching probe row.
-    let build_rows: Vec<_> = (0..2_000)
-        .map(|_| (Some(42i64), Some(payload.as_str())))
-        .collect();
-    let bounded = bounded_ctx(2, 64 * 1024, spill_root.path().to_path_buf());
-    let res = run_join_result(
-        JoinRun {
-            left_schema: &left_schema,
-            right_schema: &right_schema,
-            left_keys: vec![col(0, "lk")],
-            right_keys: vec![col(0, "rk")],
-            join_type: JoinType::Inner,
-            filter: None,
-            limit: None,
-        },
-        vec![vec![kv_batch(&right_schema, &build_rows)]],
-        vec![vec![kv_batch(&left_schema, &[(Some(42), Some("p"))])]],
-        &bounded,
-    );
-    assert!(matches!(res, Err(EngineError::NotSupported(_))));
 }
 
 #[test]
@@ -466,11 +390,6 @@ fn spilled_partition_between_half_and_full_memory_limit_drains_without_error() {
     let payload_r = "H".repeat(96);
     let payload_l = "P".repeat(16);
 
-    // Key 1 has 550 rows (~90 KiB projected table bytes, ~70% of the 128 KiB limit), while
-    // keys 100..500 contribute ~60 KiB spread across other partitions. Mix key 1 with other keys
-    // in each worker batch so StringView scatter compacts cleanly. Build must reserve the full
-    // ~90 KiB drain headroom (evicting enough resident partitions) so Phase 2 drains key 1 in a
-    // single chunk instead of returning NotSupported.
     let mut worker0 = Vec::with_capacity(475);
     let mut worker1 = Vec::with_capacity(475);
     for _ in 0..275 {
@@ -562,17 +481,10 @@ fn parallel_drain_paces_concurrent_spilled_partitions_under_drain_budget_content
     let payload_r = "C".repeat(96);
     let payload_l = "Q".repeat(16);
 
-    // Pick 8 keys guaranteed to land in distinct partitions, 300 rows each (~48 KiB projected per
-    // partition). Under a 128 KiB limit with 4 workers, at most 2 spilled partitions fit in
-    // DrainBudget at once so workers must wait for permits while draining in parallel.
-    let converter = build_converter(&[DataType::Int64]).unwrap();
     let mut distinct_keys = Vec::with_capacity(8);
     let mut used_parts = [false; 64];
     for candidate in 0..1_000i64 {
-        let rows = converter
-            .convert_columns(&[Arc::new(Int64Array::from(vec![candidate]))])
-            .unwrap();
-        let part = partition_of(hash_key(rows.row(0).as_ref()));
+        let part = partition_of_i64(candidate);
         if !used_parts[part] {
             used_parts[part] = true;
             distinct_keys.push(candidate);

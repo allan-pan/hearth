@@ -9,14 +9,15 @@ use storage::runtime::StorageRuntime;
 
 use crate::error::{EngineError, EngineResult};
 use crate::exec::join::build::{BuildNullKeys, BuildPartition, HashBuildState};
+use crate::exec::join::probe_drain::SpilledPartitionDrain;
 use crate::exec::join::probe_materialize::{
     ProbeOutputSpec, ProbeScratch, pad_left_nulls, pad_right_nulls, slice_next_chunk,
 };
-use crate::exec::join::probe_spill::{
-    ProbeSpillGlobal, ProbeSpillLocal, SpillFileStream, SpilledPartitionDrain,
-};
+use crate::exec::join::probe_spill::{ProbeSpillGlobal, ProbeSpillLocal, SpillFileStream};
 use crate::exec::join::sync::{BarrierOutcome, CancelableBarrier};
-use crate::exec::join::{NUM_PARTITIONS, eval_join_keys, hash_key, partition_of};
+use crate::exec::join::{
+    NUM_PARTITIONS, eval_join_keys, hash_key, partition_of, schema_has_utf8_view,
+};
 use crate::exec::{DEFAULT_BATCH_SIZE, ExecContext, FlushResult, OperatorResult, SlotId};
 use crate::expr::Expr;
 use crate::logical::{JoinType, join_filter_schema, join_schema};
@@ -51,14 +52,8 @@ impl HashProbeOp {
             .iter()
             .map(|expr| expr.data_type(&left_schema))
             .collect();
-        let left_has_utf8_view = left_schema
-            .fields()
-            .iter()
-            .any(|f| matches!(f.data_type(), DataType::Utf8View));
-        let output_has_utf8_view = output_schema
-            .fields()
-            .iter()
-            .any(|f| matches!(f.data_type(), DataType::Utf8View));
+        let left_has_utf8_view = schema_has_utf8_view(&left_schema);
+        let output_has_utf8_view = schema_has_utf8_view(&output_schema);
         Ok(Self {
             build_slot,
             join_type,
@@ -153,7 +148,7 @@ impl HashProbeOp {
     pub(crate) fn init_local(&self, global: &ProbeGlobal) -> ProbeLocal {
         ProbeLocal {
             part_probes: Box::new(std::array::from_fn(|_| Vec::new())),
-            probe_matched: Vec::new(),
+            matched_or_spilled: Vec::new(),
             scratch: ProbeScratch::default(),
             empty_build_offset: 0,
             active: None,
@@ -208,7 +203,11 @@ impl HashProbeOp {
         if !self.join_type.emits_unmatched_probe() {
             return Ok(OperatorResult::NeedMoreInput(None));
         }
-        let slice = slice_next_chunk(input, &mut local.empty_build_offset);
+        let slice = slice_next_chunk(
+            input,
+            &mut local.empty_build_offset,
+            self.left_has_utf8_view,
+        )?;
         let out = pad_right_nulls(
             slice.columns().to_vec(),
             slice.num_rows(),
@@ -235,8 +234,8 @@ impl HashProbeOp {
             probes.clear();
         }
         if emits_unmatched_probe {
-            local.probe_matched.clear();
-            local.probe_matched.resize(num_rows, false);
+            local.matched_or_spilled.clear();
+            local.matched_or_spilled.resize(num_rows, false);
         }
 
         let keys = eval_join_keys(input, &self.left_keys)?;
@@ -266,9 +265,8 @@ impl HashProbeOp {
                         .expect("spill local exists when build has spilled");
                     spill_local.push_row(part_id, row_idx as u32);
                     has_spilled_rows = true;
-                    // Defer unmatched-probe emission for spilled-target rows to Phase 2 drain.
                     if emits_unmatched_probe {
-                        local.probe_matched[row_idx] = true;
+                        local.matched_or_spilled[row_idx] = true;
                     }
                 }
             }
@@ -368,8 +366,10 @@ impl HashProbeOp {
                 table.batch(),
                 &local.scratch.left_indices,
                 &local.scratch.right_indices,
-                emits_unmatched_probe.then_some(local.probe_matched.as_mut_slice()),
-                |build_row| {
+                |probe_row, build_row| {
+                    if emits_unmatched_probe {
+                        local.matched_or_spilled[probe_row as usize] = true;
+                    }
                     if emits_unmatched_build {
                         table.mark_matched(build_row);
                     }
@@ -387,7 +387,7 @@ impl HashProbeOp {
             && cursor.unmatched_cursor < cursor.num_rows
             && let Some(batch) = global.spec.emit_unmatched_probe_chunk(
                 input,
-                &local.probe_matched,
+                |row| local.matched_or_spilled[row],
                 &mut cursor.unmatched_cursor,
                 DEFAULT_BATCH_SIZE - pending_rows,
                 &mut local.scratch.unmatched_indices,
@@ -476,8 +476,6 @@ impl HashProbeOp {
                                     .expect("spill state exists when build has spilled");
                                 match spill.probe_file(task_id) {
                                     None => {
-                                        // Empty-probe-partition fast paths: skip for INNER/LEFT,
-                                        // direct-stream build spill file for RIGHT/FULL.
                                         if self.join_type.emits_unmatched_build()
                                             && spilled_build.file.row_count() > 0
                                         {
@@ -491,11 +489,12 @@ impl HashProbeOp {
                                     }
                                     Some(probe_file) => {
                                         let Some(drain) = SpilledPartitionDrain::open(
+                                            task_id,
                                             spilled_build,
                                             probe_file,
                                             &global.build,
                                             spill,
-                                            self.join_type.emits_unmatched_build(),
+                                            self.join_type,
                                             &global.cancelled,
                                         )
                                         .await?
@@ -560,12 +559,16 @@ impl HashProbeOp {
                     }
                 }
                 FlushState::SpilledPartition(drain) => {
+                    let spill = global
+                        .spill
+                        .as_ref()
+                        .expect("spill state exists when draining spilled partition");
                     match drain
                         .next_batch(
                             &global.spec,
                             &global.build,
+                            spill,
                             &mut local.scratch,
-                            &global.runtime,
                             &global.cancelled,
                         )
                         .await?
@@ -576,7 +579,11 @@ impl HashProbeOp {
                 }
                 FlushState::NullKeys(drain) => {
                     match drain
-                        .next_chunk(&global.build.null_keys, &global.runtime)
+                        .next_chunk(
+                            &global.build.null_keys,
+                            &global.build.right_schema,
+                            &global.runtime,
+                        )
                         .await?
                     {
                         Some(slice) => {
@@ -672,6 +679,7 @@ impl NullKeysDrain {
     async fn next_chunk(
         &mut self,
         null_keys: &BuildNullKeys,
+        right_schema: &SchemaRef,
         runtime: &StorageRuntime,
     ) -> EngineResult<Option<RecordBatch>> {
         match (self, null_keys) {
@@ -682,6 +690,7 @@ impl NullKeysDrain {
                 },
                 BuildNullKeys::Resident(batches),
             ) => {
+                let has_utf8_view = schema_has_utf8_view(right_schema);
                 while *batch_idx < batches.len() {
                     let batch = &batches[*batch_idx];
                     if *row_offset >= batch.num_rows() {
@@ -689,7 +698,7 @@ impl NullKeysDrain {
                         *row_offset = 0;
                         continue;
                     }
-                    let slice = slice_next_chunk(batch, row_offset);
+                    let slice = slice_next_chunk(batch, row_offset, has_utf8_view)?;
                     if *row_offset >= batch.num_rows() {
                         *batch_idx += 1;
                         *row_offset = 0;
@@ -716,7 +725,7 @@ enum FlushState {
 
 pub struct ProbeLocal {
     part_probes: Box<[Vec<ProbeEntry>; NUM_PARTITIONS]>,
-    probe_matched: Vec<bool>,
+    matched_or_spilled: Vec<bool>,
     scratch: ProbeScratch,
     empty_build_offset: usize,
     active: Option<ResidentProbeCursor>,
@@ -730,7 +739,7 @@ impl ProbeLocal {
         for probes in self.part_probes.iter_mut() {
             *probes = Vec::new();
         }
-        self.probe_matched = Vec::new();
+        self.matched_or_spilled = Vec::new();
         self.scratch.release();
     }
 }

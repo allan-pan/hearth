@@ -24,7 +24,7 @@ use tokio::task::JoinError;
 use crate::error::{EngineError, EngineResult};
 
 pub(crate) const SPILL_IO_BUFFER_BYTES: usize = 64 * 1024;
-const SPILL_COALESCE_MAX_BYTES: usize = SPILL_IO_BUFFER_BYTES * 4;
+pub(crate) const SPILL_COALESCE_MAX_BYTES: usize = SPILL_IO_BUFFER_BYTES * 4;
 static SPILL_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) struct SpillDir {

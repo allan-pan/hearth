@@ -8,8 +8,10 @@ use arrow::record_batch::RecordBatch;
 use storage::runtime::StorageRuntime;
 
 use crate::error::EngineResult;
+use crate::exec::hash_table::build_converter;
 use crate::exec::join::build::{HashBuildSink, HashBuildState};
 use crate::exec::join::probe::{HashProbeOp, ProbeGlobal, ProbeLocal};
+use crate::exec::join::{hash_key, partition_of};
 use crate::exec::{
     CollectSink, ExecContext, FlushResult, LimitOp, Operator, OperatorResult, PhysicalOperator,
     SlotId, SlotValue, Source, drive_async,
@@ -62,6 +64,48 @@ pub(super) fn col(index: usize, name: &str) -> Expr {
         index,
         name: name.to_string(),
     }
+}
+
+pub(super) fn partition_of_i64(key: i64) -> usize {
+    let converter = build_converter(&[DataType::Int64]).unwrap();
+    let rows = converter
+        .convert_columns(&[Arc::new(Int64Array::from(vec![key]))])
+        .unwrap();
+    partition_of(hash_key(rows.row(0).as_ref()))
+}
+
+pub(super) struct JoinRun<'a> {
+    pub(super) left_schema: &'a SchemaRef,
+    pub(super) right_schema: &'a SchemaRef,
+    pub(super) left_keys: Vec<Expr>,
+    pub(super) right_keys: Vec<Expr>,
+    pub(super) join_type: JoinType,
+    pub(super) filter: Option<Expr>,
+    pub(super) limit: Option<LimitOp>,
+}
+
+pub(super) fn run_join_result(
+    spec: JoinRun<'_>,
+    build_batches: Vec<Vec<RecordBatch>>,
+    probe_batches: Vec<Vec<RecordBatch>>,
+    ctx: &ExecContext,
+) -> EngineResult<(Arc<HashBuildState>, Vec<RecordBatch>)> {
+    let build = build_state_result(
+        spec.right_schema.clone(),
+        spec.right_keys,
+        spec.join_type,
+        build_batches,
+        ctx,
+    )?;
+    let op = make_probe(
+        spec.join_type,
+        spec.left_keys,
+        spec.filter,
+        spec.left_schema,
+        spec.right_schema,
+    );
+    let out = run_probe_result(op, build.clone(), probe_batches, spec.limit, ctx)?;
+    Ok((build, out))
 }
 
 pub(super) struct PerWorkerSource {

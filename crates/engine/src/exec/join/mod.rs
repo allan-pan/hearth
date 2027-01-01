@@ -8,7 +8,7 @@ use std::sync::Arc;
 use arrow::array::{ArrayRef, AsArray, UInt32Array};
 use arrow::buffer::NullBuffer;
 use arrow::compute::{concat_batches, take_record_batch};
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{DataType, Schema, SchemaRef};
 use arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use arrow::row::Rows;
 use rapidhash::v3::rapidhash_v3;
@@ -22,6 +22,9 @@ mod build_spill;
 #[cfg(test)]
 mod build_tests;
 pub(crate) mod probe;
+mod probe_drain;
+#[cfg(test)]
+mod probe_drain_tests;
 mod probe_materialize;
 mod probe_spill;
 #[cfg(test)]
@@ -97,6 +100,13 @@ pub(super) fn concat_or_pop(
         batches.clear();
         Ok(batch)
     }
+}
+
+pub(super) fn schema_has_utf8_view(schema: &Schema) -> bool {
+    schema
+        .fields()
+        .iter()
+        .any(|f| matches!(f.data_type(), DataType::Utf8View))
 }
 
 pub(super) fn take_partition_batch(

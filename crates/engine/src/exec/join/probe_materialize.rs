@@ -1,13 +1,13 @@
 use arrow::array::{Array, ArrayRef, AsArray, BooleanArray, UInt32Array, new_null_array};
-use arrow::compute::{concat_batches, filter_record_batch, take};
+use arrow::compute::{filter_record_batch, take};
 use arrow::datatypes::{Schema, SchemaRef};
 use arrow::record_batch::{RecordBatch, RecordBatchOptions};
 
 use crate::error::EngineResult;
 use crate::exec::DEFAULT_BATCH_SIZE;
 use crate::exec::eval::{ColumnarValue, evaluate};
-use crate::exec::join::compact_utf8_view;
 use crate::exec::join::table::PartitionHashTable;
+use crate::exec::join::{compact_utf8_view, concat_or_pop};
 use crate::expr::Expr;
 use crate::logical::JoinType;
 
@@ -52,8 +52,7 @@ impl ProbeOutputSpec {
         build_batch: &RecordBatch,
         left_indices: &[u32],
         right_indices: &[u32],
-        probe_matched: Option<&mut [bool]>,
-        on_build_match: impl FnMut(u32),
+        on_match: impl FnMut(u32, u32),
     ) -> EngineResult<Option<RecordBatch>> {
         let count = left_indices.len();
         debug_assert_eq!(count, right_indices.len());
@@ -79,13 +78,7 @@ impl ProbeOutputSpec {
             Some(expr) => eval_residual_filter(expr, &candidate)?,
         };
 
-        mark_matches(
-            &selection,
-            left_indices,
-            right_indices,
-            probe_matched,
-            on_build_match,
-        );
+        mark_matches(&selection, left_indices, right_indices, on_match);
 
         let surviving = match selection {
             MatchSelection::None => return Ok(None),
@@ -103,7 +96,7 @@ impl ProbeOutputSpec {
     pub(super) fn emit_unmatched_probe_chunk(
         &self,
         probe_batch: &RecordBatch,
-        probe_matched: &[bool],
+        is_matched: impl Fn(usize) -> bool,
         unmatched_cursor: &mut usize,
         budget: usize,
         scratch: &mut Vec<u32>,
@@ -113,7 +106,7 @@ impl ProbeOutputSpec {
         while *unmatched_cursor < num_rows && scratch.len() < budget {
             let row = *unmatched_cursor;
             *unmatched_cursor += 1;
-            if !probe_matched[row] {
+            if !is_matched(row) {
                 scratch.push(row as u32);
             }
         }
@@ -129,6 +122,14 @@ impl ProbeOutputSpec {
         )?))
     }
 
+    pub(super) fn maybe_compact(&self, batch: RecordBatch) -> EngineResult<RecordBatch> {
+        if self.output_has_utf8_view {
+            compact_utf8_view(batch)
+        } else {
+            Ok(batch)
+        }
+    }
+
     pub(super) fn emit_unmatched_build_chunk(
         &self,
         table: &PartitionHashTable,
@@ -140,28 +141,24 @@ impl ProbeOutputSpec {
             return Ok(None);
         }
         let right_cols = take_columns(table.batch(), scratch)?;
-        Ok(Some(pad_left_nulls(
+        let out = pad_left_nulls(
             &self.left_schema,
             right_cols,
             scratch.len(),
             &self.output_schema,
-        )?))
+        )?;
+        Ok(Some(self.maybe_compact(out)?))
     }
 
     pub(super) fn combine_pending(
         &self,
         mut pending: Vec<RecordBatch>,
     ) -> EngineResult<Option<RecordBatch>> {
-        let batch = match pending.len() {
-            0 => return Ok(None),
-            1 => pending.pop().unwrap(),
-            _ => concat_batches(&self.output_schema, pending.iter())?,
-        };
-        if self.output_has_utf8_view {
-            Ok(Some(compact_utf8_view(batch)?))
-        } else {
-            Ok(Some(batch))
+        if pending.is_empty() {
+            return Ok(None);
         }
+        let batch = concat_or_pop(&self.output_schema, &mut pending)?;
+        Ok(Some(self.maybe_compact(batch)?))
     }
 }
 
@@ -199,44 +196,43 @@ fn mark_matches(
     selection: &MatchSelection,
     left_indices: &[u32],
     right_indices: &[u32],
-    mut probe_matched: Option<&mut [bool]>,
-    mut on_build_match: impl FnMut(u32),
+    mut on_match: impl FnMut(u32, u32),
 ) {
     match selection {
         MatchSelection::None => {}
         MatchSelection::All => {
-            for &build_row in right_indices {
-                on_build_match(build_row);
-            }
-            if let Some(matched) = probe_matched.as_deref_mut() {
-                for &probe_row in left_indices {
-                    matched[probe_row as usize] = true;
-                }
+            for (&probe_row, &build_row) in left_indices.iter().zip(right_indices) {
+                on_match(probe_row, build_row);
             }
         }
         MatchSelection::Mask(mask) => {
             for k in 0..left_indices.len() {
                 if mask.is_valid(k) && mask.value(k) {
-                    on_build_match(right_indices[k]);
-                    if let Some(matched) = probe_matched.as_deref_mut() {
-                        matched[left_indices[k] as usize] = true;
-                    }
+                    on_match(left_indices[k], right_indices[k]);
                 }
             }
         }
     }
 }
 
-pub(super) fn slice_next_chunk(batch: &RecordBatch, offset: &mut usize) -> RecordBatch {
+pub(super) fn slice_next_chunk(
+    batch: &RecordBatch,
+    offset: &mut usize,
+    has_utf8_view: bool,
+) -> EngineResult<RecordBatch> {
     let num_rows = batch.num_rows();
     let len = DEFAULT_BATCH_SIZE.min(num_rows - *offset);
-    let slice = if *offset == 0 && len == num_rows {
-        batch.clone()
-    } else {
-        batch.slice(*offset, len)
-    };
+    if *offset == 0 && len == num_rows {
+        *offset = num_rows;
+        return Ok(batch.clone());
+    }
+    let slice = batch.slice(*offset, len);
     *offset += len;
-    slice
+    if has_utf8_view {
+        compact_utf8_view(slice)
+    } else {
+        Ok(slice)
+    }
 }
 
 fn take_columns(batch: &RecordBatch, indices: &[u32]) -> EngineResult<Vec<ArrayRef>> {

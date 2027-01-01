@@ -3,18 +3,14 @@ use std::sync::{Arc, OnceLock};
 
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
-use arrow::row::Rows;
 use storage::runtime::StorageRuntime;
 use tokio::task::JoinSet;
 
 use crate::error::{EngineError, EngineResult};
-use crate::exec::DEFAULT_BATCH_SIZE;
-use crate::exec::join::build::{HashBuildState, SpilledBuild};
-use crate::exec::join::probe_materialize::{ProbeOutputSpec, ProbeScratch, slice_next_chunk};
-use crate::exec::join::sync::{DrainBudget, DrainPermit};
-use crate::exec::join::table::PartitionHashTable;
+use crate::exec::join::probe_materialize::slice_next_chunk;
+use crate::exec::join::sync::DrainBudget;
 use crate::exec::join::{
-    BatchBuffer, NUM_PARTITIONS, concat_or_pop, eval_join_keys, hash_key, take_partition_batch,
+    BatchBuffer, NUM_PARTITIONS, schema_has_utf8_view, take_partition_batch,
     worker_staging_byte_cap,
 };
 use crate::exec::spill::{
@@ -48,6 +44,14 @@ impl ProbeSpillGlobal {
             spill_dir,
             runtime,
         }
+    }
+
+    pub(super) fn drain_budget(&self) -> &DrainBudget {
+        &self.drain_budget
+    }
+
+    pub(super) fn runtime(&self) -> &StorageRuntime {
+        &self.runtime
     }
 
     pub(super) fn cancel(&self) {
@@ -230,14 +234,17 @@ pub(super) struct SpillFileStream {
     reader: SpillReader,
     current: Option<RecordBatch>,
     row_offset: usize,
+    has_utf8_view: bool,
 }
 
 impl SpillFileStream {
     pub(super) async fn open(file: &SpillFile, runtime: &StorageRuntime) -> EngineResult<Self> {
+        let has_utf8_view = schema_has_utf8_view(file.schema());
         Ok(Self {
             reader: SpillReader::open(file, runtime).await?,
             current: None,
             row_offset: 0,
+            has_utf8_view,
         })
     }
 
@@ -249,7 +256,7 @@ impl SpillFileStream {
             if let Some(batch) = self.current.as_ref()
                 && self.row_offset < batch.num_rows()
             {
-                let slice = slice_next_chunk(batch, &mut self.row_offset);
+                let slice = slice_next_chunk(batch, &mut self.row_offset, self.has_utf8_view)?;
                 if self.row_offset >= batch.num_rows() {
                     self.current = None;
                     self.row_offset = 0;
@@ -263,282 +270,6 @@ impl SpillFileStream {
                 }
                 Some(_) => {}
                 None => return Ok(None),
-            }
-        }
-    }
-}
-
-struct SingleTableProbeBatch {
-    batch: RecordBatch,
-    key_rows: Rows,
-    row_idx: usize,
-    active_chain: Option<(u64, u32)>,
-    probe_matched: Vec<bool>,
-    unmatched_cursor: usize,
-}
-
-impl SingleTableProbeBatch {
-    fn new(
-        batch: RecordBatch,
-        spec: &ProbeOutputSpec,
-        build: &HashBuildState,
-        track_probe_matches: bool,
-    ) -> EngineResult<Self> {
-        let keys = eval_join_keys(&batch, &spec.left_keys)?;
-        debug_assert!(
-            keys.all_valid(),
-            "spilled probe partition must not contain null keys"
-        );
-        let key_rows = build.converter.convert_columns(&keys.arrays)?;
-        let probe_matched = if track_probe_matches {
-            vec![false; batch.num_rows()]
-        } else {
-            Vec::new()
-        };
-        Ok(Self {
-            batch,
-            key_rows,
-            row_idx: 0,
-            active_chain: None,
-            probe_matched,
-            unmatched_cursor: 0,
-        })
-    }
-
-    fn is_done(&self, emit_unmatched_probe: bool) -> bool {
-        let num_rows = self.batch.num_rows();
-        self.row_idx >= num_rows && (!emit_unmatched_probe || self.unmatched_cursor >= num_rows)
-    }
-
-    fn step_probe(
-        &mut self,
-        table: &mut PartitionHashTable,
-        spec: &ProbeOutputSpec,
-        scratch: &mut ProbeScratch,
-        cancelled: &AtomicBool,
-    ) -> EngineResult<Option<RecordBatch>> {
-        let emits_unmatched_probe = spec.join_type.emits_unmatched_probe();
-        let emits_unmatched_build = spec.join_type.emits_unmatched_build();
-        let part_stop_rows = spec.part_stop_rows();
-        let num_rows = self.batch.num_rows();
-        let mut pending = Vec::new();
-        let mut pending_rows = 0usize;
-
-        while self.row_idx < num_rows && pending_rows < part_stop_rows {
-            if cancelled.load(Ordering::Acquire) {
-                return Ok(None);
-            }
-            let budget = DEFAULT_BATCH_SIZE - pending_rows;
-            scratch.left_indices.clear();
-            scratch.right_indices.clear();
-
-            while self.row_idx < num_rows && scratch.left_indices.len() < budget {
-                let row_bytes = self.key_rows.row(self.row_idx);
-                let (hash, mut chain) = match self.active_chain.take() {
-                    Some((hash, cursor)) => (hash, Some(cursor)),
-                    None => {
-                        let hash = hash_key(row_bytes.as_ref());
-                        (hash, table.bucket_head(hash))
-                    }
-                };
-                while scratch.left_indices.len() < budget {
-                    let Some(build_row) = table.probe_next(&mut chain, hash, row_bytes.as_ref())
-                    else {
-                        break;
-                    };
-                    scratch.left_indices.push(self.row_idx as u32);
-                    scratch.right_indices.push(build_row);
-                }
-                if let Some(cursor) = chain {
-                    self.active_chain = Some((hash, cursor));
-                    break;
-                }
-                self.row_idx += 1;
-            }
-
-            if scratch.left_indices.is_empty() {
-                continue;
-            }
-
-            let (build_batch, mut build_marker) = table.batch_and_marker_mut();
-            let matched = spec.materialize_matches(
-                &self.batch,
-                build_batch,
-                &scratch.left_indices,
-                &scratch.right_indices,
-                emits_unmatched_probe.then_some(self.probe_matched.as_mut_slice()),
-                |build_row| {
-                    if emits_unmatched_build {
-                        build_marker.mark(build_row);
-                    }
-                },
-            )?;
-            if let Some(batch) = matched {
-                pending_rows += batch.num_rows();
-                pending.push(batch);
-            }
-        }
-
-        if emits_unmatched_probe
-            && self.row_idx >= num_rows
-            && pending_rows < DEFAULT_BATCH_SIZE
-            && self.unmatched_cursor < num_rows
-            && let Some(batch) = spec.emit_unmatched_probe_chunk(
-                &self.batch,
-                &self.probe_matched,
-                &mut self.unmatched_cursor,
-                DEFAULT_BATCH_SIZE - pending_rows,
-                &mut scratch.unmatched_indices,
-            )?
-        {
-            pending.push(batch);
-        }
-
-        spec.combine_pending(pending)
-    }
-}
-
-enum DrainPhase {
-    Probing,
-    UnmatchedBuild { row_cursor: usize },
-    Done,
-}
-
-pub(super) struct SpilledPartitionDrain {
-    _permit: DrainPermit,
-    table: PartitionHashTable,
-    probe_reader: SpillReader,
-    active_batch: Option<SingleTableProbeBatch>,
-    phase: DrainPhase,
-}
-
-impl SpilledPartitionDrain {
-    pub(super) async fn open(
-        spilled_build: &SpilledBuild,
-        probe_file: &SpillFile,
-        build: &HashBuildState,
-        spill: &ProbeSpillGlobal,
-        track_matches: bool,
-        cancelled: &AtomicBool,
-    ) -> EngineResult<Option<Self>> {
-        if cancelled.load(Ordering::Acquire) {
-            return Ok(None);
-        }
-        let needed = spilled_build.projected_table_bytes(track_matches);
-        if !spill.drain_budget.fits_single_chunk(needed) {
-            return Err(EngineError::NotSupported(
-                "oversized spilled hash join partition requires chunked skew fallback".to_string(),
-            ));
-        }
-        let Some(permit) = spill.drain_budget.acquire(needed).await else {
-            return Ok(None);
-        };
-
-        let mut build_reader = SpillReader::open(&spilled_build.file, &spill.runtime).await?;
-        let mut build_batches = Vec::new();
-        while let Some(batch) = build_reader.next_batch(&spill.runtime).await? {
-            if cancelled.load(Ordering::Acquire) {
-                return Ok(None);
-            }
-            if batch.num_rows() > 0 {
-                build_batches.push(batch);
-            }
-        }
-        if cancelled.load(Ordering::Acquire) {
-            return Ok(None);
-        }
-        let build_batch = if build_batches.is_empty() {
-            RecordBatch::new_empty(build.right_schema.clone())
-        } else {
-            concat_or_pop(&build.right_schema, &mut build_batches)?
-        };
-        let keys = eval_join_keys(&build_batch, &build.right_keys)?;
-        debug_assert!(
-            keys.all_valid(),
-            "spilled build partition must not contain null keys"
-        );
-        let key_rows = build.converter.convert_columns(&keys.arrays)?;
-        let table = PartitionHashTable::build(build_batch, key_rows, None, track_matches)?;
-        let probe_reader = SpillReader::open(probe_file, &spill.runtime).await?;
-
-        Ok(Some(Self {
-            _permit: permit,
-            table,
-            probe_reader,
-            active_batch: None,
-            phase: DrainPhase::Probing,
-        }))
-    }
-
-    pub(super) async fn next_batch(
-        &mut self,
-        spec: &ProbeOutputSpec,
-        build: &HashBuildState,
-        scratch: &mut ProbeScratch,
-        runtime: &StorageRuntime,
-        cancelled: &AtomicBool,
-    ) -> EngineResult<Option<RecordBatch>> {
-        let emits_unmatched_probe = spec.join_type.emits_unmatched_probe();
-        let emits_unmatched_build = spec.join_type.emits_unmatched_build();
-
-        loop {
-            if cancelled.load(Ordering::Acquire) {
-                self.phase = DrainPhase::Done;
-                return Ok(None);
-            }
-
-            match &mut self.phase {
-                DrainPhase::Done => return Ok(None),
-                DrainPhase::Probing => {
-                    if self.active_batch.is_none() {
-                        match self.probe_reader.next_batch(runtime).await? {
-                            Some(batch) if batch.num_rows() > 0 => {
-                                self.active_batch = Some(SingleTableProbeBatch::new(
-                                    batch,
-                                    spec,
-                                    build,
-                                    emits_unmatched_probe,
-                                )?);
-                            }
-                            Some(_) => continue,
-                            None => {
-                                self.phase = if emits_unmatched_build {
-                                    DrainPhase::UnmatchedBuild { row_cursor: 0 }
-                                } else {
-                                    DrainPhase::Done
-                                };
-                                continue;
-                            }
-                        }
-                    }
-
-                    let active = self.active_batch.as_mut().expect("active_batch populated");
-                    let out = active.step_probe(&mut self.table, spec, scratch, cancelled)?;
-                    if cancelled.load(Ordering::Acquire) {
-                        self.phase = DrainPhase::Done;
-                        return Ok(None);
-                    }
-                    if active.is_done(emits_unmatched_probe) {
-                        self.active_batch = None;
-                    }
-                    if let Some(out) = out {
-                        return Ok(Some(out));
-                    }
-                }
-                DrainPhase::UnmatchedBuild { row_cursor } => {
-                    if let Some(out) = spec.emit_unmatched_build_chunk(
-                        &self.table,
-                        row_cursor,
-                        &mut scratch.unmatched_indices,
-                    )? {
-                        if *row_cursor >= self.table.num_rows() {
-                            self.phase = DrainPhase::Done;
-                        }
-                        return Ok(Some(out));
-                    }
-                    self.phase = DrainPhase::Done;
-                    return Ok(None);
-                }
             }
         }
     }
