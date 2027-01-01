@@ -90,6 +90,7 @@ impl PartitionHashTable {
         &self.batch
     }
 
+    #[cfg(test)]
     pub(crate) fn hashes(&self) -> &[u64] {
         &self.hashes
     }
@@ -98,6 +99,7 @@ impl PartitionHashTable {
         self.batch.num_rows()
     }
 
+    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.batch.num_rows() == 0
     }
@@ -135,6 +137,7 @@ impl PartitionHashTable {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn probe<'a>(&'a self, hash: u64, key_bytes: &'a [u8]) -> ProbeMatches<'a> {
         ProbeMatches {
@@ -158,6 +161,7 @@ impl PartitionHashTable {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn mark_matched_mut(&mut self, build_row: u32) {
         let (_, mut marker) = self.batch_and_marker_mut();
@@ -296,6 +300,7 @@ impl MatchMarkerMut<'_> {
     }
 }
 
+#[cfg(test)]
 pub(crate) struct ProbeMatches<'a> {
     table: &'a PartitionHashTable,
     hash: u64,
@@ -303,6 +308,7 @@ pub(crate) struct ProbeMatches<'a> {
     cursor: Option<u32>,
 }
 
+#[cfg(test)]
 impl Iterator for ProbeMatches<'_> {
     type Item = u32;
 

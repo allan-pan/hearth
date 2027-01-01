@@ -41,6 +41,7 @@ pub use driver::execute_async;
 use driver::run_async;
 pub use eval::evaluate_constant;
 pub use filter::FilterOp;
+pub use join::{HashBuildSink, HashBuildState, HashProbeOp};
 pub use limit::LimitOp;
 pub use project::ProjectOp;
 pub use result::CollectSink;
@@ -127,33 +128,55 @@ impl fmt::Display for SlotId {
 pub enum SlotValue {
     Batches(Vec<RecordBatch>),
     AsofIndex(Arc<AsofIndex>),
+    HashBuild(Arc<HashBuildState>),
 }
 
 impl SlotValue {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Batches(_) => "Batches",
+            Self::AsofIndex(_) => "AsofIndex",
+            Self::HashBuild(_) => "HashBuild",
+        }
+    }
+
     pub fn as_batches(&self) -> EngineResult<&[RecordBatch]> {
         match self {
             Self::Batches(batches) => Ok(batches),
-            Self::AsofIndex(_) => Err(EngineError::Execution(
-                "expected Batches in slot, found AsofIndex".to_string(),
-            )),
+            other => Err(EngineError::Execution(format!(
+                "expected Batches in slot, found {}",
+                other.kind()
+            ))),
         }
     }
 
     pub fn into_batches(self) -> EngineResult<Vec<RecordBatch>> {
         match self {
             Self::Batches(batches) => Ok(batches),
-            Self::AsofIndex(_) => Err(EngineError::Execution(
-                "expected Batches in slot, found AsofIndex".to_string(),
-            )),
+            other => Err(EngineError::Execution(format!(
+                "expected Batches in slot, found {}",
+                other.kind()
+            ))),
         }
     }
 
     pub fn as_asof_index(&self) -> EngineResult<&Arc<AsofIndex>> {
         match self {
             Self::AsofIndex(index) => Ok(index),
-            Self::Batches(_) => Err(EngineError::Execution(
-                "expected AsofIndex in slot, found Batches".to_string(),
-            )),
+            other => Err(EngineError::Execution(format!(
+                "expected AsofIndex in slot, found {}",
+                other.kind()
+            ))),
+        }
+    }
+
+    pub fn as_hash_build(&self) -> EngineResult<&Arc<HashBuildState>> {
+        match self {
+            Self::HashBuild(state) => Ok(state),
+            other => Err(EngineError::Execution(format!(
+                "expected HashBuild in slot, found {}",
+                other.kind()
+            ))),
         }
     }
 }
@@ -233,44 +256,111 @@ pub enum PhysicalOperator {
     Project(ProjectOp),
     Limit(LimitOp),
     AsofProbe(AsofProbeOp),
+    HashProbe(HashProbeOp),
 }
 
 pub enum OperatorGlobal {
     Stateless,
     Limit(limit::LimitGlobal),
     AsofProbe(Arc<AsofIndex>),
+    HashProbe(Box<join::ProbeGlobal>),
+}
+
+pub enum OperatorLocal {
+    Stateless,
+    HashProbe(Box<join::ProbeLocal>),
 }
 
 impl Operator for PhysicalOperator {
     type Global = OperatorGlobal;
-    type Local = ();
+    type Local = OperatorLocal;
 
     fn init_global(
         &self,
         slots: &[SlotValue],
-        _ctx: &ExecContext,
-        _worker_count: usize,
+        ctx: &ExecContext,
+        worker_count: usize,
     ) -> EngineResult<Self::Global> {
         Ok(match self {
             Self::Filter(_) | Self::Project(_) => OperatorGlobal::Stateless,
             Self::Limit(op) => OperatorGlobal::Limit(op.init_global()),
             Self::AsofProbe(op) => OperatorGlobal::AsofProbe(op.init_global(slots)?),
+            Self::HashProbe(op) => {
+                OperatorGlobal::HashProbe(Box::new(op.init_global(slots, ctx, worker_count)?))
+            }
         })
     }
 
-    fn init_local(&self, _global: &Self::Global) -> Self::Local {}
+    fn init_local(&self, global: &Self::Global) -> Self::Local {
+        match (self, global) {
+            (Self::Filter(_) | Self::Project(_), OperatorGlobal::Stateless)
+            | (Self::Limit(_), OperatorGlobal::Limit(_))
+            | (Self::AsofProbe(_), OperatorGlobal::AsofProbe(_)) => OperatorLocal::Stateless,
+            (Self::HashProbe(op), OperatorGlobal::HashProbe(state)) => {
+                OperatorLocal::HashProbe(Box::new(op.init_local(state)))
+            }
+            _ => unreachable!("operator and global state always match"),
+        }
+    }
 
     async fn execute(
         &self,
         global: &Self::Global,
-        _local: &mut Self::Local,
+        local: &mut Self::Local,
         input: &RecordBatch,
     ) -> EngineResult<OperatorResult> {
+        match (self, global, local) {
+            (Self::Filter(op), OperatorGlobal::Stateless, OperatorLocal::Stateless) => {
+                op.execute(input)
+            }
+            (Self::Project(op), OperatorGlobal::Stateless, OperatorLocal::Stateless) => {
+                op.execute(input)
+            }
+            (Self::Limit(_), OperatorGlobal::Limit(state), OperatorLocal::Stateless) => {
+                Ok(state.execute(input))
+            }
+            (Self::AsofProbe(op), OperatorGlobal::AsofProbe(index), OperatorLocal::Stateless) => {
+                op.execute(index, input)
+            }
+            (
+                Self::HashProbe(op),
+                OperatorGlobal::HashProbe(state),
+                OperatorLocal::HashProbe(local),
+            ) => op.execute(state, local, input).await,
+            _ => unreachable!("operator, global, and local state always match"),
+        }
+    }
+
+    async fn flush(
+        &self,
+        global: &Self::Global,
+        local: &mut Self::Local,
+    ) -> EngineResult<FlushResult> {
+        match (self, global, local) {
+            (
+                Self::Filter(_) | Self::Project(_),
+                OperatorGlobal::Stateless,
+                OperatorLocal::Stateless,
+            )
+            | (Self::Limit(_), OperatorGlobal::Limit(_), OperatorLocal::Stateless)
+            | (Self::AsofProbe(_), OperatorGlobal::AsofProbe(_), OperatorLocal::Stateless) => {
+                Ok(FlushResult::Done(None))
+            }
+            (
+                Self::HashProbe(op),
+                OperatorGlobal::HashProbe(state),
+                OperatorLocal::HashProbe(local),
+            ) => op.flush(state, local).await,
+            _ => unreachable!("operator, global, and local state always match"),
+        }
+    }
+
+    fn cancel(&self, global: &Self::Global) {
         match (self, global) {
-            (Self::Filter(op), OperatorGlobal::Stateless) => op.execute(input),
-            (Self::Project(op), OperatorGlobal::Stateless) => op.execute(input),
-            (Self::Limit(_), OperatorGlobal::Limit(state)) => Ok(state.execute(input)),
-            (Self::AsofProbe(op), OperatorGlobal::AsofProbe(index)) => op.execute(index, input),
+            (Self::Filter(_) | Self::Project(_), OperatorGlobal::Stateless)
+            | (Self::Limit(_), OperatorGlobal::Limit(_))
+            | (Self::AsofProbe(_), OperatorGlobal::AsofProbe(_)) => {}
+            (Self::HashProbe(op), OperatorGlobal::HashProbe(state)) => op.cancel(state),
             _ => unreachable!("operator and global state always match"),
         }
     }
@@ -278,28 +368,13 @@ impl Operator for PhysicalOperator {
 
 pub enum OperatorResult {
     NeedMoreInput(Option<RecordBatch>),
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no multi-output operator implemented yet")
-    )]
     HaveMoreOutput(RecordBatch),
     Finished(Option<RecordBatch>),
 }
 
 pub enum FlushResult {
     Done(Option<RecordBatch>),
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no flushing operator implemented yet")
-    )]
     HaveMoreOutput(RecordBatch),
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "no early-finishing flush operator implemented yet"
-        )
-    )]
     Finished(Option<RecordBatch>),
 }
 
@@ -427,6 +502,7 @@ pub enum PhysicalSink {
     Sort(SortSink),
     TopN(TopNSink),
     AsofBuild(AsofBuildSink),
+    HashBuild(HashBuildSink),
 }
 
 pub struct Pipeline {
@@ -459,6 +535,7 @@ impl PhysicalOperator {
         match self {
             Self::Filter(_) | Self::Project(_) | Self::Limit(_) => None,
             Self::AsofProbe(op) => Some(op.build_slot),
+            Self::HashProbe(op) => Some(op.build_slot),
         }
     }
 }
@@ -474,31 +551,40 @@ pub(crate) enum OrderedPartitioning {
     Unordered,
 }
 
-pub(crate) fn ordered_partitioning(
+struct StreamOrder {
+    partitioning: OrderedPartitioning,
+    pinned_single_worker: bool,
+}
+
+fn stream_order(
     source: &PhysicalSource,
     operators: &[PhysicalOperator],
     upstream: &[Pipeline],
-) -> OrderedPartitioning {
-    let has_limit = operators
-        .iter()
-        .any(|op| matches!(op, PhysicalOperator::Limit(_)));
-    match source {
-        PhysicalSource::Scan(_) => OrderedPartitioning::Unordered,
-        PhysicalSource::Empty => OrderedPartitioning::SingleWorker,
-        // LimitOp shares a single global counter across workers, so an ordered pipeline with
-        // Limit must stay single-worker to preserve global prefix semantics.
-        PhysicalSource::OrderedScan(scan) => {
-            if has_limit {
-                OrderedPartitioning::SingleWorker
-            } else {
-                OrderedPartitioning::KeyRange(scan.alignment)
-            }
-        }
+) -> StreamOrder {
+    let mut state = match source {
+        PhysicalSource::Scan(_) => StreamOrder {
+            partitioning: OrderedPartitioning::Unordered,
+            pinned_single_worker: false,
+        },
+        PhysicalSource::Empty => StreamOrder {
+            partitioning: OrderedPartitioning::Unordered,
+            pinned_single_worker: true,
+        },
+        PhysicalSource::OrderedScan(scan) => StreamOrder {
+            partitioning: OrderedPartitioning::KeyRange(scan.alignment),
+            pinned_single_worker: false,
+        },
         PhysicalSource::StreamingAsof(asof) => {
-            if !asof.supports_parallel() || has_limit {
-                OrderedPartitioning::SingleWorker
+            if asof.supports_parallel() {
+                StreamOrder {
+                    partitioning: OrderedPartitioning::KeyRange(asof.alignment()),
+                    pinned_single_worker: false,
+                }
             } else {
-                OrderedPartitioning::KeyRange(asof.alignment())
+                StreamOrder {
+                    partitioning: OrderedPartitioning::SingleWorker,
+                    pinned_single_worker: true,
+                }
             }
         }
         PhysicalSource::Slot(slot) => {
@@ -506,12 +592,45 @@ pub(crate) fn ordered_partitioning(
                 .get(slot.slot.0)
                 .is_some_and(|p| p.produces_ordered(&upstream[..slot.slot.0]))
             {
-                OrderedPartitioning::SingleWorker
+                StreamOrder {
+                    partitioning: OrderedPartitioning::SingleWorker,
+                    pinned_single_worker: false,
+                }
             } else {
-                OrderedPartitioning::Unordered
+                StreamOrder {
+                    partitioning: OrderedPartitioning::Unordered,
+                    pinned_single_worker: false,
+                }
+            }
+        }
+    };
+
+    for op in operators {
+        match op {
+            PhysicalOperator::Filter(_)
+            | PhysicalOperator::Project(_)
+            | PhysicalOperator::AsofProbe(_) => {}
+            PhysicalOperator::Limit(_) => {
+                if state.partitioning != OrderedPartitioning::Unordered {
+                    state.partitioning = OrderedPartitioning::SingleWorker;
+                    state.pinned_single_worker = true;
+                }
+            }
+            PhysicalOperator::HashProbe(_) => {
+                state.partitioning = OrderedPartitioning::Unordered;
             }
         }
     }
+
+    state
+}
+
+pub(crate) fn ordered_partitioning(
+    source: &PhysicalSource,
+    operators: &[PhysicalOperator],
+    upstream: &[Pipeline],
+) -> OrderedPartitioning {
+    stream_order(source, operators, upstream).partitioning
 }
 
 impl Pipeline {
@@ -523,42 +642,29 @@ impl Pipeline {
         )
     }
 
-    fn has_limit(&self) -> bool {
-        self.operators
-            .iter()
-            .any(|op| matches!(op, PhysicalOperator::Limit(_)))
-    }
-
-    fn requires_ordered_input(&self) -> bool {
-        matches!(
-            self.sink,
-            PhysicalSink::Collect(_) | PhysicalSink::StreamingAggregate(_)
-        ) || self.has_limit()
-    }
-
     pub fn produces_ordered(&self, upstream: &[Pipeline]) -> bool {
         match &self.sink {
             PhysicalSink::Sort(_) | PhysicalSink::TopN(_) | PhysicalSink::StreamingAggregate(_) => {
                 true
             }
-            PhysicalSink::Collect(_) => match &self.source {
-                PhysicalSource::OrderedScan(_) | PhysicalSource::StreamingAsof(_) => true,
-                PhysicalSource::Slot(slot) => upstream
-                    .get(slot.slot.0)
-                    .is_some_and(|p| p.produces_ordered(&upstream[..slot.slot.0])),
-                PhysicalSource::Scan(_) | PhysicalSource::Empty => false,
-            },
-            PhysicalSink::Aggregate(_) | PhysicalSink::AsofBuild(_) => false,
+            PhysicalSink::Collect(_) => {
+                stream_order(&self.source, &self.operators, upstream).partitioning
+                    != OrderedPartitioning::Unordered
+            }
+            PhysicalSink::Aggregate(_)
+            | PhysicalSink::AsofBuild(_)
+            | PhysicalSink::HashBuild(_) => false,
         }
     }
 
     pub fn is_parallelizable(&self, upstream: &[Pipeline]) -> bool {
-        match ordered_partitioning(&self.source, &self.operators, upstream) {
-            OrderedPartitioning::Unordered | OrderedPartitioning::KeyRange(_) => true,
-            OrderedPartitioning::SingleWorker => {
-                matches!(self.source, PhysicalSource::Slot(_)) && !self.requires_ordered_input()
-            }
-        }
+        let state = stream_order(&self.source, &self.operators, upstream);
+        !state.pinned_single_worker
+            && (state.partitioning != OrderedPartitioning::SingleWorker
+                || !matches!(
+                    self.sink,
+                    PhysicalSink::Collect(_) | PhysicalSink::StreamingAggregate(_)
+                ))
     }
 }
 
@@ -601,6 +707,7 @@ impl fmt::Display for PhysicalOperator {
                 }
             }
             Self::AsofProbe(op) => write!(f, "{op}"),
+            Self::HashProbe(op) => write!(f, "{op}"),
         }
     }
 }
@@ -614,6 +721,7 @@ impl fmt::Display for PhysicalSink {
             Self::Sort(sink) => write!(f, "{sink}"),
             Self::TopN(sink) => write!(f, "{sink}"),
             Self::AsofBuild(sink) => write!(f, "{sink}"),
+            Self::HashBuild(sink) => write!(f, "{sink}"),
         }
     }
 }

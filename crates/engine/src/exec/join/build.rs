@@ -56,6 +56,7 @@ pub(crate) enum BuildNullKeys {
 }
 
 pub struct HashBuildState {
+    pub(crate) join_type: JoinType,
     pub(crate) right_schema: SchemaRef,
     pub(crate) right_keys: Vec<Expr>,
     pub(crate) key_types: Vec<DataType>,
@@ -100,11 +101,11 @@ impl HashBuildState {
 }
 
 pub struct HashBuildSink {
-    right_schema: SchemaRef,
+    pub(super) right_schema: SchemaRef,
     right_keys: Vec<Expr>,
-    key_types: Vec<DataType>,
+    pub(super) key_types: Vec<DataType>,
     converter: GroupConverter,
-    join_type: JoinType,
+    pub(super) join_type: JoinType,
     has_utf8_view: bool,
 }
 
@@ -137,7 +138,7 @@ impl HashBuildSink {
 
     async fn build_resident_partitions(
         &self,
-        resident: Vec<(usize, PartitionBuffer)>,
+        mut resident: Vec<(usize, PartitionBuffer)>,
         task_count: usize,
         mut bloom: Option<SplitBlockBloom>,
         out: &mut [BuildPartition; NUM_PARTITIONS],
@@ -145,7 +146,7 @@ impl HashBuildSink {
     ) -> EngineResult<Option<Arc<SplitBlockBloom>>> {
         let track_matches = self.join_type.emits_unmatched_build();
         if resident.is_empty() || task_count <= 1 {
-            for (part_id, buffer) in resident.into_iter().rev() {
+            for (part_id, buffer) in resident {
                 if let Some(bloom) = bloom.as_mut() {
                     for &hash in &buffer.hashes {
                         bloom.insert_mut(hash);
@@ -163,6 +164,7 @@ impl HashBuildSink {
             return Ok(bloom.map(Arc::new));
         }
 
+        resident.sort_by_key(|(_, buffer)| buffer.row_count());
         let bloom = bloom.map(Arc::new);
         let queue = Arc::new(Mutex::new(resident));
         let mut join_set = JoinSet::new();
@@ -495,7 +497,7 @@ impl Sink for HashBuildSink {
             total_non_null_rows,
         } = global;
         let FinalizedSpills {
-            mut resident,
+            resident,
             mut built_partitions,
             null_keys,
             spill_dir,
@@ -508,6 +510,7 @@ impl Sink for HashBuildSink {
 
         if total_non_null_rows == 0 {
             return Ok(Arc::new(HashBuildState {
+                join_type: self.join_type,
                 right_schema: self.right_schema.clone(),
                 right_keys: self.right_keys.clone(),
                 key_types: self.key_types.clone(),
@@ -520,8 +523,6 @@ impl Sink for HashBuildSink {
             }));
         }
 
-        // Sort ascending so worker `.pop()` claims largest partitions first.
-        resident.sort_by_key(|(_, buffer)| buffer.row_count());
         let task_count = worker_count.max(1).min(resident.len());
 
         let bloom = if has_spilled {
@@ -557,6 +558,7 @@ impl Sink for HashBuildSink {
         };
 
         let mut state = HashBuildState {
+            join_type: self.join_type,
             right_schema: self.right_schema.clone(),
             right_keys: self.right_keys.clone(),
             key_types: self.key_types.clone(),

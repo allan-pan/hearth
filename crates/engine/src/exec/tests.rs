@@ -765,6 +765,46 @@ fn executor_validates_pipeline_dag_topological_order_upfront() {
         "{err:?}"
     );
 
+    let hash_probe_schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("k", DataType::Int64, false),
+    ]));
+    let hash_probe = crate::exec::HashProbeOp::new(
+        SlotId(1),
+        crate::logical::JoinType::Inner,
+        vec![crate::expr::Expr::Column {
+            index: 0,
+            name: "k".into(),
+        }],
+        None,
+        Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)])),
+        hash_probe_schema.clone(),
+    )
+    .unwrap();
+    let bad_hash_probe_plan = PhysicalPlan {
+        schema: hash_probe_schema,
+        pipelines: vec![
+            Pipeline {
+                source: PhysicalSource::Empty,
+                operators: vec![PhysicalOperator::HashProbe(hash_probe)],
+                sink: PhysicalSink::Collect(CollectSink),
+            },
+            Pipeline {
+                source: PhysicalSource::Empty,
+                operators: Vec::new(),
+                sink: PhysicalSink::Collect(CollectSink),
+            },
+        ],
+    };
+    let err = rt
+        .handle()
+        .block_on(execute_async(bad_hash_probe_plan, &ctx, 2))
+        .expect_err("expected hash probe DAG error");
+    assert!(
+        matches!(err, EngineError::Execution(ref msg) if msg.contains("P1") && msg.contains("P2")),
+        "{err:?}"
+    );
+
     // Valid topological order: P2 reads P1.
     let valid = PhysicalPlan {
         schema,

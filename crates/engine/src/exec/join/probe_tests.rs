@@ -10,7 +10,7 @@ use crate::exec::join::test_util::{
     ALL_JOIN_TYPES, build_state, col, collect_kv_join_rows, kv_batch, kv_schema, make_probe,
     run_probe, test_ctx,
 };
-use crate::exec::{DEFAULT_BATCH_SIZE, LimitOp, SlotId};
+use crate::exec::{DEFAULT_BATCH_SIZE, LimitOp, SlotId, SlotValue};
 use crate::expr::{BinaryOp, Expr, ScalarValue};
 use crate::logical::{JoinType, join_schema};
 
@@ -45,15 +45,21 @@ fn probe_validation_and_display() {
         &ctx,
     );
 
-    // Mismatched key type (Utf8View vs Int64)
-    let bad_key = make_probe(JoinType::Inner, vec![col(1, "lv")], None, &left, &right);
+    let slots = [SlotValue::HashBuild(build)];
+
+    let bad_join_type = make_probe(JoinType::Right, vec![col(0, "lk")], None, &left, &right);
+    assert!(bad_join_type.init_global(&slots, &ctx, 1).is_err());
+
+    let valid_probe = make_probe(JoinType::Inner, vec![col(0, "lk")], None, &left, &right);
     assert!(
-        bad_key
-            .init_global_with_build(build.clone(), &ctx, 1)
+        valid_probe
+            .init_global(&[SlotValue::Batches(Vec::new())], &ctx, 1)
             .is_err()
     );
 
-    // Mismatched output schema (missing right columns)
+    let bad_key = make_probe(JoinType::Inner, vec![col(1, "lv")], None, &left, &right);
+    assert!(bad_key.init_global(&slots, &ctx, 1).is_err());
+
     let bad_schema = HashProbeOp::new(
         SlotId(0),
         JoinType::Inner,
@@ -63,13 +69,8 @@ fn probe_validation_and_display() {
         left.clone(),
     )
     .unwrap();
-    assert!(
-        bad_schema
-            .init_global_with_build(build.clone(), &ctx, 1)
-            .is_err()
-    );
+    assert!(bad_schema.init_global(&slots, &ctx, 1).is_err());
 
-    // Non-boolean residual filter
     let bad_filter = make_probe(
         JoinType::Inner,
         vec![col(0, "lk")],
@@ -77,7 +78,7 @@ fn probe_validation_and_display() {
         &left,
         &right,
     );
-    assert!(bad_filter.init_global_with_build(build, &ctx, 1).is_err());
+    assert!(bad_filter.init_global(&slots, &ctx, 1).is_err());
 
     let filter = Expr::Binary {
         left: Box::new(col(1, "lv")),
@@ -200,7 +201,6 @@ fn empty_and_all_null_spilled_build_and_empty_probe_across_join_types() {
         &[(Some(1), Some("p1")), (None, Some("p_null"))],
     )]];
 
-    // Spilled all-NULL build (> 64 KiB) forces BuildNullKeys::Spilled during flush.
     let payload = "n".repeat(96);
     let null_rows: Vec<_> = (0..1_024).map(|_| (None, Some(payload.as_str()))).collect();
     let null_build_batch = kv_batch(&right_schema, &null_rows);
@@ -208,7 +208,6 @@ fn empty_and_all_null_spilled_build_and_empty_probe_across_join_types() {
     for join_type in ALL_JOIN_TYPES {
         let out_schema = join_schema(&left_schema, &right_schema, join_type);
 
-        // 1) Completely empty build
         let empty_build = build_state(
             right_schema.clone(),
             vec![col(0, "rk")],
@@ -239,7 +238,6 @@ fn empty_and_all_null_spilled_build_and_empty_probe_across_join_types() {
             assert_eq!(b.column(3).null_count(), b.num_rows());
         }
 
-        // 2) Spilled all-NULL build
         let spilled_null_build = build_state(
             right_schema.clone(),
             vec![col(0, "rk")],
@@ -279,7 +277,6 @@ fn empty_and_all_null_spilled_build_and_empty_probe_across_join_types() {
             assert!(b.num_rows() <= DEFAULT_BATCH_SIZE);
         }
 
-        // 3) Empty probe with non-empty build
         let non_empty_build = build_state(
             right_schema.clone(),
             vec![col(0, "rk")],
@@ -329,7 +326,6 @@ fn one_to_many_explosion_bounds_output_batches_via_have_more_output() {
     ]));
     let ctx = test_ctx(2);
 
-    // 250 matching build rows * 100 probe rows = 25,000 matched rows (> 3 * DEFAULT_BATCH_SIZE).
     let build_batch = RecordBatch::try_new(
         schema.clone(),
         vec![
@@ -376,9 +372,6 @@ fn residual_filter_marks_matches_and_unmatched_only_after_predicate_across_chunk
     ]));
     let ctx = test_ctx(2);
 
-    // 10,000 build rows with rk = 1 and rv = 0..10_000 (spanning > DEFAULT_BATCH_SIZE candidates
-    // per probe row), 4,500 build rows with rk = 3 and rv = 10 (exceeding half-cap to test early
-    // filtered batching before rejected partitions), plus one rk = 2 row with rv = NULL.
     let mut rks = vec![1i64; 10_000];
     let mut rvs: Vec<Option<i64>> = (0..10_000i64).map(Some).collect();
     rks.extend(std::iter::repeat_n(3i64, 4_500));
@@ -394,8 +387,6 @@ fn residual_filter_marks_matches_and_unmatched_only_after_predicate_across_chunk
     )
     .unwrap();
 
-    // Probe rows: (1, 9_500) matches in 2nd chunk; (1, 99_999) fails all 10,000;
-    // (3, 10) matches 4,500 rows (> half-cap); (2, 1) -> NULL.
     let probe_batch = RecordBatch::try_new(
         left_schema.clone(),
         vec![
@@ -468,7 +459,6 @@ fn residual_filter_marks_matches_and_unmatched_only_after_predicate_across_chunk
         );
     }
 
-    // Scalar false residual filter discards all hash matches and preserves outer rows.
     let build = build_state(
         right_schema.clone(),
         vec![col(0, "rk")],
@@ -547,7 +537,6 @@ fn large_empty_build_unmatched_probe_and_null_batches_slice_at_batch_cap() {
     let big_len = DEFAULT_BATCH_SIZE + 500;
     let big_probe = i64_opt_batch(&schema, (0..big_len as i64).map(Some).collect());
 
-    // 1) Empty build with > DEFAULT_BATCH_SIZE probe rows slices via execute_empty_build.
     let empty_build = build_state(
         schema.clone(),
         vec![col(0, "k")],
@@ -566,7 +555,6 @@ fn large_empty_build_unmatched_probe_and_null_batches_slice_at_batch_cap() {
             .all(|b| b.column(1).null_count() == b.num_rows())
     );
 
-    // 2) Non-empty build with > DEFAULT_BATCH_SIZE unmatched probe rows slices unmatched output.
     let unmatched_build = build_state(
         schema.clone(),
         vec![col(0, "k")],
@@ -580,7 +568,6 @@ fn large_empty_build_unmatched_probe_and_null_batches_slice_at_batch_cap() {
     assert_eq!(batches[0].num_rows(), DEFAULT_BATCH_SIZE);
     assert_eq!(batches[1].num_rows(), 500);
 
-    // 3) ResidentNulls and SpilledNulls > DEFAULT_BATCH_SIZE slice cleanly in flush.
     let big_nulls = i64_opt_batch(&schema, vec![None; big_len]);
     let resident_null_build = build_state(
         schema.clone(),
@@ -643,7 +630,6 @@ fn composite_keys_partial_nulls_and_all_true_residual_filters() {
     let right_schema = kv_schema("rk", "rv");
     let ctx = test_ctx(2);
 
-    // Join on BOTH (k, v): partial-NULL rows (1, None) and (None, "a") must NOT match.
     let build_batch = kv_batch(
         &right_schema,
         &[
@@ -694,4 +680,138 @@ fn composite_keys_partial_nulls_and_all_true_residual_filters() {
         expected.sort();
         assert_eq!(collect_kv_join_rows(&batches), expected);
     }
+}
+
+#[test]
+fn engine_sql_executes_two_way_and_chained_three_way_full_hash_joins_with_limit() {
+    use std::num::NonZeroUsize;
+
+    use storage::compact::CompactionConfig;
+    use storage::ingest::{SyncPolicy, WriteConfig};
+    use storage::runtime::StorageRuntime;
+    use storage::store::TableStore;
+    use storage::table::TableSpec;
+
+    use crate::Engine;
+
+    let runtime = Arc::new(StorageRuntime::new(2).unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        TableStore::open(
+            runtime.clone(),
+            dir.path().to_path_buf(),
+            WriteConfig {
+                sync: SyncPolicy::EveryBatch,
+                flush_rows: NonZeroUsize::new(10_000).unwrap(),
+                compaction: CompactionConfig::default(),
+            },
+        )
+        .unwrap(),
+    );
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, true),
+        Field::new("v", DataType::Int64, true),
+    ]));
+    let spec = TableSpec::new(schema.clone(), Vec::<String>::new()).unwrap();
+    let l_writer = store.create_table("l", spec.clone()).unwrap();
+    let r_writer = store.create_table("r", spec.clone()).unwrap();
+    let t_writer = store.create_table("t", spec).unwrap();
+
+    let batch = |ks: Vec<Option<i64>>, vs: Vec<Option<i64>>| {
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(ks)),
+                Arc::new(Int64Array::from(vs)),
+            ],
+        )
+        .unwrap()
+    };
+    l_writer
+        .append(batch(
+            vec![Some(1), Some(2), None],
+            vec![Some(10), Some(20), Some(30)],
+        ))
+        .unwrap();
+    l_writer.flush().unwrap();
+    r_writer
+        .append(batch(
+            vec![Some(2), Some(3), None],
+            vec![Some(200), Some(300), Some(400)],
+        ))
+        .unwrap();
+    r_writer.flush().unwrap();
+    t_writer
+        .append(batch(
+            vec![Some(2), Some(4), None],
+            vec![Some(2000), Some(4000), Some(5000)],
+        ))
+        .unwrap();
+    t_writer.flush().unwrap();
+
+    let engine = Engine::new(runtime, store);
+
+    let two_way = engine
+        .sql("SELECT l.k, l.v, r.k, r.v FROM l FULL OUTER JOIN r ON l.k = r.k")
+        .unwrap();
+    let collect_4 = |batches: &[RecordBatch]| -> Vec<[Option<i64>; 4]> {
+        let mut rows = Vec::new();
+        for b in batches {
+            let c0 = b.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+            let c1 = b.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
+            let c2 = b.column(2).as_any().downcast_ref::<Int64Array>().unwrap();
+            let c3 = b.column(3).as_any().downcast_ref::<Int64Array>().unwrap();
+            for i in 0..b.num_rows() {
+                rows.push([
+                    c0.is_valid(i).then(|| c0.value(i)),
+                    c1.is_valid(i).then(|| c1.value(i)),
+                    c2.is_valid(i).then(|| c2.value(i)),
+                    c3.is_valid(i).then(|| c3.value(i)),
+                ]);
+            }
+        }
+        rows.sort();
+        rows
+    };
+    assert_eq!(
+        collect_4(&two_way.batches),
+        vec![
+            [None, None, None, Some(400)],
+            [None, None, Some(3), Some(300)],
+            [None, Some(30), None, None],
+            [Some(1), Some(10), None, None],
+            [Some(2), Some(20), Some(2), Some(200)],
+        ]
+    );
+
+    let three_way = engine
+        .sql(
+            "SELECT l.v, r.v, t.v, t.k \
+             FROM l FULL OUTER JOIN r ON l.k = r.k \
+             FULL OUTER JOIN t ON r.k = t.k",
+        )
+        .unwrap();
+    assert_eq!(
+        collect_4(&three_way.batches),
+        vec![
+            [None, None, Some(4000), Some(4)],
+            [None, None, Some(5000), None],
+            [None, Some(300), None, None],
+            [None, Some(400), None, None],
+            [Some(10), None, None, None],
+            [Some(20), Some(200), Some(2000), Some(2)],
+            [Some(30), None, None, None],
+        ]
+    );
+
+    let limited = engine
+        .sql(
+            "SELECT l.v, r.v, t.v \
+             FROM l FULL OUTER JOIN r ON l.k = r.k \
+             FULL OUTER JOIN t ON r.k = t.k LIMIT 2",
+        )
+        .unwrap();
+    let limited_rows: usize = limited.batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(limited_rows, 2);
 }

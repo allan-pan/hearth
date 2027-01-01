@@ -36,6 +36,7 @@ impl CancelableBarrier {
         Self { parties, tx }
     }
 
+    #[cfg(test)]
     pub(crate) async fn wait(&self) -> BarrierOutcome {
         self.wait_and_run_leader(|| async { Ok(()) })
             .await
@@ -238,6 +239,7 @@ impl DrainBudget {
         self.scale.is_none_or(|s| needed_bytes <= s.limit_bytes)
     }
 
+    #[cfg(test)]
     pub(crate) fn is_cancelled(&self) -> bool {
         self.semaphore.is_closed()
     }

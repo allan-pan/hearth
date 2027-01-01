@@ -1,8 +1,3 @@
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "hash join components wired in upcoming commits")
-)]
-
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, AsArray, UInt32Array};
@@ -17,11 +12,11 @@ use crate::error::EngineResult;
 use crate::exec::eval;
 use crate::expr::Expr;
 
-pub(crate) mod build;
+mod build;
 mod build_spill;
 #[cfg(test)]
 mod build_tests;
-pub(crate) mod probe;
+mod probe;
 mod probe_drain;
 #[cfg(test)]
 mod probe_drain_tests;
@@ -31,11 +26,14 @@ mod probe_spill;
 mod probe_spill_tests;
 #[cfg(test)]
 mod probe_tests;
-pub(crate) mod runtime_filter;
-pub(crate) mod sync;
-pub(crate) mod table;
+mod runtime_filter;
+mod sync;
+mod table;
 #[cfg(test)]
 mod test_util;
+
+pub use build::{HashBuildSink, HashBuildState};
+pub use probe::{HashProbeOp, ProbeGlobal, ProbeLocal};
 
 pub(crate) const RADIX_BITS: u32 = 6;
 pub(crate) const NUM_PARTITIONS: usize = 1 << RADIX_BITS;

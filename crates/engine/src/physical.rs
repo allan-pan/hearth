@@ -7,16 +7,18 @@ use storage::runtime::StorageRuntime;
 use storage::scan::{Predicate, Projection};
 use storage::table::Snapshot;
 
-use crate::error::{EngineError, EngineResult};
+use crate::error::EngineResult;
 use crate::exec::{
     AggregateSink, AsofBuildSink, AsofInputOp, AsofProbeOp, AsofScanInput, CollectSink, FilterOp,
-    LimitOp, OrderedPartitioning, OrderedScanSource, PhysicalOperator, PhysicalSink,
-    PhysicalSource, Pipeline, ProjectOp, ScanSource, SlotId, SlotSource, SortSink,
+    HashBuildSink, HashProbeOp, LimitOp, OrderedPartitioning, OrderedScanSource, PhysicalOperator,
+    PhysicalSink, PhysicalSource, Pipeline, ProjectOp, ScanSource, SlotId, SlotSource, SortSink,
     StreamingAggregateSink, StreamingAsofConfig, StreamingAsofSource, TopNSink,
     ordered_partitioning,
 };
 use crate::expr::SortKey;
-use crate::logical::{LogicalPlan, aggregate_schema, asof_join_schema, project_schema};
+use crate::logical::{
+    LogicalPlan, aggregate_schema, asof_join_schema, join_schema, project_schema,
+};
 
 mod order;
 mod pushdown;
@@ -426,9 +428,38 @@ impl PipelineBuilder {
                 left_partial.schema = output_schema;
                 Ok(left_partial)
             }
-            LogicalPlan::Join(_) => Err(EngineError::NotSupported(
-                "hash join execution is not supported yet".to_string(),
-            )),
+            LogicalPlan::Join(join) => {
+                let mut left_partial = self.build(&join.left, WantOrder::Any)?;
+                let right_partial = self.build(&join.right, WantOrder::Any)?;
+                let right_schema = right_partial.schema.clone();
+                let (left_keys, right_keys): (Vec<_>, Vec<_>) =
+                    join.eq_keys.iter().cloned().unzip();
+                let build_sink =
+                    HashBuildSink::new(right_schema.clone(), right_keys, join.join_type)?;
+                let output_schema =
+                    join_schema(&left_partial.schema, &right_schema, join.join_type);
+                let build_slot = self.seal(right_partial, PhysicalSink::HashBuild(build_sink));
+                let PhysicalSink::HashBuild(ref sealed_build) = self.pipelines[build_slot.0].sink
+                else {
+                    unreachable!("just sealed HashBuild sink");
+                };
+                let probe_op = HashProbeOp::new(
+                    build_slot,
+                    join.join_type,
+                    left_keys,
+                    join.filter.clone(),
+                    left_partial.schema,
+                    output_schema.clone(),
+                )?;
+                probe_op.validate_against_build(sealed_build)?;
+
+                left_partial
+                    .operators
+                    .push(PhysicalOperator::HashProbe(probe_op));
+                left_partial.schema = output_schema;
+                left_partial.order = Ordering::default();
+                Ok(left_partial)
+            }
         }
     }
 }
@@ -518,6 +549,8 @@ impl fmt::Display for PhysicalPlan {
     }
 }
 
+#[cfg(test)]
+mod join_tests;
 #[cfg(test)]
 mod order_tests;
 #[cfg(test)]

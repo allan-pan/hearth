@@ -33,7 +33,15 @@ const SALT: [u32; 8] = [
 
 #[derive(Debug, Clone)]
 pub(crate) struct KeyMinMax {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "consumed by scan runtime filters")
+    )]
     pub(crate) min: Literal,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "consumed by scan runtime filters")
+    )]
     pub(crate) max: Literal,
 }
 
@@ -295,6 +303,7 @@ impl SplitBlockBloom {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn for_row_count(row_count: usize) -> Option<Self> {
         Self::for_row_count_within(row_count, None)
     }
@@ -363,6 +372,10 @@ impl SplitBlockBloom {
         }
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "consumed by scan runtime filters")
+    )]
     #[inline]
     pub(crate) fn contains(&self, hash: u64) -> bool {
         let block = &self.blocks[self.block_index(hash)];
@@ -380,8 +393,16 @@ impl SplitBlockBloom {
 pub(crate) enum RuntimeFilters {
     Empty,
     Active {
+        #[cfg_attr(
+            not(test),
+            expect(dead_code, reason = "consumed by scan runtime filters")
+        )]
         key_ranges: Vec<Option<KeyMinMax>>,
         bloom: Option<Arc<SplitBlockBloom>>,
+        #[cfg_attr(
+            not(test),
+            expect(dead_code, reason = "consumed by scan runtime filters")
+        )]
         converter: GroupConverter,
     },
 }

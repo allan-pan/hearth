@@ -10,11 +10,10 @@ use storage::runtime::StorageRuntime;
 use crate::error::EngineResult;
 use crate::exec::hash_table::build_converter;
 use crate::exec::join::build::{HashBuildSink, HashBuildState};
-use crate::exec::join::probe::{HashProbeOp, ProbeGlobal, ProbeLocal};
+use crate::exec::join::probe::HashProbeOp;
 use crate::exec::join::{hash_key, partition_of};
 use crate::exec::{
-    CollectSink, ExecContext, FlushResult, LimitOp, Operator, OperatorResult, PhysicalOperator,
-    SlotId, SlotValue, Source, drive_async,
+    CollectSink, ExecContext, LimitOp, PhysicalOperator, SlotId, SlotValue, Source, drive_async,
 };
 use crate::expr::Expr;
 use crate::logical::{JoinType, join_schema};
@@ -142,96 +141,6 @@ impl Source for PerWorkerSource {
     }
 }
 
-pub(super) enum TestProbeOp {
-    Probe {
-        op: HashProbeOp,
-        build: Arc<HashBuildState>,
-    },
-    Limit(PhysicalOperator),
-}
-
-pub(super) enum TestProbeGlobal {
-    Probe(Box<ProbeGlobal>),
-    Limit(<PhysicalOperator as Operator>::Global),
-}
-
-pub(super) enum TestProbeLocal {
-    Probe(Box<ProbeLocal>),
-    Limit,
-}
-
-impl Operator for TestProbeOp {
-    type Global = TestProbeGlobal;
-    type Local = TestProbeLocal;
-
-    fn init_global(
-        &self,
-        slots: &[SlotValue],
-        ctx: &ExecContext,
-        worker_count: usize,
-    ) -> EngineResult<Self::Global> {
-        match self {
-            Self::Probe { op, build } => Ok(TestProbeGlobal::Probe(Box::new(
-                op.init_global_with_build(build.clone(), ctx, worker_count)?,
-            ))),
-            Self::Limit(limit) => Ok(TestProbeGlobal::Limit(limit.init_global(
-                slots,
-                ctx,
-                worker_count,
-            )?)),
-        }
-    }
-
-    fn init_local(&self, global: &Self::Global) -> Self::Local {
-        match (self, global) {
-            (Self::Probe { op, .. }, TestProbeGlobal::Probe(g)) => {
-                TestProbeLocal::Probe(Box::new(op.init_local(g)))
-            }
-            (Self::Limit(_), TestProbeGlobal::Limit(_)) => TestProbeLocal::Limit,
-            _ => unreachable!(),
-        }
-    }
-
-    async fn execute(
-        &self,
-        global: &Self::Global,
-        local: &mut Self::Local,
-        input: &RecordBatch,
-    ) -> EngineResult<OperatorResult> {
-        match (self, global, local) {
-            (Self::Probe { op, .. }, TestProbeGlobal::Probe(g), TestProbeLocal::Probe(l)) => {
-                op.execute(g, l, input).await
-            }
-            (Self::Limit(limit), TestProbeGlobal::Limit(g), TestProbeLocal::Limit) => {
-                limit.execute(g, &mut (), input).await
-            }
-            _ => unreachable!(),
-        }
-    }
-
-    async fn flush(
-        &self,
-        global: &Self::Global,
-        local: &mut Self::Local,
-    ) -> EngineResult<FlushResult> {
-        match (self, global, local) {
-            (Self::Probe { op, .. }, TestProbeGlobal::Probe(g), TestProbeLocal::Probe(l)) => {
-                op.flush(g, l).await
-            }
-            (Self::Limit(_), TestProbeGlobal::Limit(_), TestProbeLocal::Limit) => {
-                Ok(FlushResult::Done(None))
-            }
-            _ => unreachable!(),
-        }
-    }
-
-    fn cancel(&self, global: &Self::Global) {
-        if let (Self::Probe { op, .. }, TestProbeGlobal::Probe(g)) = (self, global) {
-            op.cancel(g);
-        }
-    }
-}
-
 pub(super) fn build_state(
     right_schema: SchemaRef,
     right_keys: Vec<Expr>,
@@ -301,10 +210,11 @@ pub(super) fn run_probe_result(
     ctx: &ExecContext,
 ) -> EngineResult<Vec<RecordBatch>> {
     let workers = probe_batches.len().max(1);
-    let mut ops = vec![TestProbeOp::Probe { op, build }];
+    let mut ops = vec![PhysicalOperator::HashProbe(op)];
     if let Some(limit) = limit {
-        ops.push(TestProbeOp::Limit(PhysicalOperator::Limit(limit)));
+        ops.push(PhysicalOperator::Limit(limit));
     }
+    let slots = [SlotValue::HashBuild(build)];
     ctx.runtime.handle().block_on(async {
         drive_async(
             PerWorkerSource {
@@ -312,7 +222,7 @@ pub(super) fn run_probe_result(
             },
             ops,
             CollectSink,
-            &[],
+            &slots,
             ctx,
             workers,
         )

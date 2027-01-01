@@ -116,6 +116,9 @@ async fn run_sink_async<S: Source>(
         PhysicalSink::AsofBuild(sink) => Ok(SlotValue::AsofIndex(
             drive_async(source, ops, sink, slots, ctx, worker_count).await?,
         )),
+        PhysicalSink::HashBuild(sink) => Ok(SlotValue::HashBuild(
+            drive_async(source, ops, sink, slots, ctx, worker_count).await?,
+        )),
     }
 }
 

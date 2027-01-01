@@ -8,7 +8,7 @@ use arrow::row::Rows;
 use storage::runtime::StorageRuntime;
 
 use crate::error::{EngineError, EngineResult};
-use crate::exec::join::build::{BuildNullKeys, BuildPartition, HashBuildState};
+use crate::exec::join::build::{BuildNullKeys, BuildPartition, HashBuildSink, HashBuildState};
 use crate::exec::join::probe_drain::SpilledPartitionDrain;
 use crate::exec::join::probe_materialize::{
     ProbeOutputSpec, ProbeScratch, pad_left_nulls, pad_right_nulls, slice_next_chunk,
@@ -18,7 +18,9 @@ use crate::exec::join::sync::{BarrierOutcome, CancelableBarrier};
 use crate::exec::join::{
     NUM_PARTITIONS, eval_join_keys, hash_key, partition_of, schema_has_utf8_view,
 };
-use crate::exec::{DEFAULT_BATCH_SIZE, ExecContext, FlushResult, OperatorResult, SlotId};
+use crate::exec::{
+    DEFAULT_BATCH_SIZE, ExecContext, FlushResult, OperatorResult, SlotId, SlotValue,
+};
 use crate::expr::Expr;
 use crate::logical::{JoinType, join_filter_schema, join_schema};
 
@@ -67,9 +69,52 @@ impl HashProbeOp {
         })
     }
 
-    pub(crate) fn init_global_with_build(
+    pub fn validate_against_build(&self, build: &HashBuildSink) -> EngineResult<()> {
+        self.validate_build_contract(build.join_type, &build.right_schema, &build.key_types)?;
+        Ok(())
+    }
+
+    fn validate_build_contract(
         &self,
-        build: Arc<HashBuildState>,
+        build_join_type: JoinType,
+        right_schema: &SchemaRef,
+        build_key_types: &[DataType],
+    ) -> EngineResult<Option<SchemaRef>> {
+        if self.join_type != build_join_type {
+            return Err(EngineError::Execution(format!(
+                "hash join probe type {} does not match build type {build_join_type}",
+                self.join_type
+            )));
+        }
+        if self.key_types != build_key_types {
+            return Err(EngineError::Execution(format!(
+                "hash join left key types {:?} do not match right key types {:?}",
+                self.key_types, build_key_types
+            )));
+        }
+        let expected_output = join_schema(&self.left_schema, right_schema, self.join_type);
+        if expected_output != self.output_schema {
+            return Err(EngineError::Execution(
+                "hash join probe output schema does not match joined input schemas".to_string(),
+            ));
+        }
+        if let Some(filter) = &self.filter {
+            let schema = join_filter_schema(&self.left_schema, right_schema);
+            let filter_type = filter.data_type(&schema);
+            if filter_type != DataType::Boolean {
+                return Err(EngineError::Execution(format!(
+                    "hash join residual filter must return Boolean, got {filter_type}"
+                )));
+            }
+            Ok(Some(schema))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub(crate) fn init_global(
+        &self,
+        slots: &[SlotValue],
         ctx: &ExecContext,
         worker_count: usize,
     ) -> EngineResult<ProbeGlobal> {
@@ -78,30 +123,9 @@ impl HashProbeOp {
                 "hash join memory limit must be greater than zero".to_string(),
             ));
         }
-        if self.key_types != build.key_types {
-            return Err(EngineError::Execution(format!(
-                "hash join left key types {:?} do not match right key types {:?}",
-                self.key_types, build.key_types
-            )));
-        }
-        let expected_output = join_schema(&self.left_schema, &build.right_schema, self.join_type);
-        if expected_output != self.output_schema {
-            return Err(EngineError::Execution(
-                "hash join probe output schema does not match joined input schemas".to_string(),
-            ));
-        }
-        let filter_schema = if let Some(filter) = &self.filter {
-            let schema = join_filter_schema(&self.left_schema, &build.right_schema);
-            let filter_type = filter.data_type(&schema);
-            if filter_type != DataType::Boolean {
-                return Err(EngineError::Execution(format!(
-                    "hash join residual filter must return Boolean, got {filter_type}"
-                )));
-            }
-            Some(schema)
-        } else {
-            None
-        };
+        let build = self.build_slot.get(slots)?.as_hash_build()?.clone();
+        let filter_schema =
+            self.validate_build_contract(build.join_type, &build.right_schema, &build.key_types)?;
         let has_spilled = build.has_spilled();
         let no_keyed_build_rows = !has_spilled
             && build
