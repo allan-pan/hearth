@@ -18,6 +18,7 @@ use arrow::ipc::reader::StreamReader;
 use arrow::ipc::writer::StreamWriter;
 use arrow::record_batch::RecordBatch;
 use storage::runtime::StorageRuntime;
+use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinError;
 
 use crate::error::{EngineError, EngineResult};
@@ -323,6 +324,42 @@ impl Drop for SpillWriter {
         if let Some(path) = self.path.take() {
             let _ = fs::remove_file(path);
         }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct SpillWriterSlot {
+    inner: AsyncMutex<Option<SpillWriter>>,
+}
+
+impl SpillWriterSlot {
+    pub(crate) async fn append_batches(
+        &self,
+        dir: &Arc<SpillDir>,
+        schema: &SchemaRef,
+        batches: Vec<RecordBatch>,
+        runtime: &StorageRuntime,
+    ) -> EngineResult<()> {
+        if batches.iter().all(|b| b.num_rows() == 0) {
+            return Ok(());
+        }
+        let mut guard = self.inner.lock().await;
+        if guard.is_none() {
+            *guard = Some(SpillWriter::create(dir.clone(), schema.clone(), runtime).await?);
+        }
+        guard
+            .as_mut()
+            .expect("writer initialized above")
+            .append_batches(batches, runtime)
+            .await
+    }
+
+    pub(crate) async fn take(&self) -> Option<SpillWriter> {
+        self.inner.lock().await.take()
+    }
+
+    pub(crate) fn into_inner(self) -> Option<SpillWriter> {
+        self.inner.into_inner()
     }
 }
 

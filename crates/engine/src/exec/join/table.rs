@@ -160,12 +160,26 @@ impl PartitionHashTable {
 
     #[inline]
     pub(crate) fn mark_matched_mut(&mut self, build_row: u32) {
-        let row_idx = build_row as usize;
-        debug_assert!(row_idx < self.num_rows());
-        if let Some(words) = &mut self.matched {
-            let mask = 1u64 << (row_idx % 64);
-            *words[row_idx / 64].get_mut() |= mask;
-        }
+        let (_, mut marker) = self.batch_and_marker_mut();
+        marker.mark(build_row);
+    }
+
+    pub(crate) fn batch_and_marker_mut(&mut self) -> (&RecordBatch, MatchMarkerMut<'_>) {
+        #[cfg(debug_assertions)]
+        let num_rows = self.batch.num_rows();
+        (
+            &self.batch,
+            MatchMarkerMut {
+                matched: self.matched.as_deref_mut(),
+                #[cfg(debug_assertions)]
+                num_rows,
+            },
+        )
+    }
+
+    pub(crate) fn into_batch_and_key_bytes(self) -> (RecordBatch, usize) {
+        let key_bytes: usize = self.keys.iter().map(|r| r.as_ref().len()).sum();
+        (self.batch, key_bytes)
     }
 
     pub(crate) fn collect_unmatched(
@@ -242,6 +256,43 @@ impl PartitionHashTable {
             .saturating_add(next)
             .saturating_add(hashes)
             .saturating_add(matched)
+    }
+
+    pub(crate) fn estimate_total_bytes(
+        data_bytes: usize,
+        num_rows: usize,
+        key_bytes: usize,
+        track_matches: bool,
+    ) -> usize {
+        let key_rows_bytes = key_bytes
+            .saturating_add(
+                num_rows
+                    .saturating_add(1)
+                    .saturating_mul(size_of::<usize>()),
+            )
+            .saturating_add(size_of::<Rows>());
+        data_bytes
+            .saturating_add(Self::estimate_index_bytes(num_rows, track_matches))
+            .saturating_add(key_rows_bytes)
+    }
+}
+
+pub(crate) struct MatchMarkerMut<'a> {
+    matched: Option<&'a mut [AtomicU64]>,
+    #[cfg(debug_assertions)]
+    num_rows: usize,
+}
+
+impl MatchMarkerMut<'_> {
+    #[inline]
+    pub(crate) fn mark(&mut self, build_row: u32) {
+        let row_idx = build_row as usize;
+        #[cfg(debug_assertions)]
+        debug_assert!(row_idx < self.num_rows);
+        if let Some(words) = &mut self.matched {
+            let mask = 1u64 << (row_idx % 64);
+            *words[row_idx / 64].get_mut() |= mask;
+        }
     }
 }
 

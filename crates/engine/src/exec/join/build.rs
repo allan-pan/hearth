@@ -2,8 +2,8 @@ use std::fmt;
 use std::mem::size_of;
 use std::sync::{Arc, Mutex};
 
-use arrow::array::{BooleanArray, UInt32Array};
-use arrow::compute::{concat_batches, filter_record_batch, take_record_batch};
+use arrow::array::BooleanArray;
+use arrow::compute::filter_record_batch;
 use arrow::datatypes::{DataType, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use storage::runtime::StorageRuntime;
@@ -12,26 +12,42 @@ use tokio::task::JoinSet;
 use crate::error::{EngineError, EngineResult};
 use crate::exec::hash_table::{GroupConverter, build_converter};
 use crate::exec::join::build_spill::{
-    BatchBuffer, BuildSpillPool, FinalizedSpills, PartitionBuffer, SCATTER_FLUSH_ROWS,
+    BuildSpillPool, FinalizedSpills, PartitionBuffer, SCATTER_FLUSH_ROWS,
+    reconcile_built_drain_headroom,
 };
 use crate::exec::join::runtime_filter::{
     KeyMinMax, MinMaxAccumulator, RuntimeFilters, SplitBlockBloom,
 };
 use crate::exec::join::table::PartitionHashTable;
 use crate::exec::join::{
-    NUM_PARTITIONS, compact_utf8_view, eval_join_keys, hash_key, partition_of,
+    BatchBuffer, NUM_PARTITIONS, compact_utf8_view, concat_or_pop, eval_join_keys, hash_key,
+    partition_of, take_partition_batch, worker_staging_byte_cap,
 };
 use crate::exec::spill::{SpillDir, SpillFile};
 use crate::exec::{ExecContext, Sink, SinkResult};
 use crate::expr::Expr;
 use crate::logical::JoinType;
 
-const MAX_STAGING_BYTE_CAP: usize = 2 * 1024 * 1024;
+pub(crate) struct SpilledBuild {
+    pub(crate) file: SpillFile,
+    pub(crate) key_bytes: usize,
+}
+
+impl SpilledBuild {
+    pub(crate) fn projected_table_bytes(&self, track_matches: bool) -> usize {
+        PartitionHashTable::estimate_total_bytes(
+            self.file.byte_size(),
+            self.file.row_count(),
+            self.key_bytes,
+            track_matches,
+        )
+    }
+}
 
 pub(crate) enum BuildPartition {
     Empty,
     Resident(PartitionHashTable),
-    Spilled(SpillFile),
+    Spilled(SpilledBuild),
 }
 
 pub(crate) enum BuildNullKeys {
@@ -41,6 +57,7 @@ pub(crate) enum BuildNullKeys {
 
 pub struct HashBuildState {
     pub(crate) right_schema: SchemaRef,
+    pub(crate) right_keys: Vec<Expr>,
     pub(crate) key_types: Vec<DataType>,
     pub(crate) converter: GroupConverter,
     pub(crate) partitions: Box<[BuildPartition; NUM_PARTITIONS]>,
@@ -53,6 +70,32 @@ pub struct HashBuildState {
 impl HashBuildState {
     pub(crate) fn has_spilled(&self) -> bool {
         self.has_spilled
+    }
+
+    pub(crate) fn pinned_resident_bytes(&self) -> usize {
+        let tables_bytes: usize = self
+            .partitions
+            .iter()
+            .filter_map(|p| match p {
+                BuildPartition::Resident(t) => Some(t.estimated_bytes()),
+                BuildPartition::Empty | BuildPartition::Spilled(_) => None,
+            })
+            .sum();
+        let nulls_bytes: usize = match &self.null_keys {
+            BuildNullKeys::Resident(batches) => {
+                batches.iter().map(RecordBatch::get_array_memory_size).sum()
+            }
+            BuildNullKeys::Spilled(_) => 0,
+        };
+        let bloom_bytes = match &self.runtime_filters {
+            Some(RuntimeFilters::Active {
+                bloom: Some(bloom), ..
+            }) => bloom.byte_size(),
+            _ => 0,
+        };
+        tables_bytes
+            .saturating_add(nulls_bytes)
+            .saturating_add(bloom_bytes)
     }
 }
 
@@ -207,6 +250,8 @@ pub struct BuildLocal {
     null_staging: BatchBuffer,
     staging_bytes: usize,
     part_indices: Box<[Vec<u32>; NUM_PARTITIONS]>,
+    part_hashes: Box<[Vec<u64>; NUM_PARTITIONS]>,
+    part_key_bytes: [usize; NUM_PARTITIONS],
     min_max: Vec<MinMaxAccumulator>,
     non_null_rows: usize,
 }
@@ -262,16 +307,18 @@ impl Sink for HashBuildSink {
     type Output = Arc<HashBuildState>;
 
     fn init_global(&self, ctx: &ExecContext, worker_count: usize) -> EngineResult<Self::Global> {
+        if ctx.memory_limit == Some(0) {
+            return Err(EngineError::Execution(
+                "hash join memory limit must be greater than zero".to_string(),
+            ));
+        }
         let collect_rf = self.join_type.allows_probe_runtime_filter() && ctx.enable_runtime_filters;
         let min_max = if collect_rf {
             self.key_types.iter().map(MinMaxAccumulator::new).collect()
         } else {
             Vec::new()
         };
-        let workers = worker_count.max(1);
-        let staging_byte_cap = ctx
-            .memory_limit
-            .map(|limit| (limit / (4usize.saturating_mul(workers))).min(MAX_STAGING_BYTE_CAP));
+        let staging_byte_cap = worker_staging_byte_cap(ctx.memory_limit, worker_count);
         Ok(BuildGlobal {
             pool: BuildSpillPool::new(
                 self.right_schema.clone(),
@@ -298,6 +345,8 @@ impl Sink for HashBuildSink {
             null_staging: BatchBuffer::default(),
             staging_bytes: 0,
             part_indices: Box::new(std::array::from_fn(|_| Vec::new())),
+            part_hashes: Box::new(std::array::from_fn(|_| Vec::new())),
+            part_key_bytes: [0; NUM_PARTITIONS],
             min_max,
             non_null_rows: 0,
         }
@@ -370,9 +419,9 @@ impl Sink for HashBuildSink {
             let hash = hash_key(bytes);
             let part_id = partition_of(hash);
             local.part_indices[part_id].push(row_idx as u32);
-            local.staging[part_id].hashes.push(hash);
-            local.staging[part_id].key_bytes =
-                local.staging[part_id].key_bytes.saturating_add(bytes.len());
+            local.part_hashes[part_id].push(hash);
+            local.part_key_bytes[part_id] =
+                local.part_key_bytes[part_id].saturating_add(bytes.len());
         }
 
         for part_id in 0..NUM_PARTITIONS {
@@ -381,25 +430,32 @@ impl Sink for HashBuildSink {
                 continue;
             }
             let full_batch = added_rows == num_rows;
-            let part_batch = if full_batch {
-                input.clone()
-            } else {
-                let index_array =
-                    UInt32Array::from_iter_values(local.part_indices[part_id].iter().copied());
-                let took = take_record_batch(&input, &index_array)?;
-                if self.has_utf8_view {
-                    compact_utf8_view(took)?
-                } else {
-                    took
-                }
-            };
+            let part_batch =
+                take_partition_batch(&input, &local.part_indices[part_id], self.has_utf8_view)?;
             local.part_indices[part_id].clear();
             let batch_bytes = local.staging[part_id].data.push(part_batch);
+            local.staging[part_id]
+                .hashes
+                .append(&mut local.part_hashes[part_id]);
+            local.staging[part_id].key_bytes = local.staging[part_id]
+                .key_bytes
+                .saturating_add(local.part_key_bytes[part_id]);
+            local.part_key_bytes[part_id] = 0;
+            debug_assert_eq!(
+                local.staging[part_id].row_count(),
+                local.staging[part_id].hashes.len()
+            );
             let added_bytes =
                 batch_bytes.saturating_add(added_rows.saturating_mul(size_of::<u64>()));
             local.staging_bytes = local.staging_bytes.saturating_add(added_bytes);
             if local.staging[part_id].should_flush() {
                 local.flush_partition(part_id, global).await?;
+            }
+            if global
+                .staging_byte_cap
+                .is_some_and(|cap| local.staging_bytes > cap)
+            {
+                local.enforce_budget(global).await?;
             }
             if full_batch {
                 break;
@@ -456,6 +512,7 @@ impl Sink for HashBuildSink {
         if total_non_null_rows == 0 {
             return Ok(Arc::new(HashBuildState {
                 right_schema: self.right_schema.clone(),
+                right_keys: self.right_keys.clone(),
                 key_types: self.key_types.clone(),
                 converter: self.converter.clone(),
                 partitions: built_partitions,
@@ -502,8 +559,9 @@ impl Sink for HashBuildSink {
             None
         };
 
-        Ok(Arc::new(HashBuildState {
+        let mut state = HashBuildState {
             right_schema: self.right_schema.clone(),
+            right_keys: self.right_keys.clone(),
             key_types: self.key_types.clone(),
             converter: self.converter.clone(),
             partitions: built_partitions,
@@ -511,7 +569,17 @@ impl Sink for HashBuildSink {
             runtime_filters,
             spill_dir,
             has_spilled,
-        }))
+        };
+        if has_spilled && let Some(limit) = ctx.memory_limit {
+            reconcile_built_drain_headroom(
+                &mut state,
+                limit,
+                self.join_type.emits_unmatched_build(),
+                &ctx.runtime,
+            )
+            .await?;
+        }
+        Ok(Arc::new(state))
     }
 }
 
@@ -525,16 +593,6 @@ impl fmt::Display for HashBuildSink {
             write!(f, "{key}")?;
         }
         write!(f, "]")
-    }
-}
-
-fn concat_or_pop(schema: &SchemaRef, batches: &mut Vec<RecordBatch>) -> EngineResult<RecordBatch> {
-    if batches.len() == 1 {
-        Ok(batches.pop().unwrap())
-    } else {
-        let batch = concat_batches(schema, batches.iter())?;
-        batches.clear();
-        Ok(batch)
     }
 }
 

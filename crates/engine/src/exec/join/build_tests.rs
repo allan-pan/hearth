@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -12,14 +12,15 @@ use crate::error::EngineResult;
 use crate::exec::join::build::{BuildNullKeys, BuildPartition, HashBuildSink, HashBuildState};
 use crate::exec::join::runtime_filter::{KeyMinMax, RuntimeFilters};
 use crate::exec::join::table::PartitionHashTable;
+use crate::exec::join::test_util::{self, PerWorkerSource, col};
 use crate::exec::join::{eval_join_keys, hash_key, partition_of};
 use crate::exec::spill::{SpillFile, SpillReader};
-use crate::exec::{ExecContext, PhysicalOperator, SlotValue, Source, drive_async};
+use crate::exec::{ExecContext, PhysicalOperator, drive_async};
 use crate::expr::{BinaryOp, Expr, ScalarValue};
 use crate::logical::JoinType;
 
 fn test_ctx(threads: usize, enable_runtime_filters: bool) -> ExecContext {
-    let mut ctx = ExecContext::new(Arc::new(StorageRuntime::new(threads).unwrap()));
+    let mut ctx = test_util::test_ctx(threads);
     ctx.enable_runtime_filters = enable_runtime_filters;
     ctx
 }
@@ -30,71 +31,17 @@ fn bounded_ctx(
     spill_dir: PathBuf,
     enable_runtime_filters: bool,
 ) -> ExecContext {
-    let mut ctx = test_ctx(threads, enable_runtime_filters);
-    ctx.memory_limit = Some(memory_limit);
-    ctx.spill_dir = Some(spill_dir);
+    let mut ctx = test_util::bounded_ctx(threads, memory_limit, spill_dir);
+    ctx.enable_runtime_filters = enable_runtime_filters;
     ctx
 }
 
 fn kv_schema() -> SchemaRef {
-    Arc::new(Schema::new(vec![
-        Field::new("k", DataType::Int64, true),
-        Field::new("v", DataType::Utf8View, true),
-    ]))
+    test_util::kv_schema("k", "v")
 }
 
 fn kv_batch(rows: &[(Option<i64>, Option<&str>)]) -> RecordBatch {
-    let ks: Vec<Option<i64>> = rows.iter().map(|r| r.0).collect();
-    let vs: Vec<Option<&str>> = rows.iter().map(|r| r.1).collect();
-    RecordBatch::try_new(
-        kv_schema(),
-        vec![
-            Arc::new(Int64Array::from(ks)),
-            Arc::new(StringViewArray::from(vs)),
-        ],
-    )
-    .unwrap()
-}
-
-fn col(index: usize, name: &str) -> Expr {
-    Expr::Column {
-        index,
-        name: name.to_string(),
-    }
-}
-
-struct PerWorkerSource {
-    worker_batches: Vec<Vec<RecordBatch>>,
-}
-
-impl Source for PerWorkerSource {
-    type Global = ();
-    type Local = VecDeque<RecordBatch>;
-
-    async fn init_global(
-        &self,
-        _slots: &[SlotValue],
-        _ctx: &ExecContext,
-        _worker_count: usize,
-    ) -> EngineResult<Self::Global> {
-        Ok(())
-    }
-
-    fn init_local(&self, _global: &Self::Global, worker_id: usize) -> Self::Local {
-        self.worker_batches
-            .get(worker_id)
-            .cloned()
-            .unwrap_or_default()
-            .into()
-    }
-
-    async fn next(
-        &self,
-        _global: &Self::Global,
-        local: &mut Self::Local,
-    ) -> EngineResult<Option<RecordBatch>> {
-        Ok(local.pop_front())
-    }
+    test_util::kv_batch(&kv_schema(), rows)
 }
 
 fn run_build(
@@ -174,13 +121,13 @@ fn collect_partition_key_counts(
         let batches: Vec<RecordBatch> = match part {
             BuildPartition::Empty => continue,
             BuildPartition::Resident(table) => vec![table.batch().clone()],
-            BuildPartition::Spilled(file) => {
+            BuildPartition::Spilled(spilled) => {
                 let batches = runtime
                     .handle()
-                    .block_on(spill_read_all(file, runtime))
+                    .block_on(spill_read_all(&spilled.file, runtime))
                     .unwrap();
                 let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
-                assert_eq!(rows, file.row_count());
+                assert_eq!(rows, spilled.file.row_count());
                 batches
             }
         };
@@ -459,9 +406,10 @@ fn single_key_full_batch_fast_path_and_expression_key() {
         right: Box::new(Expr::Literal(ScalarValue::Int64(1))),
     };
     let ctx = test_ctx(2, true);
-    let sink = HashBuildSink::new(kv_schema(), vec![key_expr], JoinType::Inner).unwrap();
+    let sink = HashBuildSink::new(kv_schema(), vec![key_expr.clone()], JoinType::Inner).unwrap();
     let state = run_build(sink, vec![vec![batch]], &ctx);
     assert_eq!(state.right_schema, kv_schema());
+    assert_eq!(state.right_keys, vec![key_expr]);
     assert_eq!(state.key_types, vec![DataType::Int64]);
 
     let non_empty: Vec<_> = resident_tables(&state).collect();

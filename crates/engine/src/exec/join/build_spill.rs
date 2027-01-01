@@ -5,61 +5,18 @@ use std::sync::{Arc, Mutex, OnceLock};
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use storage::runtime::StorageRuntime;
-use tokio::sync::Mutex as AsyncMutex;
 
 use crate::error::EngineResult;
-use crate::exec::join::NUM_PARTITIONS;
-use crate::exec::join::build::{BuildNullKeys, BuildPartition};
+use crate::exec::join::build::{BuildNullKeys, BuildPartition, HashBuildState, SpilledBuild};
 use crate::exec::join::runtime_filter::SplitBlockBloom;
 use crate::exec::join::table::PartitionHashTable;
-use crate::exec::spill::{MemoryTracker, SPILL_IO_BUFFER_BYTES, SpillDir, SpillFile, SpillWriter};
+use crate::exec::join::{BatchBuffer, NUM_PARTITIONS};
+use crate::exec::spill::{
+    MemoryTracker, SPILL_IO_BUFFER_BYTES, SpillDir, SpillFile, SpillWriter, SpillWriterSlot,
+};
 
 pub(super) const SCATTER_FLUSH_ROWS: usize = 1_024;
 const SPILL_WRITE_CHUNK_BYTES: usize = SPILL_IO_BUFFER_BYTES;
-
-#[derive(Default)]
-pub(super) struct BatchBuffer {
-    pub(super) batches: Vec<RecordBatch>,
-    pub(super) bytes: usize,
-    pub(super) rows: usize,
-}
-
-impl BatchBuffer {
-    pub(super) fn is_empty(&self) -> bool {
-        self.batches.is_empty()
-    }
-
-    pub(super) fn push(&mut self, batch: RecordBatch) -> usize {
-        let bytes = batch.get_array_memory_size();
-        self.rows = self.rows.saturating_add(batch.num_rows());
-        self.bytes = self.bytes.saturating_add(bytes);
-        self.batches.push(batch);
-        bytes
-    }
-
-    fn append_from(&mut self, other: &mut BatchBuffer) {
-        if other.batches.is_empty() {
-            return;
-        }
-        self.batches.append(&mut other.batches);
-        self.bytes = self.bytes.saturating_add(other.bytes);
-        self.rows = self.rows.saturating_add(other.rows);
-        other.bytes = 0;
-        other.rows = 0;
-    }
-
-    fn should_write_spill(&self) -> bool {
-        self.bytes >= SPILL_WRITE_CHUNK_BYTES
-    }
-
-    fn take(&mut self) -> (Vec<RecordBatch>, usize) {
-        let batches = std::mem::take(&mut self.batches);
-        let bytes = self.bytes;
-        self.bytes = 0;
-        self.rows = 0;
-        (batches, bytes)
-    }
-}
 
 #[derive(Default)]
 pub(super) struct PartitionBuffer {
@@ -94,18 +51,12 @@ impl PartitionBuffer {
     }
 
     fn projected_table_bytes(&self, track_matches: bool) -> usize {
-        let rows = self.row_count();
-        let key_rows_bytes = self
-            .key_bytes
-            .saturating_add(rows.saturating_add(1).saturating_mul(size_of::<usize>()))
-            .saturating_add(size_of::<arrow::row::Rows>());
-        self.data
-            .bytes
-            .saturating_add(PartitionHashTable::estimate_index_bytes(
-                rows,
-                track_matches,
-            ))
-            .saturating_add(key_rows_bytes)
+        PartitionHashTable::estimate_total_bytes(
+            self.data.bytes,
+            self.row_count(),
+            self.key_bytes,
+            track_matches,
+        )
     }
 
     pub(super) fn should_flush(&self) -> bool {
@@ -125,7 +76,10 @@ impl PartitionBuffer {
 
 enum PartitionSlot {
     Resident(PartitionBuffer),
-    Spilled(BatchBuffer),
+    Spilled {
+        pending: BatchBuffer,
+        key_bytes: usize,
+    },
 }
 
 impl Default for PartitionSlot {
@@ -153,18 +107,20 @@ impl PartitionSlot {
                 memory.add(added);
                 None
             }
-            Self::Spilled(pending) => {
+            Self::Spilled { pending, key_bytes } => {
                 let prev_bytes = pending.bytes;
                 let batch_bytes = buffer.data.bytes;
                 let hashes = std::mem::take(&mut buffer.hashes);
+                *key_bytes = key_bytes.saturating_add(buffer.key_bytes);
                 pending.append_from(&mut buffer.data);
-                let batches_to_write = if check_write_chunk && pending.should_write_spill() {
-                    memory.release(prev_bytes);
-                    pending.take().0
-                } else {
-                    memory.add(batch_bytes);
-                    Vec::new()
-                };
+                let batches_to_write =
+                    if check_write_chunk && pending.bytes >= SPILL_WRITE_CHUNK_BYTES {
+                        memory.release(prev_bytes);
+                        pending.take().0
+                    } else {
+                        memory.add(batch_bytes);
+                        Vec::new()
+                    };
                 Some(SpilledPush {
                     hashes,
                     batches_to_write,
@@ -177,7 +133,7 @@ impl PartitionSlot {
 #[derive(Default)]
 struct PartitionStore {
     slot: Mutex<PartitionSlot>,
-    writer: AsyncMutex<Option<SpillWriter>>,
+    writer: SpillWriterSlot,
 }
 
 #[derive(Clone, Copy)]
@@ -271,24 +227,14 @@ impl BuildSpillPool {
     }
 
     async fn write_batches(&self, id: StoreId, batches: Vec<RecordBatch>) -> EngineResult<()> {
-        if batches.is_empty() {
-            return Ok(());
-        }
-        let mut writer_guard = self.store(id).writer.lock().await;
-        if writer_guard.is_none() {
-            *writer_guard = Some(
-                SpillWriter::create(
-                    self.config.spill_dir.clone(),
-                    self.config.schema.clone(),
-                    &self.config.runtime,
-                )
-                .await?,
-            );
-        }
-        writer_guard
-            .as_mut()
-            .expect("writer initialized above")
-            .append_batches(batches, &self.config.runtime)
+        self.store(id)
+            .writer
+            .append_batches(
+                &self.config.spill_dir,
+                &self.config.schema,
+                batches,
+                &self.config.runtime,
+            )
             .await
     }
 
@@ -297,6 +243,7 @@ impl BuildSpillPool {
         part_id: usize,
         buffer: PartitionBuffer,
     ) -> EngineResult<()> {
+        debug_assert_eq!(buffer.row_count(), buffer.hashes.len());
         self.append_buffer(StoreId::Partition(part_id), buffer)
             .await
     }
@@ -329,6 +276,7 @@ impl BuildSpillPool {
         if buffer.is_empty() {
             return;
         }
+        debug_assert_eq!(buffer.row_count(), buffer.hashes.len());
         let spilled_hashes = self.partitions[part_id]
             .slot
             .get_mut()
@@ -369,7 +317,7 @@ impl BuildSpillPool {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             match &*slot {
-                PartitionSlot::Spilled(pending)
+                PartitionSlot::Spilled { pending, .. }
                     if pending.bytes > 0 && best_spilled.is_none_or(|(_, b)| pending.bytes > b) =>
                 {
                     best_spilled = Some((id, pending.bytes));
@@ -410,7 +358,7 @@ impl BuildSpillPool {
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
                         match &mut *slot {
-                            PartitionSlot::Spilled(pending) if pending.bytes > 0 => {
+                            PartitionSlot::Spilled { pending, .. } if pending.bytes > 0 => {
                                 let (batches, bytes) = pending.take();
                                 self.memory.release(bytes);
                                 Some(batches)
@@ -437,7 +385,10 @@ impl BuildSpillPool {
                         match &mut *slot {
                             PartitionSlot::Resident(buf) if !buf.is_empty() => {
                                 let buf = std::mem::take(buf);
-                                *slot = PartitionSlot::Spilled(BatchBuffer::default());
+                                *slot = PartitionSlot::Spilled {
+                                    pending: BatchBuffer::default(),
+                                    key_bytes: buf.key_bytes,
+                                };
                                 self.memory.release(buf.total_bytes());
                                 Some(buf)
                             }
@@ -476,7 +427,7 @@ impl BuildSpillPool {
             PartitionSlot::Resident(buf) => {
                 (BuildNullKeys::Resident(buf.data.batches), buf.data.bytes)
             }
-            PartitionSlot::Spilled(pending) => {
+            PartitionSlot::Spilled { pending, .. } => {
                 match finish_spill_writer(null_keys.writer.into_inner(), pending.batches, &config)
                     .await?
                 {
@@ -496,12 +447,13 @@ impl BuildSpillPool {
                     resident.push((part_id, buffer));
                 }
                 PartitionSlot::Resident(_) => {}
-                PartitionSlot::Spilled(pending) => {
+                PartitionSlot::Spilled { pending, key_bytes } => {
                     if let Some(file) =
                         finish_spill_writer(store.writer.into_inner(), pending.batches, &config)
                             .await?
                     {
-                        built_partitions[part_id] = BuildPartition::Spilled(file);
+                        built_partitions[part_id] =
+                            BuildPartition::Spilled(SpilledBuild { file, key_bytes });
                         has_spilled = true;
                     }
                 }
@@ -551,6 +503,15 @@ impl FinalizedSpills {
             .iter()
             .map(|(_, buf)| buf.projected_table_bytes(track_matches))
             .sum();
+        let mut max_spilled_needed: usize = self
+            .built_partitions
+            .iter()
+            .filter_map(|p| match p {
+                BuildPartition::Spilled(s) => Some(s.projected_table_bytes(track_matches)),
+                BuildPartition::Empty | BuildPartition::Resident(_) => None,
+            })
+            .max()
+            .unwrap_or(0);
 
         loop {
             let bloom_bytes = if self.has_spilled {
@@ -558,9 +519,18 @@ impl FinalizedSpills {
             } else {
                 0
             };
+            // When any keyed partition has spilled, reserve headroom for the largest spilled
+            // partition (capped at `limit`) so pinned resident tables plus Phase 2 DrainBudget
+            // stay within `limit` without starving single-chunk drains.
+            let drain_reserve = if self.has_spilled {
+                max_spilled_needed.min(limit)
+            } else {
+                0
+            };
             let used_projected = total_resident_projected
                 .saturating_add(*null_bytes)
-                .saturating_add(bloom_bytes);
+                .saturating_add(bloom_bytes)
+                .saturating_add(drain_reserve);
             if used_projected <= limit {
                 self.bloom_headroom = (!self.has_spilled).then_some(limit - used_projected);
                 return Ok(());
@@ -605,36 +575,128 @@ impl FinalizedSpills {
                     bloom.insert_mut(hash);
                 }
             }
+            let key_bytes = buf.key_bytes;
             let file = finish_spill_writer(None, buf.data.batches, config).await?;
             total_resident_projected = total_resident_projected.saturating_sub(part_projected);
             if let Some(file) = file {
-                self.built_partitions[part_id] = BuildPartition::Spilled(file);
+                let spilled = SpilledBuild { file, key_bytes };
+                max_spilled_needed =
+                    max_spilled_needed.max(spilled.projected_table_bytes(track_matches));
+                self.built_partitions[part_id] = BuildPartition::Spilled(spilled);
             }
         }
     }
 }
 
 async fn finish_spill_writer(
-    mut writer: Option<SpillWriter>,
+    writer: Option<SpillWriter>,
     pending: Vec<RecordBatch>,
     config: &SpillConfig,
+) -> EngineResult<Option<SpillFile>> {
+    write_spill_batches(
+        writer,
+        pending,
+        &config.schema,
+        &config.spill_dir,
+        &config.runtime,
+    )
+    .await
+}
+
+async fn write_spill_batches(
+    mut writer: Option<SpillWriter>,
+    pending: Vec<RecordBatch>,
+    schema: &SchemaRef,
+    spill_dir: &Arc<SpillDir>,
+    runtime: &StorageRuntime,
 ) -> EngineResult<Option<SpillFile>> {
     if writer.is_none() && pending.is_empty() {
         return Ok(None);
     }
     if writer.is_none() {
-        writer = Some(
-            SpillWriter::create(
-                config.spill_dir.clone(),
-                config.schema.clone(),
-                &config.runtime,
-            )
-            .await?,
-        );
+        writer = Some(SpillWriter::create(spill_dir.clone(), schema.clone(), runtime).await?);
     }
     let mut writer = writer.expect("writer initialized above");
     if !pending.is_empty() {
-        writer.append_batches(pending, &config.runtime).await?;
+        writer.append_batches(pending, runtime).await?;
     }
-    Ok(Some(writer.finish(&config.runtime).await?))
+    Ok(Some(writer.finish(runtime).await?))
+}
+
+pub(super) async fn reconcile_built_drain_headroom(
+    state: &mut HashBuildState,
+    limit: usize,
+    track_matches: bool,
+    runtime: &StorageRuntime,
+) -> EngineResult<()> {
+    loop {
+        let mut largest_resident: Option<(usize, usize)> = None;
+        let mut max_spilled_needed = 0usize;
+        for (part_id, part) in state.partitions.iter().enumerate() {
+            match part {
+                BuildPartition::Empty => {}
+                BuildPartition::Resident(table) => {
+                    let bytes = table.estimated_bytes();
+                    if largest_resident.is_none_or(|(_, best)| bytes > best) {
+                        largest_resident = Some((part_id, bytes));
+                    }
+                }
+                BuildPartition::Spilled(spilled) => {
+                    max_spilled_needed =
+                        max_spilled_needed.max(spilled.projected_table_bytes(track_matches));
+                }
+            }
+        }
+        let pinned = state.pinned_resident_bytes();
+        let drain_reserve = max_spilled_needed.min(limit);
+        if pinned.saturating_add(drain_reserve) <= limit {
+            return Ok(());
+        }
+        let null_bytes: usize = match &state.null_keys {
+            BuildNullKeys::Resident(batches) => {
+                batches.iter().map(RecordBatch::get_array_memory_size).sum()
+            }
+            BuildNullKeys::Spilled(_) => 0,
+        };
+        let spill_nulls = match largest_resident {
+            Some((_, part_bytes)) => null_bytes > part_bytes,
+            None => null_bytes > 0,
+        };
+        if spill_nulls {
+            let prev = std::mem::replace(&mut state.null_keys, BuildNullKeys::Resident(Vec::new()));
+            if let BuildNullKeys::Resident(batches) = prev
+                && let Some(file) = write_spill_batches(
+                    None,
+                    batches,
+                    &state.right_schema,
+                    &state.spill_dir,
+                    runtime,
+                )
+                .await?
+            {
+                state.null_keys = BuildNullKeys::Spilled(file);
+            }
+            continue;
+        }
+        let Some((part_id, _)) = largest_resident else {
+            return Ok(());
+        };
+        let BuildPartition::Resident(table) =
+            std::mem::replace(&mut state.partitions[part_id], BuildPartition::Empty)
+        else {
+            unreachable!("largest_resident points to a Resident partition");
+        };
+        let (batch, key_bytes) = table.into_batch_and_key_bytes();
+        if let Some(file) = write_spill_batches(
+            None,
+            vec![batch],
+            &state.right_schema,
+            &state.spill_dir,
+            runtime,
+        )
+        .await?
+        {
+            state.partitions[part_id] = BuildPartition::Spilled(SpilledBuild { file, key_bytes });
+        }
+    }
 }
