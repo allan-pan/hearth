@@ -20,6 +20,8 @@ Options:
   -f, --format <FMT>         Output format: table, csv, json [default: table]
       --timer                Print query real/user/sys timing after each query
       --threads <N>          Worker threads [default: available cores]
+      --memory-limit <SIZE>  Operator memory limit (B, K/M/G/T, KB/MB/GB/TB, KiB/MiB/GiB/TiB) [default: unlimited]
+      --spill-dir <DIR>      Directory for temporary spill files [default: system temp dir]
   -h, --help                 Print help
   -V, --version              Print version";
 
@@ -69,6 +71,8 @@ pub(crate) struct CliConfig {
     pub(crate) format: OutputFormat,
     pub(crate) timer: TimerMode,
     pub(crate) threads: Option<NonZeroUsize>,
+    pub(crate) memory_limit: Option<NonZeroUsize>,
+    pub(crate) spill_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,6 +96,8 @@ where
     let mut format = OutputFormat::Table;
     let mut timer = TimerMode::Off;
     let mut threads: Option<NonZeroUsize> = None;
+    let mut memory_limit: Option<NonZeroUsize> = None;
+    let mut spill_dir: Option<PathBuf> = None;
     let mut positional_only = false;
 
     let mut iter = args.into_iter().map(Into::into);
@@ -126,6 +132,12 @@ where
             ("--threads", _) => {
                 threads = Some(parse_non_zero_usize("--threads", &next_or_inline()?)?);
             }
+            ("--memory-limit", _) => {
+                memory_limit = parse_memory_limit(&next_or_inline()?)?;
+            }
+            ("--spill-dir", _) => {
+                spill_dir = Some(parse_spill_dir(next_or_inline()?)?);
+            }
             _ if arg.starts_with('-') => {
                 return Err(CliError::Recoverable(format!("unknown option: {arg}")));
             }
@@ -151,6 +163,8 @@ where
         format,
         timer,
         threads,
+        memory_limit,
+        spill_dir,
     }))
 }
 
@@ -190,6 +204,56 @@ fn parse_non_zero_usize(flag: &str, value: &str) -> CliResult<NonZeroUsize> {
     })
 }
 
+fn parse_memory_limit(value: &str) -> CliResult<Option<NonZeroUsize>> {
+    if value.eq_ignore_ascii_case("unlimited") {
+        return Ok(None);
+    }
+    let invalid = || {
+        CliError::Recoverable(format!(
+            "--memory-limit must be 'unlimited' or a positive byte size (e.g. 64K, 128MB, 1GiB), got '{value}'"
+        ))
+    };
+    let too_large = || CliError::Recoverable(format!("--memory-limit is too large: '{value}'"));
+    let digit_end = value
+        .bytes()
+        .position(|b| !b.is_ascii_digit())
+        .unwrap_or(value.len());
+    if digit_end == 0 {
+        return Err(invalid());
+    }
+    let (digits, suffix) = value.split_at(digit_end);
+    let multiplier: u64 = match suffix.to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "k" | "kib" => 1024,
+        "kb" => 1_000,
+        "m" | "mib" => 1024 * 1024,
+        "mb" => 1_000_000,
+        "g" | "gib" => 1024 * 1024 * 1024,
+        "gb" => 1_000_000_000,
+        "t" | "tib" => 1024 * 1024 * 1024 * 1024,
+        "tb" => 1_000_000_000_000,
+        _ => return Err(invalid()),
+    };
+    let amount: u64 = digits.parse().map_err(|_| too_large())?;
+    let bytes = amount
+        .checked_mul(multiplier)
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(too_large)?;
+    let limit = NonZeroUsize::new(bytes).ok_or_else(|| {
+        CliError::Recoverable("--memory-limit must be greater than zero".to_owned())
+    })?;
+    Ok(Some(limit))
+}
+
+fn parse_spill_dir(value: String) -> CliResult<PathBuf> {
+    if value.is_empty() {
+        return Err(CliError::Recoverable(
+            "--spill-dir path must not be empty".to_owned(),
+        ));
+    }
+    Ok(PathBuf::from(value))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,6 +269,8 @@ mod tests {
                 format: OutputFormat::Table,
                 timer: TimerMode::Off,
                 threads: None,
+                memory_limit: None,
+                spill_dir: None,
             })
         );
 
@@ -228,6 +294,9 @@ mod tests {
                 "--format=CSV",
                 "--timer",
                 "--threads=4",
+                "--memory-limit=512MiB",
+                "--spill-dir",
+                "/var/tmp/hearth-spill",
             ],
             true,
         )
@@ -240,6 +309,8 @@ mod tests {
                 format: OutputFormat::Csv,
                 timer: TimerMode::On,
                 threads: NonZeroUsize::new(4),
+                memory_limit: NonZeroUsize::new(512 * 1024 * 1024),
+                spill_dir: Some(PathBuf::from("/var/tmp/hearth-spill")),
             })
         );
 
@@ -292,5 +363,119 @@ mod tests {
         assert!(parse_args(["--help=foo"], false).is_err());
         assert!(parse_args(["--version=1"], true).is_err());
         assert!(parse_args(["/a", "--timer=on"], true).is_err());
+    }
+
+    #[test]
+    fn parses_memory_limit_suffixes_and_rejects_invalid_values() {
+        for (input, expected) in [
+            ("4096", 4096),
+            ("4096B", 4096),
+            ("4096b", 4096),
+            ("64K", 64 * 1024),
+            ("64k", 64 * 1024),
+            ("64KiB", 64 * 1024),
+            ("64kib", 64 * 1024),
+            ("64KB", 64_000),
+            ("64kb", 64_000),
+            ("128M", 128 * 1024 * 1024),
+            ("128MiB", 128 * 1024 * 1024),
+            ("128MB", 128_000_000),
+            ("1G", 1024 * 1024 * 1024),
+            ("1GiB", 1024 * 1024 * 1024),
+            ("2gb", 2_000_000_000),
+            (
+                &format!("{}K", usize::MAX / 1024),
+                (usize::MAX / 1024) * 1024,
+            ),
+            (&usize::MAX.to_string(), usize::MAX),
+        ] {
+            let CliAction::Run(cfg) =
+                parse_args(["/data", "--memory-limit", input], false).unwrap()
+            else {
+                panic!("expected Run for {input}");
+            };
+            assert_eq!(cfg.memory_limit, NonZeroUsize::new(expected), "{input}");
+        }
+
+        #[cfg(target_pointer_width = "64")]
+        for (input, expected) in [
+            ("1T", 1024 * 1024 * 1024 * 1024),
+            ("1TiB", 1024 * 1024 * 1024 * 1024),
+            ("1TB", 1_000_000_000_000),
+            ("2tb", 2_000_000_000_000),
+        ] {
+            let CliAction::Run(cfg) =
+                parse_args(["/data", "--memory-limit", input], false).unwrap()
+            else {
+                panic!("expected Run for {input}");
+            };
+            assert_eq!(cfg.memory_limit, NonZeroUsize::new(expected), "{input}");
+        }
+
+        for zero in ["0", "0B", "0K", "0KB", "0MiB", "0GB", "0TB"] {
+            let err = parse_args(["/data", "--memory-limit", zero], false)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("greater than zero"), "{zero}: {err}");
+        }
+
+        let mul_overflow = format!("{}K", usize::MAX / 1024 + 1);
+        for overflow in [mul_overflow.as_str(), "999999999999999999999999999999"] {
+            let err = parse_args(["/data", "--memory-limit", overflow], false)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("too large"), "{overflow}: {err}");
+        }
+
+        for malformed in [
+            "",
+            "-64K",
+            "+64K",
+            "1.5G",
+            "MiB",
+            "10PB",
+            "10ki",
+            "64K ",
+            " 64K",
+            "999999999999999999999999999999foo",
+        ] {
+            let err = parse_args(["/data", "--memory-limit", malformed], false)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("positive byte size"), "{malformed}: {err}");
+        }
+
+        assert!(parse_args(["/data", "--memory-limit"], false).is_err());
+        assert!(parse_args(["/data", "--memory-limit="], false).is_err());
+        assert!(parse_args(["/data", "--spill-dir"], false).is_err());
+        assert!(parse_args(["/data", "--spill-dir="], false).is_err());
+        assert!(parse_args(["/data", "--spill-dir", ""], false).is_err());
+
+        let CliAction::Run(cfg) = parse_args(
+            [
+                "/data",
+                "--memory-limit=64K",
+                "--memory-limit=128KiB",
+                "--spill-dir=/a",
+                "--spill-dir=/b",
+            ],
+            false,
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(cfg.memory_limit, NonZeroUsize::new(128 * 1024));
+        assert_eq!(cfg.spill_dir, Some(PathBuf::from("/b")));
+
+        for val in ["unlimited", "UNLIMITED", "Unlimited"] {
+            let CliAction::Run(cfg) = parse_args(
+                ["/data", "--memory-limit=64K", "--memory-limit", val],
+                false,
+            )
+            .unwrap() else {
+                panic!("expected Run for {val}");
+            };
+            assert_eq!(cfg.memory_limit, None, "{val}");
+        }
     }
 }
