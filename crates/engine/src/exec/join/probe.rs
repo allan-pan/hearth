@@ -69,6 +69,14 @@ impl HashProbeOp {
         })
     }
 
+    pub(crate) fn join_type(&self) -> JoinType {
+        self.join_type
+    }
+
+    pub(crate) fn left_schema(&self) -> &SchemaRef {
+        &self.left_schema
+    }
+
     pub fn validate_against_build(&self, build: &HashBuildSink) -> EngineResult<()> {
         self.validate_build_contract(build.join_type, &build.right_schema, &build.key_types)?;
         Ok(())

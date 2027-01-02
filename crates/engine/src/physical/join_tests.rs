@@ -86,7 +86,7 @@ fn plans_hash_join_variants_residual_filter_and_chained_joins_in_topological_ord
         inner_with_residual.to_string(),
         concat!(
             "P1: Scan(customers) → HashBuildSink: INNER, keys=[#0 c_id]\n",
-            "P2: Scan(orders) → HashProbeOp: INNER, build=P1, keys=[#1 cust_id], filter=[#2 amount > #5 tier] → Project: #0 o_id, #5 tier → CollectSink"
+            "P2: Scan(orders, rf=[P1]) → HashProbeOp: INNER, build=P1, keys=[#1 cust_id], filter=[#2 amount > #5 tier] → Project: #0 o_id, #5 tier → CollectSink"
         )
     );
     assert!(inner_with_residual.pipelines[0].is_parallelizable(&[]));
@@ -124,7 +124,7 @@ fn plans_hash_join_variants_residual_filter_and_chained_joins_in_topological_ord
         concat!(
             "P1: Scan(customers) → HashBuildSink: INNER, keys=[#0 c_id]\n",
             "P2: Scan(nations) → HashBuildSink: LEFT, keys=[#0 n_id]\n",
-            "P3: Scan(orders) → HashProbeOp: INNER, build=P1, keys=[#1 cust_id] → HashProbeOp: LEFT, build=P2, keys=[#4 nation_id] → Project: #0 o_id, #7 name → CollectSink"
+            "P3: Scan(orders, rf=[P1]) → HashProbeOp: INNER, build=P1, keys=[#1 cust_id] → HashProbeOp: LEFT, build=P2, keys=[#4 nation_id] → Project: #0 o_id, #7 name → CollectSink"
         )
     );
 
@@ -161,8 +161,8 @@ fn plans_hash_join_variants_residual_filter_and_chained_joins_in_topological_ord
         right_deep.to_string(),
         concat!(
             "P1: Scan(nations) → HashBuildSink: INNER, keys=[#0 n_id]\n",
-            "P2: Scan(customers) → HashProbeOp: INNER, build=P1, keys=[#1 nation_id] → HashBuildSink: INNER, keys=[#0 c_id]\n",
-            "P3: Scan(orders) → HashProbeOp: INNER, build=P2, keys=[#1 cust_id] → CollectSink"
+            "P2: Scan(customers, rf=[P1]) → HashProbeOp: INNER, build=P1, keys=[#1 nation_id] → HashBuildSink: INNER, keys=[#0 c_id]\n",
+            "P3: Scan(orders, rf=[P2]) → HashProbeOp: INNER, build=P2, keys=[#1 cust_id] → CollectSink"
         )
     );
 
@@ -186,8 +186,8 @@ fn plans_hash_join_variants_residual_filter_and_chained_joins_in_topological_ord
         concat!(
             "P1: Scan(customers) → HashBuildSink: INNER, keys=[#0 c_id]\n",
             "P2: Scan(nations) → HashBuildSink: INNER, keys=[#0 n_id]\n",
-            "P3: Scan(customers) → HashProbeOp: INNER, build=P2, keys=[#1 nation_id] → HashBuildSink: INNER, keys=[#0 c_id]\n",
-            "P4: Scan(orders) → HashProbeOp: INNER, build=P1, keys=[#1 cust_id] → HashProbeOp: INNER, build=P3, keys=[#0 o_id] → CollectSink"
+            "P3: Scan(customers, rf=[P2]) → HashProbeOp: INNER, build=P2, keys=[#1 nation_id] → HashBuildSink: INNER, keys=[#0 c_id]\n",
+            "P4: Scan(orders, rf=[P1, P3]) → HashProbeOp: INNER, build=P1, keys=[#1 cust_id] → HashProbeOp: INNER, build=P3, keys=[#0 o_id] → CollectSink"
         )
     );
 }
@@ -205,7 +205,7 @@ fn hash_join_breaks_ordering_for_sort_and_group_by_and_skips_scan_pushdowns() {
         ordered_after_join.to_string(),
         concat!(
             "P1: Scan(customers) → HashBuildSink: INNER, keys=[#0 c_id]\n",
-            "P2: Scan(orders) → HashProbeOp: INNER, build=P1, keys=[#1 cust_id] → Project: #0 o_id → SortSink: #0 o_id ASC NULLS LAST\n",
+            "P2: Scan(orders, rf=[P1]) → HashProbeOp: INNER, build=P1, keys=[#1 cust_id] → Project: #0 o_id → SortSink: #0 o_id ASC NULLS LAST\n",
             "P3: SlotSource(P2) → CollectSink"
         )
     );
@@ -407,8 +407,325 @@ fn plans_mixed_asof_and_hash_joins_preserving_single_worker_streaming_asof() {
         concat!(
             "P1: Scan(symbols) → HashBuildSink: INNER, keys=[#0 symbol]\n",
             "P2: Scan(quotes) → AsofBuildSink: ts=#0 ts, keys=[#1 symbol]\n",
-            "P3: Scan(trades) → HashProbeOp: INNER, build=P1, keys=[#1 symbol] → AsofProbe: LEFT, build=P2, ts=#0 ts, op=>=, keys=[#1 symbol] → Project: #2 price, #4 sector, #7 bid → CollectSink"
+            "P3: Scan(trades, rf=[P1]) → HashProbeOp: INNER, build=P1, keys=[#1 symbol] → AsofProbe: LEFT, build=P2, ts=#0 ts, op=>=, keys=[#1 symbol] → Project: #2 price, #4 sector, #7 bid → CollectSink"
         )
+    );
+}
+
+#[test]
+fn runtime_filter_attachment_traces_through_filter_project_and_inner_join_and_skips_unsafe_shapes()
+{
+    let cat = join_catalog();
+    let runtime = Arc::new(StorageRuntime::new(1).unwrap());
+    let scan_of = |name: &str, projection: Option<Vec<usize>>| {
+        let snap = crate::catalog::Catalog::table(&cat, name).unwrap();
+        LogicalPlan::Scan {
+            table: name.into(),
+            snapshot: snap,
+            projection,
+        }
+    };
+    let col = |index: usize, name: &str| Expr::Column {
+        index,
+        name: name.into(),
+    };
+
+    let right_plan = plan_sql_with(
+        "SELECT o.o_id, c.c_id FROM orders o RIGHT JOIN customers c ON o.cust_id = c.c_id",
+        &cat,
+    )
+    .unwrap();
+    let PhysicalSource::Scan(right_scan) = &right_plan.pipelines[1].source else {
+        panic!("expected Scan source");
+    };
+    let PhysicalSink::HashBuild(right_build) = &right_plan.pipelines[0].sink else {
+        panic!("expected HashBuild sink");
+    };
+    assert_eq!(
+        right_build.runtime_filter_demand(),
+        RuntimeFilterDemand::MinMaxAndBloom
+    );
+    assert_eq!(
+        right_scan.runtime_filters,
+        vec![RuntimeFilterSpec {
+            build_slot: SlotId(0),
+            key_proj_indices: vec![Some(1)],
+        }]
+    );
+
+    for sql in [
+        "SELECT o.o_id FROM orders o LEFT JOIN customers c ON o.cust_id = c.c_id",
+        "SELECT o.o_id FROM orders o FULL OUTER JOIN customers c ON o.cust_id = c.c_id",
+    ] {
+        let p = plan_sql_with(sql, &cat).unwrap();
+        let PhysicalSource::Scan(scan) = &p.pipelines[1].source else {
+            panic!("expected Scan source");
+        };
+        assert!(scan.runtime_filters.is_empty(), "{sql}");
+    }
+
+    let left_with_reordered_proj_and_filter = LogicalPlan::Project {
+        input: Box::new(LogicalPlan::Filter {
+            input: Box::new(scan_of("orders", Some(vec![2, 1]))),
+            predicate: Expr::Binary {
+                left: Box::new(col(0, "amount")),
+                op: crate::expr::BinaryOp::Gt,
+                right: Box::new(Expr::Literal(crate::expr::ScalarValue::Int64(0))),
+            },
+        }),
+        exprs: vec![
+            (col(1, "cust_id"), "cid".into()),
+            (
+                Expr::Binary {
+                    left: Box::new(col(0, "amount")),
+                    op: crate::expr::BinaryOp::Add,
+                    right: Box::new(Expr::Literal(crate::expr::ScalarValue::Int64(1))),
+                },
+                "amt_plus_1".into(),
+            ),
+        ],
+    };
+    let composite_partial_key_join = LogicalPlan::Join(Box::new(Join {
+        left: left_with_reordered_proj_and_filter,
+        right: scan_of("customers", None),
+        join_type: JoinType::Inner,
+        eq_keys: vec![
+            (col(0, "cid"), col(0, "c_id")),
+            (col(1, "amt_plus_1"), col(2, "tier")),
+        ],
+        filter: None,
+    }));
+    let composite_plan = plan(&composite_partial_key_join, runtime.clone()).unwrap();
+    let PhysicalSource::Scan(scan) = &composite_plan.pipelines[1].source else {
+        panic!("expected Scan source");
+    };
+    assert_eq!(scan.projection.columns, vec!["amount", "cust_id"]);
+    let PhysicalSink::HashBuild(composite_build) = &composite_plan.pipelines[0].sink else {
+        panic!("expected HashBuild sink");
+    };
+    assert_eq!(
+        composite_build.runtime_filter_demand(),
+        RuntimeFilterDemand::MinMaxOnly
+    );
+    assert_eq!(
+        scan.runtime_filters,
+        vec![RuntimeFilterSpec {
+            build_slot: SlotId(0),
+            key_proj_indices: vec![Some(1), None],
+        }]
+    );
+
+    let limited_left_join = LogicalPlan::Join(Box::new(Join {
+        left: LogicalPlan::Limit {
+            input: Box::new(scan_of("orders", None)),
+            skip: 0,
+            fetch: Some(10),
+        },
+        right: scan_of("customers", None),
+        join_type: JoinType::Inner,
+        eq_keys: vec![(col(1, "cust_id"), col(0, "c_id"))],
+        filter: None,
+    }));
+    let limited_plan = plan(&limited_left_join, runtime.clone()).unwrap();
+    let PhysicalSource::Scan(scan) = &limited_plan.pipelines[1].source else {
+        panic!("expected Scan source");
+    };
+    assert_eq!(scan.limit, Some(10));
+    assert!(scan.runtime_filters.is_empty());
+    let PhysicalSink::HashBuild(limited_build) = &limited_plan.pipelines[0].sink else {
+        panic!("expected HashBuild sink");
+    };
+    assert_eq!(
+        limited_build.runtime_filter_demand(),
+        RuntimeFilterDemand::None
+    );
+
+    let filtered_limit_left_join = LogicalPlan::Join(Box::new(Join {
+        left: LogicalPlan::Limit {
+            input: Box::new(LogicalPlan::Filter {
+                input: Box::new(scan_of("orders", None)),
+                predicate: Expr::Binary {
+                    left: Box::new(col(2, "amount")),
+                    op: crate::expr::BinaryOp::Gt,
+                    right: Box::new(Expr::Literal(crate::expr::ScalarValue::Int64(0))),
+                },
+            }),
+            skip: 0,
+            fetch: Some(10),
+        },
+        right: scan_of("customers", None),
+        join_type: JoinType::Inner,
+        eq_keys: vec![(col(1, "cust_id"), col(0, "c_id"))],
+        filter: None,
+    }));
+    let filtered_limit_plan = plan(&filtered_limit_left_join, runtime.clone()).unwrap();
+    let PhysicalSource::Scan(scan) = &filtered_limit_plan.pipelines[1].source else {
+        panic!("expected Scan source");
+    };
+    assert_eq!(scan.limit, None);
+    assert!(scan.runtime_filters.is_empty());
+
+    let outer_then_inner = plan_sql_with(
+        "SELECT o.o_id FROM orders o \
+         LEFT JOIN customers c ON o.cust_id = c.c_id \
+         INNER JOIN nations n ON o.o_id = n.n_id",
+        &cat,
+    )
+    .unwrap();
+    let PhysicalSource::Scan(scan) = &outer_then_inner.pipelines[2].source else {
+        panic!("expected Scan source");
+    };
+    assert!(scan.runtime_filters.is_empty());
+
+    let right_then_inner = plan_sql_with(
+        "SELECT o.o_id FROM orders o \
+         RIGHT JOIN customers c ON o.cust_id = c.c_id \
+         INNER JOIN nations n ON o.o_id = n.n_id",
+        &cat,
+    )
+    .unwrap();
+    let PhysicalSource::Scan(scan) = &right_then_inner.pipelines[2].source else {
+        panic!("expected Scan source");
+    };
+    assert_eq!(
+        scan.runtime_filters,
+        vec![RuntimeFilterSpec {
+            build_slot: SlotId(0),
+            key_proj_indices: vec![Some(1)],
+        }]
+    );
+
+    let inner_then_right = plan_sql_with(
+        "SELECT o.o_id FROM orders o \
+         INNER JOIN customers c ON o.cust_id = c.c_id \
+         RIGHT JOIN nations n ON o.o_id = n.n_id",
+        &cat,
+    )
+    .unwrap();
+    let PhysicalSource::Scan(scan) = &inner_then_right.pipelines[2].source else {
+        panic!("expected Scan source");
+    };
+    assert_eq!(
+        scan.runtime_filters,
+        vec![
+            RuntimeFilterSpec {
+                build_slot: SlotId(0),
+                key_proj_indices: vec![Some(1)],
+            },
+            RuntimeFilterSpec {
+                build_slot: SlotId(1),
+                key_proj_indices: vec![Some(0)],
+            },
+        ]
+    );
+
+    let inner_then_inner_on_right_col = plan_sql_with(
+        "SELECT o.o_id, n.name FROM orders o \
+         INNER JOIN customers c ON o.cust_id = c.c_id \
+         INNER JOIN nations n ON c.nation_id = n.n_id",
+        &cat,
+    )
+    .unwrap();
+    let PhysicalSource::Scan(scan) = &inner_then_inner_on_right_col.pipelines[2].source else {
+        panic!("expected Scan source");
+    };
+    assert_eq!(
+        scan.runtime_filters,
+        vec![
+            RuntimeFilterSpec {
+                build_slot: SlotId(0),
+                key_proj_indices: vec![Some(1)],
+            },
+            RuntimeFilterSpec {
+                build_slot: SlotId(1),
+                key_proj_indices: vec![None],
+            },
+        ]
+    );
+
+    let expr_key_join = plan_sql_with(
+        "SELECT o.o_id FROM orders o INNER JOIN customers c ON o.cust_id + 1 = c.c_id",
+        &cat,
+    )
+    .unwrap();
+    let PhysicalSource::Scan(scan) = &expr_key_join.pipelines[1].source else {
+        panic!("expected Scan source");
+    };
+    let PhysicalSink::HashBuild(expr_build) = &expr_key_join.pipelines[0].sink else {
+        panic!("expected HashBuild sink");
+    };
+    assert_eq!(
+        expr_build.runtime_filter_demand(),
+        RuntimeFilterDemand::EmptyOnly
+    );
+    assert_eq!(
+        scan.runtime_filters,
+        vec![RuntimeFilterSpec {
+            build_slot: SlotId(0),
+            key_proj_indices: vec![None],
+        }]
+    );
+
+    let cast_left_join = LogicalPlan::Join(Box::new(Join {
+        left: LogicalPlan::Project {
+            input: Box::new(scan_of("orders", None)),
+            exprs: vec![(
+                Expr::Cast {
+                    expr: Box::new(col(1, "cust_id")),
+                    to: DataType::Int64,
+                },
+                "cid".into(),
+            )],
+        },
+        right: scan_of("customers", None),
+        join_type: JoinType::Inner,
+        eq_keys: vec![(col(0, "cid"), col(0, "c_id"))],
+        filter: None,
+    }));
+    let cast_plan = plan(&cast_left_join, runtime).unwrap();
+    let PhysicalSource::Scan(scan) = &cast_plan.pipelines[1].source else {
+        panic!("expected Scan source");
+    };
+    assert_eq!(
+        scan.runtime_filters,
+        vec![RuntimeFilterSpec {
+            build_slot: SlotId(0),
+            key_proj_indices: vec![None],
+        }]
+    );
+
+    let mut asof_cat = MemoryCatalog::new();
+    let ts_schema = Arc::new(Schema::new(vec![
+        Field::new("ts", crate::types::TIMESTAMP_NANOS, false),
+        Field::new("k", DataType::Int64, false),
+    ]));
+    asof_cat.register("t", Snapshot::empty(ts_schema.clone()));
+    asof_cat.register("q", Snapshot::empty(ts_schema));
+    asof_cat.register(
+        "d",
+        Snapshot::empty(Arc::new(Schema::new(vec![Field::new(
+            "k",
+            DataType::Int64,
+            false,
+        )]))),
+    );
+    let asof_then_hash = plan_sql_with(
+        "SELECT t.k FROM t \
+         ASOF JOIN q MATCH_CONDITION (t.ts >= q.ts) ON t.k = q.k \
+         INNER JOIN d ON t.k = d.k",
+        &asof_cat,
+    )
+    .unwrap();
+    let PhysicalSource::Scan(scan) = &asof_then_hash.pipelines[2].source else {
+        panic!("expected Scan source");
+    };
+    assert!(scan.runtime_filters.is_empty());
+    let PhysicalSink::HashBuild(asof_hash_build) = &asof_then_hash.pipelines[1].sink else {
+        panic!("expected HashBuild sink");
+    };
+    assert_eq!(
+        asof_hash_build.runtime_filter_demand(),
+        RuntimeFilterDemand::None
     );
 }
 

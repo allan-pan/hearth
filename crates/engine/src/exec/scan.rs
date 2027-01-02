@@ -8,7 +8,10 @@ use storage::scan::{Predicate, Projection};
 use storage::stream::{self, ScanHandle, ScanWorker};
 use storage::table::Snapshot;
 
-use crate::error::EngineResult;
+use crate::error::{EngineError, EngineResult};
+use crate::exec::join::{
+    CompiledRuntimeFilters, RuntimeFilterInit, RuntimeFilterScratch, RuntimeFilterSpec,
+};
 use crate::exec::{ExecContext, SlotValue, Source};
 
 pub struct ScanSource {
@@ -18,6 +21,7 @@ pub struct ScanSource {
     pub predicate: Predicate,
     pub limit: Option<usize>,
     pub table: String,
+    pub runtime_filters: Vec<RuntimeFilterSpec>,
 }
 
 impl ScanSource {
@@ -34,6 +38,7 @@ impl ScanSource {
             projection,
             predicate: Predicate::True,
             limit: None,
+            runtime_filters: Vec::new(),
         }
     }
 
@@ -48,41 +53,112 @@ impl ScanSource {
     }
 }
 
+pub struct ScanSourceGlobal(ScanGlobalState);
+
+enum ScanGlobalState {
+    Empty,
+    Active {
+        handle: ScanHandle,
+        filters: Option<CompiledRuntimeFilters>,
+    },
+}
+
+pub struct ScanSourceLocal(ScanLocalState);
+
+enum ScanLocalState {
+    Empty,
+    Active {
+        worker: ScanWorker,
+        scratch: RuntimeFilterScratch,
+    },
+}
+
 impl Source for ScanSource {
-    type Global = ScanHandle;
-    type Local = ScanWorker;
+    type Global = ScanSourceGlobal;
+    type Local = ScanSourceLocal;
 
     async fn init_global(
         &self,
-        _slots: &[SlotValue],
-        _ctx: &ExecContext,
+        slots: &[SlotValue],
+        ctx: &ExecContext,
         worker_count: usize,
     ) -> EngineResult<Self::Global> {
-        Ok(stream::scan_parallel_async(
+        if self.limit.is_some() && !self.runtime_filters.is_empty() {
+            return Err(EngineError::Execution(
+                "runtime filters cannot be attached to a scan with a pushed-down limit".into(),
+            ));
+        }
+
+        let mut effective_predicate = self.predicate.clone();
+        let filters = if !self.runtime_filters.is_empty() {
+            match CompiledRuntimeFilters::compile(
+                &self.runtime_filters,
+                slots,
+                &self.projection,
+                &self.snapshot.schema,
+                &mut effective_predicate,
+                ctx.enable_runtime_filters,
+            )? {
+                RuntimeFilterInit::Empty => return Ok(ScanSourceGlobal(ScanGlobalState::Empty)),
+                RuntimeFilterInit::Active(compiled) => compiled.has_blooms().then_some(compiled),
+            }
+        } else {
+            None
+        };
+
+        let handle = stream::scan_parallel_async(
             &self.runtime,
             &self.snapshot,
             &self.projection,
-            &self.predicate,
+            &effective_predicate,
             self.limit,
             worker_count,
         )
-        .await?)
+        .await?;
+        Ok(ScanSourceGlobal(ScanGlobalState::Active {
+            handle,
+            filters,
+        }))
     }
 
     fn init_local(&self, global: &Self::Global, _worker_id: usize) -> Self::Local {
-        global.worker()
+        match &global.0 {
+            ScanGlobalState::Empty => ScanSourceLocal(ScanLocalState::Empty),
+            ScanGlobalState::Active { handle, .. } => ScanSourceLocal(ScanLocalState::Active {
+                worker: handle.worker(),
+                scratch: RuntimeFilterScratch::default(),
+            }),
+        }
     }
 
     async fn next(
         &self,
-        _global: &Self::Global,
+        global: &Self::Global,
         local: &mut Self::Local,
     ) -> EngineResult<Option<RecordBatch>> {
-        Ok(local.next_batch().await.transpose()?)
+        let (ScanGlobalState::Active { filters, .. }, ScanLocalState::Active { worker, scratch }) =
+            (&global.0, &mut local.0)
+        else {
+            return Ok(None);
+        };
+        let Some(filters) = filters else {
+            return Ok(worker.next_batch().await.transpose()?);
+        };
+        loop {
+            let Some(batch) = worker.next_batch().await.transpose()? else {
+                return Ok(None);
+            };
+            if let Some(filtered) = filters.filter_batch(batch, scratch)? {
+                return Ok(Some(filtered));
+            }
+            tokio::task::consume_budget().await;
+        }
     }
 
     fn cancel(&self, global: &Self::Global) {
-        global.cancel();
+        if let ScanGlobalState::Active { handle, .. } = &global.0 {
+            handle.cancel();
+        }
     }
 }
 
@@ -97,6 +173,16 @@ impl fmt::Display for ScanSource {
         }
         if let Some(limit) = self.limit {
             write!(f, ", limit={limit}")?;
+        }
+        if !self.runtime_filters.is_empty() {
+            write!(f, ", rf=[")?;
+            for (i, rf) in self.runtime_filters.iter().enumerate() {
+                if i > 0 {
+                    write!(f, ", ")?;
+                }
+                write!(f, "{}", rf.build_slot)?;
+            }
+            write!(f, "]")?;
         }
         write!(f, ")")
     }
@@ -287,6 +373,7 @@ mod tests {
             projection: Projection::new(["name"]),
             predicate: Predicate::True,
             limit: None,
+            runtime_filters: Vec::new(),
         };
         let ctx = ExecContext::new(runtime.clone());
         let batch = runtime

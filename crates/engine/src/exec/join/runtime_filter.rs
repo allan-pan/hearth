@@ -2,16 +2,21 @@ use std::mem::size_of;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use arrow::array::{Array, AsArray, PrimitiveArray, StringViewArray};
-use arrow::buffer::NullBuffer;
-use arrow::compute::{max, max_string_view, min, min_string_view};
+use arrow::array::{Array, ArrayRef, AsArray, BooleanArray, PrimitiveArray, StringViewArray};
+use arrow::buffer::{BooleanBuffer, NullBuffer};
+use arrow::compute::{filter_record_batch, max, max_string_view, min, min_string_view};
 use arrow::datatypes::{
-    ArrowPrimitiveType, DataType, Date32Type, Decimal128Type, Int32Type, Int64Type, TimeUnit,
-    TimestampNanosecondType,
+    ArrowPrimitiveType, DataType, Date32Type, Decimal128Type, Int32Type, Int64Type, Schema,
+    TimeUnit, TimestampNanosecondType,
 };
+use arrow::record_batch::RecordBatch;
+use storage::scan::{CmpOp, Predicate, Projection};
 use storage::value::Literal;
 
+use crate::error::{EngineError, EngineResult};
 use crate::exec::hash_table::GroupConverter;
+use crate::exec::join::{compact_utf8_view, hash_key};
+use crate::exec::{SlotId, SlotValue, and_scan_predicate};
 
 pub(crate) const MIN_BLOOM_BYTES: usize = 2 * 1024;
 pub(crate) const MAX_BLOOM_BYTES: usize = 4 * 1024 * 1024;
@@ -31,18 +36,53 @@ const SALT: [u32; 8] = [
     0x5c6b_fb31,
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RuntimeFilterDemand {
+    None,
+    EmptyOnly,
+    MinMaxOnly,
+    MinMaxAndBloom,
+}
+
+impl RuntimeFilterDemand {
+    pub(crate) fn tracks_empty(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub(crate) fn tracks_min_max(self) -> bool {
+        matches!(self, Self::MinMaxOnly | Self::MinMaxAndBloom)
+    }
+
+    pub(crate) fn tracks_bloom(self) -> bool {
+        matches!(self, Self::MinMaxAndBloom)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeFilterSpec {
+    pub build_slot: SlotId,
+    pub key_proj_indices: Vec<Option<usize>>,
+}
+
 #[derive(Debug, Clone)]
-pub(crate) struct KeyMinMax {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "consumed by scan runtime filters")
-    )]
-    pub(crate) min: Literal,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "consumed by scan runtime filters")
-    )]
-    pub(crate) max: Literal,
+pub(crate) enum KeyBounds {
+    Single(Literal),
+    Range { min: Literal, max: Literal },
+}
+
+fn finish_bounds<T: Eq>(
+    bounds: Option<(T, T)>,
+    to_lit: impl Fn(T) -> Literal,
+) -> Option<KeyBounds> {
+    let (min, max) = bounds?;
+    if min == max {
+        Some(KeyBounds::Single(to_lit(min)))
+    } else {
+        Some(KeyBounds::Range {
+            min: to_lit(min),
+            max: to_lit(max),
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -160,45 +200,23 @@ impl MinMaxAccumulator {
         }
     }
 
-    pub(crate) fn finish(self) -> Option<KeyMinMax> {
+    pub(crate) fn finish(self) -> Option<KeyBounds> {
         match self {
-            Self::Int32(Some((min, max))) => Some(KeyMinMax {
-                min: Literal::Int32(min),
-                max: Literal::Int32(max),
-            }),
-            Self::Int64(Some((min, max))) => Some(KeyMinMax {
-                min: Literal::Int64(min),
-                max: Literal::Int64(max),
-            }),
-            Self::Date32(Some((min, max))) => Some(KeyMinMax {
-                min: Literal::Date32(min),
-                max: Literal::Date32(max),
-            }),
-            Self::Utf8(Some((min, max))) => Some(KeyMinMax {
-                min: Literal::Utf8(min),
-                max: Literal::Utf8(max),
-            }),
+            Self::Int32(bounds) => finish_bounds(bounds, Literal::Int32),
+            Self::Int64(bounds) => finish_bounds(bounds, Literal::Int64),
+            Self::Date32(bounds) => finish_bounds(bounds, Literal::Date32),
+            Self::Utf8(bounds) => finish_bounds(bounds, Literal::Utf8),
             Self::Decimal128 {
                 precision,
                 scale,
-                bounds: Some((min, max)),
-            } => Some(KeyMinMax {
-                min: Literal::Decimal128 {
-                    value: min,
-                    precision,
-                    scale,
-                },
-                max: Literal::Decimal128 {
-                    value: max,
-                    precision,
-                    scale,
-                },
+                bounds,
+            } => finish_bounds(bounds, |value| Literal::Decimal128 {
+                value,
+                precision,
+                scale,
             }),
-            Self::TimestampNanos(Some((min, max))) => Some(KeyMinMax {
-                min: Literal::TimestampNanos(min),
-                max: Literal::TimestampNanos(max),
-            }),
-            _ => None,
+            Self::TimestampNanos(bounds) => finish_bounds(bounds, Literal::TimestampNanos),
+            Self::Unsupported => None,
         }
     }
 }
@@ -372,10 +390,6 @@ impl SplitBlockBloom {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "consumed by scan runtime filters")
-    )]
     #[inline]
     pub(crate) fn contains(&self, hash: u64) -> bool {
         let block = &self.blocks[self.block_index(hash)];
@@ -393,307 +407,226 @@ impl SplitBlockBloom {
 pub(crate) enum RuntimeFilters {
     Empty,
     Active {
-        #[cfg_attr(
-            not(test),
-            expect(dead_code, reason = "consumed by scan runtime filters")
-        )]
-        key_ranges: Vec<Option<KeyMinMax>>,
+        key_ranges: Vec<Option<KeyBounds>>,
         bloom: Option<Arc<SplitBlockBloom>>,
-        #[cfg_attr(
-            not(test),
-            expect(dead_code, reason = "consumed by scan runtime filters")
-        )]
         converter: GroupConverter,
     },
 }
 
-#[cfg(test)]
-mod tests {
-    use std::mem::align_of;
+struct ActiveBloomFilter {
+    bloom: Arc<SplitBlockBloom>,
+    converter: GroupConverter,
+    col_indices: Vec<usize>,
+}
 
-    use arrow::array::{
-        BooleanArray, Date32Array, Decimal128Array, Float64Array, Int32Array, Int64Array,
-        TimestampNanosecondArray,
-    };
+#[derive(Default)]
+pub(crate) struct RuntimeFilterScratch {
+    key_arrays: Vec<ArrayRef>,
+    keep: Vec<bool>,
+}
 
-    use super::*;
-    use crate::exec::hash_table::build_converter;
-    use crate::exec::join::hash_key;
+pub(crate) enum RuntimeFilterInit {
+    Empty,
+    Active(CompiledRuntimeFilters),
+}
 
-    #[test]
-    fn runtime_filters_distinguishes_empty_and_active_builds() {
-        let empty = RuntimeFilters::Empty;
-        assert!(matches!(empty, RuntimeFilters::Empty));
+pub(crate) struct CompiledRuntimeFilters {
+    blooms: Vec<ActiveBloomFilter>,
+    projected_has_utf8_view: bool,
+}
 
-        let converter = build_converter(&[DataType::Int64]).unwrap();
-        let keys: arrow::array::ArrayRef = Arc::new(Int64Array::from(vec![1, 10]));
-        let rows = converter.convert_columns(&[keys]).unwrap();
-        let mut bloom = SplitBlockBloom::for_row_count(16).unwrap();
-        for row in rows.iter() {
-            bloom.insert_mut(hash_key(row.as_ref()));
-        }
-        let active = RuntimeFilters::Active {
-            key_ranges: vec![Some(KeyMinMax {
-                min: Literal::Int64(1),
-                max: Literal::Int64(10),
-            })],
-            bloom: Some(Arc::new(bloom)),
-            converter,
-        };
-        let RuntimeFilters::Active {
-            key_ranges,
-            bloom: Some(bloom),
-            converter,
-        } = active
-        else {
-            panic!("expected active runtime filters");
-        };
-        assert_eq!(key_ranges.len(), 1);
-        let probe: arrow::array::ArrayRef = Arc::new(Int64Array::from(vec![10]));
-        let probe_rows = converter.convert_columns(&[probe]).unwrap();
-        assert!(bloom.contains(hash_key(probe_rows.row(0).as_ref())));
-    }
+impl CompiledRuntimeFilters {
+    pub(crate) fn compile(
+        specs: &[RuntimeFilterSpec],
+        slots: &[SlotValue],
+        projection: &Projection,
+        snapshot_schema: &Schema,
+        effective_predicate: &mut Predicate,
+        enabled: bool,
+    ) -> EngineResult<RuntimeFilterInit> {
+        let mut blooms = Vec::new();
+        let mut any_empty = false;
 
-    #[test]
-    fn min_max_accumulates_and_merges_all_supported_types() {
-        let mut i32_a = MinMaxAccumulator::new(&DataType::Int32);
-        let mut i32_b = MinMaxAccumulator::new(&DataType::Int32);
-        i32_a.update(&Int32Array::from(vec![Some(10), None, Some(-5)]), None);
-        i32_b.update(&Int32Array::from(vec![Some(42), Some(0)]), None);
-        i32_a.merge(i32_b);
-        i32_a.merge(MinMaxAccumulator::new(&DataType::Int32));
-        let mut i32_empty = MinMaxAccumulator::new(&DataType::Int32);
-        i32_empty.merge(i32_a);
-        let mm = i32_empty.finish().unwrap();
-        assert!(matches!(mm.min, Literal::Int32(-5)));
-        assert!(matches!(mm.max, Literal::Int32(42)));
-
-        let mut i64_acc = MinMaxAccumulator::new(&DataType::Int64);
-        i64_acc.update(&Int64Array::from(vec![None, Some(100), Some(-200)]), None);
-        let mm = i64_acc.finish().unwrap();
-        assert!(matches!(mm.min, Literal::Int64(-200)));
-        assert!(matches!(mm.max, Literal::Int64(100)));
-
-        let mut d32_acc = MinMaxAccumulator::new(&DataType::Date32);
-        d32_acc.update(&Date32Array::from(vec![Some(19_000), Some(18_500)]), None);
-        let mm = d32_acc.finish().unwrap();
-        assert!(matches!(mm.min, Literal::Date32(18_500)));
-        assert!(matches!(mm.max, Literal::Date32(19_000)));
-
-        let mut s_a = MinMaxAccumulator::new(&DataType::Utf8View);
-        let mut s_b = MinMaxAccumulator::new(&DataType::Utf8View);
-        s_a.update(
-            &StringViewArray::from(vec![
-                Some("mid"),
-                None,
-                Some("a very long out-of-line string"),
-            ]),
-            None,
-        );
-        s_b.update(
-            &StringViewArray::from(vec![Some("zebra"), Some("ant")]),
-            None,
-        );
-        s_a.merge(s_b);
-        let mm = s_a.finish().unwrap();
-        assert!(matches!(mm.min, Literal::Utf8(ref s) if s == "a very long out-of-line string"));
-        assert!(matches!(mm.max, Literal::Utf8(ref s) if s == "zebra"));
-
-        let dec_dt = DataType::Decimal128(15, 2);
-        let mut dec_acc = MinMaxAccumulator::new(&dec_dt);
-        let dec_arr = Decimal128Array::from(vec![Some(500), None, Some(-125)])
-            .with_precision_and_scale(15, 2)
-            .unwrap();
-        dec_acc.update(&dec_arr, None);
-        let mm = dec_acc.finish().unwrap();
-        assert!(matches!(
-            mm.min,
-            Literal::Decimal128 {
-                value: -125,
-                precision: 15,
-                scale: 2
+        for spec in specs {
+            let build = spec.build_slot.get(slots)?.as_hash_build()?;
+            if !build.join_type.allows_probe_runtime_filter() {
+                return Err(EngineError::Execution(format!(
+                    "runtime filter for {} cannot attach to {} join build",
+                    spec.build_slot, build.join_type
+                )));
             }
-        ));
-        assert!(matches!(
-            mm.max,
-            Literal::Decimal128 {
-                value: 500,
-                precision: 15,
-                scale: 2
+            if spec.key_proj_indices.len() != build.key_types.len() {
+                return Err(EngineError::Execution(format!(
+                    "runtime filter for {} has {} keys, expected {}",
+                    spec.build_slot,
+                    spec.key_proj_indices.len(),
+                    build.key_types.len()
+                )));
             }
-        ));
 
-        let ts_dt = DataType::Timestamp(TimeUnit::Nanosecond, None);
-        let mut ts_acc = MinMaxAccumulator::new(&ts_dt);
-        ts_acc.update(
-            &TimestampNanosecondArray::from(vec![Some(900), Some(-50), None]),
-            None,
-        );
-        let mm = ts_acc.finish().unwrap();
-        assert!(matches!(mm.min, Literal::TimestampNanos(-50)));
-        assert!(matches!(mm.max, Literal::TimestampNanos(900)));
-    }
-
-    #[test]
-    fn min_max_respects_combined_valid_mask_embedded_nulls_slices_and_unsupported_types() {
-        let valid = NullBuffer::from(vec![false, true, true, true, false]);
-        let mut i64_acc = MinMaxAccumulator::new(&DataType::Int64);
-        i64_acc.update(
-            &Int64Array::from(vec![Some(-999), Some(10), None, Some(20), Some(999)]),
-            Some(&valid),
-        );
-        let mm = i64_acc.finish().unwrap();
-        assert!(matches!(mm.min, Literal::Int64(10)));
-        assert!(matches!(mm.max, Literal::Int64(20)));
-
-        let full_str = StringViewArray::from(vec![
-            Some("000"),
-            Some("aaa"),
-            Some("cat"),
-            None,
-            Some("dog"),
-            Some("zzz"),
-        ]);
-        let sliced_str = full_str.slice(1, 5);
-        let mut str_acc = MinMaxAccumulator::new(&DataType::Utf8View);
-        str_acc.update(&sliced_str, Some(&valid));
-        let mm = str_acc.finish().unwrap();
-        assert!(matches!(mm.min, Literal::Utf8(ref s) if s == "cat"));
-        assert!(matches!(mm.max, Literal::Utf8(ref s) if s == "dog"));
-
-        let all_masked = NullBuffer::from(vec![false, false]);
-        let mut empty_acc = MinMaxAccumulator::new(&DataType::Int64);
-        empty_acc.update(&Int64Array::from(vec![Some(1), Some(2)]), Some(&all_masked));
-        assert!(empty_acc.finish().is_none());
-
-        let mut f64_acc = MinMaxAccumulator::new(&DataType::Float64);
-        f64_acc.update(&Float64Array::from(vec![1.0, 2.0]), None);
-        assert!(f64_acc.finish().is_none());
-
-        let mut bool_acc = MinMaxAccumulator::new(&DataType::Boolean);
-        bool_acc.update(&BooleanArray::from(vec![true, false]), None);
-        assert!(bool_acc.finish().is_none());
-
-        let mut tz_acc = MinMaxAccumulator::new(&DataType::Timestamp(
-            TimeUnit::Nanosecond,
-            Some("UTC".into()),
-        ));
-        tz_acc.update(
-            &TimestampNanosecondArray::from(vec![Some(1)]).with_timezone("UTC"),
-            None,
-        );
-        assert!(tz_acc.finish().is_none());
-    }
-
-    #[test]
-    fn split_block_bloom_alignment_sizing_and_caps() {
-        assert_eq!(size_of::<BloomBlock>(), 32);
-        assert_eq!(align_of::<BloomBlock>(), 32);
-
-        assert!(SplitBlockBloom::for_row_count(0).is_none());
-        assert_eq!(
-            SplitBlockBloom::for_row_count(1).unwrap().byte_size(),
-            MIN_BLOOM_BYTES
-        );
-        assert_eq!(
-            SplitBlockBloom::for_row_count(2_000_000)
-                .unwrap()
-                .byte_size(),
-            MAX_BLOOM_BYTES
-        );
-        let max_rows = MAX_BLOOM_BYTES * 8 / MIN_USEFUL_BITS_PER_KEY;
-        assert_eq!(
-            SplitBlockBloom::for_row_count(max_rows)
-                .unwrap()
-                .byte_size(),
-            MAX_BLOOM_BYTES
-        );
-        assert!(SplitBlockBloom::for_row_count(max_rows + 1).is_none());
-        assert!(SplitBlockBloom::for_row_count(usize::MAX).is_none());
-
-        assert!(SplitBlockBloom::for_spilled_build(512 * 1024).is_none());
-        assert_eq!(
-            SplitBlockBloom::for_spilled_build(1024 * 1024)
-                .unwrap()
-                .byte_size(),
-            64 * 1024
-        );
-        assert_eq!(
-            SplitBlockBloom::for_spilled_build(20 * 1024 * 1024)
-                .unwrap()
-                .byte_size(),
-            1024 * 1024
-        );
-        assert_eq!(
-            SplitBlockBloom::for_spilled_build(64 * 1024 * 1024)
-                .unwrap()
-                .byte_size(),
-            MAX_SPILLED_BLOOM_BYTES
-        );
-
-        let small = SplitBlockBloom::for_row_count(100).unwrap();
-        let max_useful = small.bit_count() / MIN_USEFUL_BITS_PER_KEY;
-        assert!(!small.is_useful_for(0));
-        assert!(small.is_useful_for(max_useful));
-        assert!(!small.is_useful_for(max_useful + 1));
-    }
-
-    #[test]
-    fn split_block_bloom_zero_false_negatives_and_low_fpr() {
-        const N: u64 = 100_000;
-        let mut bloom = SplitBlockBloom::for_row_count(N as usize).unwrap();
-        for k in 0..N {
-            bloom.insert_mut(hash_key(&k.to_le_bytes()));
-        }
-
-        for k in 0..N {
-            assert!(
-                bloom.contains(hash_key(&k.to_le_bytes())),
-                "false negative for key {k}"
-            );
-        }
-
-        let false_positives = (N..2 * N)
-            .filter(|k| bloom.contains(hash_key(&k.to_le_bytes())))
-            .count();
-        let fpr = false_positives as f64 / N as f64;
-        assert!(fpr < 0.03, "unexpectedly high FPR: {fpr:.4}");
-    }
-
-    #[test]
-    fn split_block_bloom_concurrent_insert_and_partition_bit_independence() {
-        const N: u64 = 20_000;
-        let bloom = Arc::new(SplitBlockBloom::for_row_count(N as usize).unwrap());
-        let mask_low_58 = (1u64 << 58) - 1;
-        let fixed_top_bits = 17u64 << 58;
-
-        std::thread::scope(|scope| {
-            for t in 0..4u64 {
-                let bloom = bloom.clone();
-                scope.spawn(move || {
-                    for k in (t..N).step_by(4) {
-                        let h = (hash_key(&k.to_le_bytes()) & mask_low_58) | fixed_top_bits;
-                        bloom.insert(h);
+            let mut resolved_cols: Vec<Option<(usize, &str)>> =
+                Vec::with_capacity(spec.key_proj_indices.len());
+            for (key_idx, proj_opt) in spec.key_proj_indices.iter().enumerate() {
+                match *proj_opt {
+                    None => resolved_cols.push(None),
+                    Some(proj_idx) => {
+                        let col_name = projection.columns.get(proj_idx).ok_or_else(|| {
+                            EngineError::Execution(format!(
+                                "runtime filter projection index {proj_idx} out of bounds for {} projected columns",
+                                projection.columns.len()
+                            ))
+                        })?;
+                        let field = snapshot_schema.field_with_name(col_name).map_err(|_| {
+                            EngineError::Execution(format!(
+                                "runtime filter column '{col_name}' not found in scan schema"
+                            ))
+                        })?;
+                        if field.data_type() != &build.key_types[key_idx] {
+                            return Err(EngineError::Execution(format!(
+                                "runtime filter column '{col_name}' type {} does not match build key type {}",
+                                field.data_type(),
+                                build.key_types[key_idx]
+                            )));
+                        }
+                        resolved_cols.push(Some((proj_idx, col_name.as_str())));
                     }
-                });
+                }
             }
-        });
 
-        for k in 0..N {
-            let h = (hash_key(&k.to_le_bytes()) & mask_low_58) | fixed_top_bits;
-            assert!(bloom.contains(h));
+            if !enabled || any_empty {
+                continue;
+            }
+
+            match &build.runtime_filters {
+                None => {}
+                Some(RuntimeFilters::Empty) => {
+                    any_empty = true;
+                }
+                Some(RuntimeFilters::Active {
+                    key_ranges,
+                    bloom,
+                    converter,
+                }) => {
+                    debug_assert_eq!(resolved_cols.len(), key_ranges.len());
+                    for (resolved, bounds) in resolved_cols.iter().zip(key_ranges) {
+                        if let (Some((_, col_name)), Some(bounds)) = (resolved, bounds) {
+                            match bounds {
+                                KeyBounds::Single(val) => {
+                                    and_scan_predicate(
+                                        effective_predicate,
+                                        Predicate::compare(*col_name, CmpOp::Eq, val.clone()),
+                                    );
+                                }
+                                KeyBounds::Range { min, max } => {
+                                    and_scan_predicate(
+                                        effective_predicate,
+                                        Predicate::compare(*col_name, CmpOp::Ge, min.clone()),
+                                    );
+                                    and_scan_predicate(
+                                        effective_predicate,
+                                        Predicate::compare(*col_name, CmpOp::Le, max.clone()),
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(bloom) = bloom
+                        && let Some(col_indices) = resolved_cols
+                            .iter()
+                            .map(|r| r.map(|(idx, _)| idx))
+                            .collect::<Option<Vec<usize>>>()
+                    {
+                        blooms.push(ActiveBloomFilter {
+                            bloom: bloom.clone(),
+                            converter: converter.clone(),
+                            col_indices,
+                        });
+                    }
+                }
+            }
         }
 
-        let false_positives = (N..2 * N)
-            .filter(|k| {
-                let h = (hash_key(&k.to_le_bytes()) & mask_low_58) | fixed_top_bits;
-                bloom.contains(h)
-            })
-            .count();
-        let fpr = false_positives as f64 / N as f64;
-        assert!(
-            fpr < 0.03,
-            "FPR degraded with fixed top radix bits: {fpr:.4}"
-        );
+        if any_empty {
+            return Ok(RuntimeFilterInit::Empty);
+        }
+
+        let projected_has_utf8_view = !blooms.is_empty()
+            && projection.columns.iter().any(|name| {
+                snapshot_schema
+                    .field_with_name(name)
+                    .is_ok_and(|f| matches!(f.data_type(), DataType::Utf8View))
+            });
+
+        Ok(RuntimeFilterInit::Active(Self {
+            blooms,
+            projected_has_utf8_view,
+        }))
+    }
+
+    pub(crate) fn has_blooms(&self) -> bool {
+        !self.blooms.is_empty()
+    }
+
+    pub(crate) fn filter_batch(
+        &self,
+        batch: RecordBatch,
+        scratch: &mut RuntimeFilterScratch,
+    ) -> EngineResult<Option<RecordBatch>> {
+        let num_rows = batch.num_rows();
+        if num_rows == 0 {
+            return Ok(None);
+        }
+        if self.blooms.is_empty() {
+            return Ok(Some(batch));
+        }
+
+        scratch.keep.clear();
+        scratch.keep.resize(num_rows, true);
+        let mut pass_count = num_rows;
+
+        for bf in &self.blooms {
+            scratch.key_arrays.clear();
+            for &col_idx in &bf.col_indices {
+                scratch.key_arrays.push(batch.column(col_idx).clone());
+            }
+            let valid = NullBuffer::union_many(scratch.key_arrays.iter().map(|a| a.nulls()))
+                .filter(|nulls| nulls.null_count() > 0);
+            if let Some(ref v) = valid
+                && v.null_count() == num_rows
+            {
+                return Ok(None);
+            }
+            let key_rows = bf.converter.convert_columns(&scratch.key_arrays)?;
+            for (row_idx, keep) in scratch.keep.iter_mut().enumerate() {
+                if !*keep {
+                    continue;
+                }
+                let ok = valid.as_ref().is_none_or(|v| v.is_valid(row_idx))
+                    && bf.bloom.contains(hash_key(key_rows.row(row_idx).as_ref()));
+                if !ok {
+                    *keep = false;
+                    pass_count -= 1;
+                }
+            }
+            if pass_count == 0 {
+                return Ok(None);
+            }
+        }
+
+        if pass_count == num_rows {
+            return Ok(Some(batch));
+        }
+        let mask = BooleanArray::new(BooleanBuffer::from(scratch.keep.as_slice()), None);
+        let filtered = filter_record_batch(&batch, &mask)?;
+        if self.projected_has_utf8_view {
+            Ok(Some(compact_utf8_view(filtered)?))
+        } else {
+            Ok(Some(filtered))
+        }
     }
 }
+
+#[cfg(test)]
+#[path = "runtime_filter_tests.rs"]
+mod tests;

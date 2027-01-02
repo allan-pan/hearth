@@ -1,7 +1,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{DataType, SchemaRef};
 use storage::ordered::SplitAlignment;
 use storage::runtime::StorageRuntime;
 use storage::scan::{Predicate, Projection};
@@ -11,13 +11,13 @@ use crate::error::EngineResult;
 use crate::exec::{
     AggregateSink, AsofBuildSink, AsofInputOp, AsofProbeOp, AsofScanInput, CollectSink, FilterOp,
     HashBuildSink, HashProbeOp, LimitOp, OrderedPartitioning, OrderedScanSource, PhysicalOperator,
-    PhysicalSink, PhysicalSource, Pipeline, ProjectOp, ScanSource, SlotId, SlotSource, SortSink,
-    StreamingAggregateSink, StreamingAsofConfig, StreamingAsofSource, TopNSink,
-    ordered_partitioning,
+    PhysicalSink, PhysicalSource, Pipeline, ProjectOp, RuntimeFilterDemand, RuntimeFilterSpec,
+    ScanSource, SlotId, SlotSource, SortSink, StreamingAggregateSink, StreamingAsofConfig,
+    StreamingAsofSource, TopNSink, and_scan_predicate, ordered_partitioning,
 };
-use crate::expr::SortKey;
+use crate::expr::{Expr, SortKey};
 use crate::logical::{
-    LogicalPlan, aggregate_schema, asof_join_schema, join_schema, project_schema,
+    JoinType, LogicalPlan, aggregate_schema, asof_join_schema, join_schema, project_schema,
 };
 
 mod order;
@@ -103,20 +103,6 @@ fn storage_projection(snapshot: &Snapshot, projection: Option<&[usize]>) -> Proj
                 .map(|&i| snapshot.schema.field(i).name().as_str()),
         ),
         None => Projection::all(&snapshot.schema),
-    }
-}
-
-fn push_scan_predicate(existing: &mut Predicate, added: Predicate) {
-    if matches!(added, Predicate::True) {
-        return;
-    }
-    match existing {
-        Predicate::True => *existing = added,
-        Predicate::And(parts) => parts.push(added),
-        _ => {
-            let prev = std::mem::replace(existing, Predicate::True);
-            *existing = Predicate::And(vec![prev, added]);
-        }
     }
 }
 
@@ -225,7 +211,7 @@ impl PipelineBuilder {
                     .all(|op| matches!(op, PhysicalOperator::Filter(_)))
                     && let Some(scan_pred) = partial.source.predicate_mut()
                 {
-                    push_scan_predicate(scan_pred, pushdown_predicate(predicate, &partial.schema));
+                    and_scan_predicate(scan_pred, pushdown_predicate(predicate, &partial.schema));
                 }
                 partial.operators.push(PhysicalOperator::Filter(FilterOp {
                     predicate: predicate.clone(),
@@ -434,24 +420,33 @@ impl PipelineBuilder {
                 let right_schema = right_partial.schema.clone();
                 let (left_keys, right_keys): (Vec<_>, Vec<_>) =
                     join.eq_keys.iter().cloned().unzip();
-                let build_sink =
+                let mut build_sink =
                     HashBuildSink::new(right_schema.clone(), right_keys, join.join_type)?;
                 let output_schema =
                     join_schema(&left_partial.schema, &right_schema, join.join_type);
-                let build_slot = self.seal(right_partial, PhysicalSink::HashBuild(build_sink));
-                let PhysicalSink::HashBuild(ref sealed_build) = self.pipelines[build_slot.0].sink
-                else {
-                    unreachable!("just sealed HashBuild sink");
-                };
+                let build_slot = SlotId(self.pipelines.len());
                 let probe_op = HashProbeOp::new(
                     build_slot,
                     join.join_type,
-                    left_keys,
+                    left_keys.clone(),
                     join.filter.clone(),
-                    left_partial.schema,
+                    left_partial.schema.clone(),
                     output_schema.clone(),
                 )?;
-                probe_op.validate_against_build(sealed_build)?;
+                probe_op.validate_against_build(&build_sink)?;
+                let runtime_filter_demand = if join.join_type.allows_probe_runtime_filter() {
+                    attach_runtime_filter(
+                        &mut left_partial,
+                        build_slot,
+                        &left_keys,
+                        build_sink.key_types(),
+                    )
+                } else {
+                    RuntimeFilterDemand::None
+                };
+                build_sink.set_runtime_filter_demand(runtime_filter_demand);
+                let sealed_slot = self.seal(right_partial, PhysicalSink::HashBuild(build_sink));
+                debug_assert_eq!(sealed_slot, build_slot);
 
                 left_partial
                     .operators
@@ -462,6 +457,86 @@ impl PipelineBuilder {
             }
         }
     }
+}
+
+fn attach_runtime_filter(
+    left_partial: &mut PartialPipeline,
+    build_slot: SlotId,
+    left_keys: &[Expr],
+    build_key_types: &[DataType],
+) -> RuntimeFilterDemand {
+    let PhysicalSource::Scan(scan) = &mut left_partial.source else {
+        return RuntimeFilterDemand::None;
+    };
+    if scan.limit.is_some() {
+        return RuntimeFilterDemand::None;
+    }
+
+    let mut col_indices: Vec<Option<usize>> = left_keys
+        .iter()
+        .map(|expr| match expr {
+            Expr::Column { index, .. } => Some(*index),
+            _ => None,
+        })
+        .collect();
+
+    for op in left_partial.operators.iter().rev() {
+        match op {
+            PhysicalOperator::Filter(_) => {}
+            PhysicalOperator::Project(project) => {
+                for slot in &mut col_indices {
+                    *slot = slot.and_then(|idx| match project.exprs.get(idx) {
+                        Some(Expr::Column { index, .. }) => Some(*index),
+                        _ => None,
+                    });
+                }
+            }
+            PhysicalOperator::HashProbe(inner_probe) => {
+                if inner_probe.join_type() != JoinType::Inner {
+                    return RuntimeFilterDemand::None;
+                }
+                let left_len = inner_probe.left_schema().fields().len();
+                for slot in &mut col_indices {
+                    if let Some(idx) = *slot
+                        && idx >= left_len
+                    {
+                        *slot = None;
+                    }
+                }
+            }
+            PhysicalOperator::Limit(_) | PhysicalOperator::AsofProbe(_) => {
+                return RuntimeFilterDemand::None;
+            }
+        }
+    }
+
+    let key_proj_indices: Vec<Option<usize>> = col_indices
+        .into_iter()
+        .zip(build_key_types)
+        .map(|(proj_slot, expected_type)| {
+            proj_slot.filter(|&proj_idx| {
+                scan.projection
+                    .columns
+                    .get(proj_idx)
+                    .and_then(|col_name| scan.snapshot.schema.field_with_name(col_name).ok())
+                    .is_some_and(|field| field.data_type() == expected_type)
+            })
+        })
+        .collect();
+
+    let demand = if key_proj_indices.iter().all(Option::is_some) {
+        RuntimeFilterDemand::MinMaxAndBloom
+    } else if key_proj_indices.iter().any(Option::is_some) {
+        RuntimeFilterDemand::MinMaxOnly
+    } else {
+        RuntimeFilterDemand::EmptyOnly
+    };
+
+    scan.runtime_filters.push(RuntimeFilterSpec {
+        build_slot,
+        key_proj_indices,
+    });
+    demand
 }
 
 fn try_extract_asof_input(
@@ -504,7 +579,7 @@ fn try_extract_asof_input(
                 predicate: expr, ..
             } => {
                 if !saw_project {
-                    push_scan_predicate(&mut predicate, pushdown_predicate(expr, &schema));
+                    and_scan_predicate(&mut predicate, pushdown_predicate(expr, &schema));
                 }
                 ops.push(AsofInputOp::Filter(FilterOp {
                     predicate: expr.clone(),

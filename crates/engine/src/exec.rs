@@ -25,6 +25,8 @@ mod limit;
 mod project;
 mod result;
 mod scan;
+#[cfg(test)]
+mod scan_rf_tests;
 mod sort;
 mod spill;
 mod streaming_agg;
@@ -41,7 +43,8 @@ pub use driver::execute_async;
 use driver::run_async;
 pub use eval::evaluate_constant;
 pub use filter::FilterOp;
-pub use join::{HashBuildSink, HashBuildState, HashProbeOp};
+pub(crate) use join::RuntimeFilterDemand;
+pub use join::{HashBuildSink, HashBuildState, HashProbeOp, RuntimeFilterSpec};
 pub use limit::LimitOp;
 pub use project::ProjectOp;
 pub use result::CollectSink;
@@ -53,6 +56,33 @@ pub use streaming_asof::{
 };
 
 pub(crate) const DEFAULT_BATCH_SIZE: usize = 8_192;
+
+pub(crate) fn and_scan_predicate(
+    existing: &mut storage::scan::Predicate,
+    added: storage::scan::Predicate,
+) {
+    use storage::scan::Predicate;
+
+    if matches!(added, Predicate::True) {
+        return;
+    }
+    match existing {
+        Predicate::True => *existing = added,
+        Predicate::And(parts) => match added {
+            Predicate::And(more) => parts.extend(more),
+            other => parts.push(other),
+        },
+        _ => {
+            let prev = std::mem::replace(existing, Predicate::True);
+            let mut parts = vec![prev];
+            match added {
+                Predicate::And(more) => parts.extend(more),
+                other => parts.push(other),
+            }
+            *existing = Predicate::And(parts);
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct ExecContext {
@@ -515,9 +545,12 @@ impl PhysicalSource {
     fn read_slots(&self) -> Vec<SlotId> {
         match self {
             Self::Slot(source) => vec![source.slot],
-            Self::Scan(_) | Self::OrderedScan(_) | Self::StreamingAsof(_) | Self::Empty => {
-                Vec::new()
-            }
+            Self::Scan(scan) => scan
+                .runtime_filters
+                .iter()
+                .map(|rf| rf.build_slot)
+                .collect(),
+            Self::OrderedScan(_) | Self::StreamingAsof(_) | Self::Empty => Vec::new(),
         }
     }
 

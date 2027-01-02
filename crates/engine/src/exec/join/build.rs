@@ -16,7 +16,7 @@ use crate::exec::join::build_spill::{
     reconcile_built_drain_headroom,
 };
 use crate::exec::join::runtime_filter::{
-    KeyMinMax, MinMaxAccumulator, RuntimeFilters, SplitBlockBloom,
+    KeyBounds, MinMaxAccumulator, RuntimeFilterDemand, RuntimeFilters, SplitBlockBloom,
 };
 use crate::exec::join::table::PartitionHashTable;
 use crate::exec::join::{
@@ -107,6 +107,7 @@ pub struct HashBuildSink {
     converter: GroupConverter,
     pub(super) join_type: JoinType,
     has_utf8_view: bool,
+    runtime_filter_demand: RuntimeFilterDemand,
 }
 
 impl HashBuildSink {
@@ -126,6 +127,11 @@ impl HashBuildSink {
             .collect();
         let converter = build_converter(&key_types)?;
         let has_utf8_view = schema_has_utf8_view(&right_schema);
+        let runtime_filter_demand = if join_type.allows_probe_runtime_filter() {
+            RuntimeFilterDemand::MinMaxAndBloom
+        } else {
+            RuntimeFilterDemand::None
+        };
         Ok(Self {
             right_schema,
             right_keys,
@@ -133,7 +139,25 @@ impl HashBuildSink {
             converter,
             join_type,
             has_utf8_view,
+            runtime_filter_demand,
         })
+    }
+
+    pub(crate) fn key_types(&self) -> &[DataType] {
+        &self.key_types
+    }
+
+    pub(crate) fn set_runtime_filter_demand(&mut self, demand: RuntimeFilterDemand) {
+        self.runtime_filter_demand = if self.join_type.allows_probe_runtime_filter() {
+            demand
+        } else {
+            RuntimeFilterDemand::None
+        };
+    }
+
+    #[cfg(test)]
+    pub(crate) fn runtime_filter_demand(&self) -> RuntimeFilterDemand {
+        self.runtime_filter_demand
     }
 
     async fn build_resident_partitions(
@@ -239,7 +263,7 @@ impl HashBuildSink {
 pub struct BuildGlobal {
     pool: BuildSpillPool,
     min_max: Vec<MinMaxAccumulator>,
-    collect_rf: bool,
+    runtime_filter_demand: RuntimeFilterDemand,
     staging_byte_cap: Option<usize>,
     total_non_null_rows: usize,
 }
@@ -311,8 +335,13 @@ impl Sink for HashBuildSink {
                 "hash join memory limit must be greater than zero".to_string(),
             ));
         }
-        let collect_rf = self.join_type.allows_probe_runtime_filter() && ctx.enable_runtime_filters;
-        let min_max = if collect_rf {
+        let runtime_filter_demand =
+            if ctx.enable_runtime_filters && self.join_type.allows_probe_runtime_filter() {
+                self.runtime_filter_demand
+            } else {
+                RuntimeFilterDemand::None
+            };
+        let min_max = if runtime_filter_demand.tracks_min_max() {
             self.key_types.iter().map(MinMaxAccumulator::new).collect()
         } else {
             Vec::new()
@@ -321,20 +350,20 @@ impl Sink for HashBuildSink {
         Ok(BuildGlobal {
             pool: BuildSpillPool::new(
                 self.right_schema.clone(),
-                collect_rf,
+                runtime_filter_demand.tracks_bloom(),
                 ctx.memory_limit,
                 ctx.spill_dir.as_deref(),
                 ctx.runtime.clone(),
             ),
             min_max,
-            collect_rf,
+            runtime_filter_demand,
             staging_byte_cap,
             total_non_null_rows: 0,
         })
     }
 
     fn init_local(&self, global: &Self::Global) -> Self::Local {
-        let min_max = if global.collect_rf {
+        let min_max = if global.runtime_filter_demand.tracks_min_max() {
             self.key_types.iter().map(MinMaxAccumulator::new).collect()
         } else {
             Vec::new()
@@ -403,7 +432,7 @@ impl Sink for HashBuildSink {
             .checked_add(batch_non_null)
             .ok_or_else(|| EngineError::Execution("hash join build row count overflow".into()))?;
 
-        if global.collect_rf {
+        if global.runtime_filter_demand.tracks_min_max() {
             for (acc, array) in local.min_max.iter_mut().zip(&keys.arrays) {
                 acc.update(array.as_ref(), keys.valid.as_ref());
             }
@@ -492,7 +521,7 @@ impl Sink for HashBuildSink {
         let BuildGlobal {
             pool,
             min_max,
-            collect_rf,
+            runtime_filter_demand,
             staging_byte_cap: _,
             total_non_null_rows,
         } = global;
@@ -517,7 +546,9 @@ impl Sink for HashBuildSink {
                 converter: self.converter.clone(),
                 partitions: built_partitions,
                 null_keys,
-                runtime_filters: collect_rf.then_some(RuntimeFilters::Empty),
+                runtime_filters: runtime_filter_demand
+                    .tracks_empty()
+                    .then_some(RuntimeFilters::Empty),
                 spill_dir,
                 has_spilled: false,
             }));
@@ -527,7 +558,7 @@ impl Sink for HashBuildSink {
 
         let bloom = if has_spilled {
             spilled_bloom
-        } else if collect_rf {
+        } else if runtime_filter_demand.tracks_bloom() {
             SplitBlockBloom::for_row_count_within(total_non_null_rows, bloom_headroom)
         } else {
             None
@@ -543,8 +574,8 @@ impl Sink for HashBuildSink {
             )
             .await?;
 
-        let runtime_filters = if collect_rf {
-            let key_ranges: Vec<Option<KeyMinMax>> =
+        let runtime_filters = if runtime_filter_demand.tracks_min_max() {
+            let key_ranges: Vec<Option<KeyBounds>> =
                 min_max.into_iter().map(MinMaxAccumulator::finish).collect();
             (key_ranges.iter().any(Option::is_some) || bloom.is_some()).then(|| {
                 RuntimeFilters::Active {

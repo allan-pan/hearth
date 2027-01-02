@@ -34,6 +34,10 @@ mod test_util;
 
 pub use build::{HashBuildSink, HashBuildState};
 pub use probe::{HashProbeOp, ProbeGlobal, ProbeLocal};
+pub use runtime_filter::RuntimeFilterSpec;
+pub(crate) use runtime_filter::{
+    CompiledRuntimeFilters, RuntimeFilterDemand, RuntimeFilterInit, RuntimeFilterScratch,
+};
 
 pub(crate) const RADIX_BITS: u32 = 6;
 pub(crate) const NUM_PARTITIONS: usize = 1 << RADIX_BITS;
@@ -125,7 +129,7 @@ pub(super) fn take_partition_batch(
 }
 
 #[inline]
-pub(crate) fn hash_key(key_bytes: &[u8]) -> u64 {
+pub(super) fn hash_key(key_bytes: &[u8]) -> u64 {
     rapidhash_v3(key_bytes)
 }
 
@@ -171,7 +175,7 @@ pub(crate) fn eval_join_keys(
     Ok(EvaluatedKeys { arrays, valid })
 }
 
-pub(crate) fn compact_utf8_view(batch: RecordBatch) -> EngineResult<RecordBatch> {
+pub(super) fn compact_utf8_view(batch: RecordBatch) -> EngineResult<RecordBatch> {
     let schema = batch.schema();
     let columns: Vec<ArrayRef> = batch
         .columns()

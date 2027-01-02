@@ -159,7 +159,7 @@ pub(super) struct FinalizedSpills {
 
 struct SpillConfig {
     schema: SchemaRef,
-    collect_rf: bool,
+    collect_bloom: bool,
     spill_dir: Arc<SpillDir>,
     runtime: Arc<StorageRuntime>,
 }
@@ -175,7 +175,7 @@ pub(super) struct BuildSpillPool {
 impl BuildSpillPool {
     pub(super) fn new(
         schema: SchemaRef,
-        collect_rf: bool,
+        collect_bloom: bool,
         memory_limit: Option<usize>,
         spill_dir: Option<&Path>,
         runtime: Arc<StorageRuntime>,
@@ -187,7 +187,7 @@ impl BuildSpillPool {
             memory: MemoryTracker::new(memory_limit),
             config: SpillConfig {
                 schema,
-                collect_rf,
+                collect_bloom,
                 spill_dir: Arc::new(SpillDir::new(spill_dir)),
                 runtime,
             },
@@ -204,7 +204,7 @@ impl BuildSpillPool {
     fn get_or_init_spilled_bloom(&self) -> Option<&SplitBlockBloom> {
         self.spilled_bloom
             .get_or_init(|| {
-                if !self.config.collect_rf {
+                if !self.config.collect_bloom {
                     return None;
                 }
                 let limit = self.memory.limit()?;
@@ -565,7 +565,7 @@ impl FinalizedSpills {
             let (part_id, buf) = self.resident.swap_remove(idx);
             if !self.has_spilled {
                 self.has_spilled = true;
-                if self.spilled_bloom.is_none() && config.collect_rf {
+                if self.spilled_bloom.is_none() && config.collect_bloom {
                     self.spilled_bloom = SplitBlockBloom::for_spilled_build(limit)
                         .filter(|b| b.is_useful_for(total_non_null_rows));
                 }

@@ -10,7 +10,7 @@ use storage::value::Literal;
 
 use crate::error::EngineResult;
 use crate::exec::join::build::{BuildNullKeys, BuildPartition, HashBuildSink, HashBuildState};
-use crate::exec::join::runtime_filter::{KeyMinMax, RuntimeFilters};
+use crate::exec::join::runtime_filter::{KeyBounds, RuntimeFilters};
 use crate::exec::join::table::PartitionHashTable;
 use crate::exec::join::test_util::{self, PerWorkerSource, col};
 use crate::exec::join::{eval_join_keys, hash_key, partition_of};
@@ -346,16 +346,17 @@ fn multi_worker_build_flushes_staging_tracks_matches_and_builds_runtime_filters(
             };
             assert_eq!(key_ranges.len(), 2);
 
-            let Some(KeyMinMax { min, max }) = &key_ranges[0] else {
-                panic!("expected key 0 min/max");
-            };
-            assert!(matches!(min, Literal::Int64(v) if *v == expected_min));
-            assert!(matches!(max, Literal::Int64(v) if *v == expected_max));
-            let Some(KeyMinMax { min, max }) = &key_ranges[1] else {
-                panic!("expected key 1 min/max");
-            };
-            assert!(matches!(min, Literal::Utf8(v) if v == "ok"));
-            assert!(matches!(max, Literal::Utf8(v) if v == "ok"));
+            assert!(matches!(
+                &key_ranges[0],
+                Some(KeyBounds::Range {
+                    min: Literal::Int64(lo),
+                    max: Literal::Int64(hi),
+                }) if *lo == expected_min && *hi == expected_max
+            ));
+            assert!(matches!(
+                &key_ranges[1],
+                Some(KeyBounds::Single(Literal::Utf8(v))) if v == "ok"
+            ));
 
             let bloom = bloom.as_ref().expect("expected bloom filter");
             for &k in expected_key_counts.keys() {
@@ -537,11 +538,13 @@ fn forced_spill_evicts_partitions_preserves_all_rows_and_cleans_up_dir() {
             };
             // Below 1 MiB limit, spilled bloom is omitted while min/max bounds remain active.
             assert!(bloom.is_none());
-            let Some(KeyMinMax { min, max }) = &key_ranges[0] else {
-                panic!("expected key 0 min/max");
-            };
-            assert!(matches!(min, Literal::Int64(0)));
-            assert!(matches!(max, Literal::Int64(399)));
+            assert!(matches!(
+                &key_ranges[0],
+                Some(KeyBounds::Range {
+                    min: Literal::Int64(0),
+                    max: Literal::Int64(399),
+                })
+            ));
         } else {
             assert!(state.runtime_filters.is_none());
         }
@@ -662,11 +665,13 @@ fn spilled_build_over_one_mib_limit_populates_shared_bloom_for_spilled_and_resid
     else {
         panic!("expected active runtime filters with spilled bloom");
     };
-    let Some(KeyMinMax { min, max }) = &key_ranges[0] else {
-        panic!("expected key 0 min/max");
-    };
-    assert!(matches!(min, Literal::Int64(0)));
-    assert!(matches!(max, Literal::Int64(7_999)));
+    assert!(matches!(
+        &key_ranges[0],
+        Some(KeyBounds::Range {
+            min: Literal::Int64(0),
+            max: Literal::Int64(7_999),
+        })
+    ));
 
     for &key in expected_keys.keys() {
         let rows = converter
@@ -715,11 +720,13 @@ fn oversaturated_spilled_bloom_is_dropped_while_min_max_stays_active() {
         panic!("expected active min/max runtime filter after dropping oversaturated bloom");
     };
     assert!(bloom.is_none());
-    let Some(KeyMinMax { min, max }) = &key_ranges[0] else {
-        panic!("expected key 0 min/max");
-    };
-    assert!(matches!(min, Literal::Int64(0)));
-    assert!(matches!(max, Literal::Int64(139_999)));
+    assert!(matches!(
+        &key_ranges[0],
+        Some(KeyBounds::Range {
+            min: Literal::Int64(0),
+            max: Literal::Int64(139_999),
+        })
+    ));
 
     let got_counts = collect_partition_key_counts(&state, &right_keys, &ctx.runtime);
     assert_eq!(got_counts.len(), 140_000);
